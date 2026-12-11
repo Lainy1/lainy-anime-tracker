@@ -1,0 +1,7 @@
+/target/
+*.exe
+*.apk
+*.aab
+*.pdb
+.DS_Store
+Thumbs.db

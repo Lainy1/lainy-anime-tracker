@@ -1,0 +1,75 @@
+const GITHUB_OWNER = "Lainy1";
+const GITHUB_REPO = "lainy-anime-tracker";
+
+function detectRepo() {
+  const host = window.location.hostname || "";
+  const pathParts = (window.location.pathname || "/").split("/").filter(Boolean);
+
+  if (host.endsWith(".github.io")) {
+    const owner = host.replace(/\.github\.io$/, "");
+    const repo = pathParts.length > 0 ? pathParts[0] : GITHUB_REPO;
+    return { owner, repo };
+  }
+  return { owner: GITHUB_OWNER, repo: GITHUB_REPO };
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024 * 1024) {
+    return `${Math.round(bytes / 1024)} КБ`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+}
+
+async function loadLatestRelease() {
+  const { owner, repo } = detectRepo();
+  const repoUrl = `https://github.com/${owner}/${repo}`;
+  const fallbackReleaseUrl = `${repoUrl}/releases/latest`;
+
+  const navRepo = document.getElementById("nav-repo");
+  const footerRepo = document.getElementById("footer-repo");
+  const footerIssues = document.getElementById("footer-issues");
+  const btnWin = document.getElementById("btn-win");
+  const btnAndroid = document.getElementById("btn-android");
+  const winSize = document.getElementById("win-size");
+  const androidSize = document.getElementById("android-size");
+  const versionBadge = document.getElementById("version-badge");
+
+  if (navRepo) navRepo.href = repoUrl;
+  if (footerRepo) footerRepo.href = repoUrl;
+  if (footerIssues) footerIssues.href = `${repoUrl}/issues`;
+  if (btnWin) btnWin.href = fallbackReleaseUrl;
+  if (btnAndroid) btnAndroid.href = fallbackReleaseUrl;
+
+  try {
+    const resp = await fetch(`https://api.github.com/repos/${owner}/${repo}/releases/latest`, {
+      headers: { Accept: "application/vnd.github+json" },
+    });
+    if (!resp.ok) return;
+
+    const release = await resp.json();
+    if (release.tag_name && versionBadge) {
+      versionBadge.textContent = `✦ Актуальная версия: ${release.tag_name}`;
+    }
+
+    const assets = Array.isArray(release.assets) ? release.assets : [];
+    const exeAsset = assets.find((a) => typeof a.name === "string" && a.name.toLowerCase().endsWith(".exe"));
+    const apkAsset = assets.find((a) => typeof a.name === "string" && a.name.toLowerCase().endsWith(".apk"));
+
+    if (exeAsset && btnWin) {
+      btnWin.href = exeAsset.browser_download_url;
+      const sz = formatBytes(exeAsset.size);
+      if (sz && winSize) winSize.textContent = `Windows 10 / 11 • ${sz}`;
+    }
+
+    if (apkAsset && btnAndroid) {
+      btnAndroid.href = apkAsset.browser_download_url;
+      const sz = formatBytes(apkAsset.size);
+      if (sz && androidSize) androidSize.textContent = `Android 7.0+ • ${sz}`;
+    }
+  } catch (_) {
+    // Fallback URLs (/releases/latest) remain active
+  }
+}
+
+document.addEventListener("DOMContentLoaded", loadLatestRelease);
