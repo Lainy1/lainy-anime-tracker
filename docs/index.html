@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
   <title>Lainy Anime Tracker — Центр просмотра и учёта аниме для Windows и Android</title>
-  <meta name="description" content="Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с встроенным онлайн-плеером (AniLiberty 1080p HLS и Kodik) и облачной автосинхронизацией прогресса." />
+  <meta name="description" content="Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с единым встроенным онлайн-плеером (AniLiberty 1080p HLS и Kodik) и облачной автосинхронизацией прогресса." />
   <link rel="icon" type="image/png" href="assets/icon.png" />
   <link rel="stylesheet" href="style.css" />
 </head>
@@ -35,10 +35,10 @@
         <div class="hero-logo-wrap">
           <img src="assets/icon.png" alt="Логотип Lainy Anime Tracker" class="hero-logo" width="128" height="128" />
         </div>
-        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.3.0</div>
+        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.4.0</div>
         <h1>Lainy Anime Tracker</h1>
         <p class="hero-subtitle">
-          Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с встроенным онлайн-плеером, запоминанием таймкода и автосинхронизацией прогресса
+          Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с единым встроенным онлайн-плеером, запоминанием таймкода и автосинхронизацией прогресса
         </p>
 
         <div class="download-actions">
@@ -71,8 +71,8 @@
         <div class="features-grid">
           <article class="card">
             <div class="card-icon cyan">▶</div>
-            <h3>Встроенный онлайн-плеер</h3>
-            <p>Просмотр прямо в приложении (AniLiberty 1080p HLS и выбор озвучек Kodik) с полноэкранным режимом и запоминанием серии и таймкода.</p>
+            <h3>Единый встроенный видеоплеер</h3>
+            <p>Единый встроенный видеоплеер с общим списком всех озвучек (AniLiberty 1080p HLS и Kodik), переключением серий и качества прямо в окне видео и автопереключением при региональных ограничениях.</p>
           </article>
 
           <article class="card">
@@ -110,18 +110,18 @@
 
     <section id="changelog" class="section">
       <div class="container">
-        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.3.0</h2>
+        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.4.0</h2>
         <div class="card changelog-card">
           <div class="changelog-head">
-            <span class="changelog-tag">v1.3.0</span>
-            <span class="changelog-sub">Крупное обновление для Windows и Android</span>
+            <span class="changelog-tag">v1.4.0</span>
+            <span class="changelog-sub">Единый встроенный плеер для Windows и Android</span>
           </div>
           <ul class="changelog-list">
-            <li><strong>Стабильная строка поиска:</strong> исправлены сброс фокуса и резкое выделение при вводе и удалении символов, добавлен мягкий неоново-голубой цвет выделения.</li>
-            <li><strong>Статусы, оценки и заметки:</strong> вкладки «Все», «Смотрю», «В планах», «Просмотрено», «Брошено», рейтинг 1–10 ★, заметки и обратная совместимость <code>.txt</code>.</li>
-            <li><strong>Прогресс серий и таймкода:</strong> плеер запоминает текущую серию и секунду остановки и автоматически переводит тайтл в «Просмотрено» после финала сезона.</li>
-            <li><strong>Автосинхронизация каждые 5 минут:</strong> фоновый двусторонний обмен с Cloud Firestore и отложенная отправка правок без блокировки интерфейса.</li>
-            <li><strong>Мониторинг онгоингов и статистика:</strong> бейдж <code>Новая серия!</code> для «Смотрю», вкладка «Статистика» с топ-3 жанров, кнопка «↻ Обновить данные», поиск по ссылкам и проверка обновлений.</li>
+            <li><strong>Единый видеоплеер со всеми озвучками внутри:</strong> на Windows и Android убраны внешние переключатели и выпадающие списки — теперь все озвучки из <strong>AniLiberty 1080p HLS</strong> и <strong>Kodik</strong> объединены в одном списке «Озвучка» в верхней панели самого плеера (AniLibria идёт первой по умолчанию).</li>
+            <li><strong>Управление сериями и качеством в окне видео:</strong> переключение серий (<code>← Пред.</code>, выпадающий список и <code>След. →</code>) и выбор качества <code>1080p</code> / <code>720p</code> / <code>480p</code> прямо внутри плеера с сохранением прогресса и синхронизацией через Cloud Firestore.</li>
+            <li><strong>Исправлена геометрия плеера на Windows:</strong> удалена лишняя кнопка разворачивания, плеер всегда занимает 100% ширины правой колонки в пропорциях 16:9, а полный экран работает по двойному клику на видео или кнопке плеера (<code>Esc</code> для выхода).</li>
+            <li><strong>Исправление зависания Kodik и автопереключение:</strong> автопоиск <code>shikimori_id</code>, корректный <code>Referer</code> и локальный HTTP-сервер на Windows, таймаут загрузки 6 секунд и автоматическое переключение на рабочую озвучку AniLiberty при блокировке региона (<code>Error code</code>).</li>
+            <li><strong>Обновлённая структура пакета:</strong> пакет Rust переименован в <code>lainy-anime-tracker</code> с сохранением бинарного файла <code>Lainy Anime Tracker.exe</code>.</li>
           </ul>
         </div>
       </div>

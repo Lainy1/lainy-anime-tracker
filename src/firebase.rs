@@ -9,7 +9,7 @@ use crate::firebase_config::FirebaseConfig;
 use crate::models::WatchedEntry;
 use crate::storage;
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.3.0";
+const USER_AGENT: &str = "LainyAnimeTracker/1.4.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthSession {

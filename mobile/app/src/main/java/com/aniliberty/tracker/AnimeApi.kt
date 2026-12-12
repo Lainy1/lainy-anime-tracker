@@ -36,7 +36,9 @@ data class ReleaseUpdate(
 )
 
 object AnimeApi {
-    private const val USER_AGENT = "LainyAnimeTracker/1.3.0"
+    private const val USER_AGENT = "LainyAnimeTracker/1.4.0"
+    private const val KODIK_BROWSER_UA =
+        "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
     private val searchPool = Executors.newFixedThreadPool(4)
 
     private fun getJsonText(urlStr: String): ApiResult<String> {
@@ -482,7 +484,162 @@ object AnimeApi {
         return null
     }
 
-    fun probeKodikPlayerUrl(shikimoriId: Long): ApiResult<String> {
+    fun isKodikBlockedHtml(html: String): Boolean {
+        val lower = html.lowercase()
+        if (lower.contains("error code:") ||
+            lower.contains("видео недоступно") ||
+            lower.contains("недоступно в вашей стране") ||
+            lower.contains("доступ ограничен") ||
+            lower.contains("video not found") ||
+            lower.contains("blocked in your country")
+        ) {
+            return true
+        }
+        return html.length < 2000 &&
+            !lower.contains("<iframe") &&
+            !lower.contains("translations-box") &&
+            !lower.contains("serial-translations-box") &&
+            !lower.contains("movie-translations-box")
+    }
+
+    private fun decodeHtmlEntities(s: String): String = s
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+
+    private fun extractHtmlAttr(tag: String, attrName: String): String? {
+        val regex = Regex(
+            """(?:^|[\s<])${Regex.escape(attrName)}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
+            RegexOption.IGNORE_CASE
+        )
+        val match = regex.find(tag) ?: return null
+        val raw = match.groupValues.drop(1).firstOrNull { it.isNotEmpty() } ?: return null
+        return decodeHtmlEntities(raw)
+    }
+
+    private fun extractSelectBlock(html: String, markerClass: String): String? {
+        val lower = html.lowercase()
+        val markerPos = lower.indexOf(markerClass.lowercase())
+        if (markerPos < 0) return null
+        val selectStart = lower.indexOf("<select", markerPos)
+        if (selectStart < 0) return null
+        val selectEnd = lower.indexOf("</select>", selectStart)
+        if (selectEnd < 0) return null
+        return html.substring(selectStart, selectEnd + "</select>".length)
+    }
+
+    private fun stripHtmlTags(s: String): String {
+        val noTags = s.replace(Regex("<[^>]*>"), " ")
+        return decodeHtmlEntities(noTags).replace(Regex("\\s+"), " ").trim()
+    }
+
+    fun parseKodikTranslationsHtml(html: String, hostOrigin: String): Pair<List<KodikTranslation>, Int> {
+        val origin = hostOrigin.trimEnd('/')
+        var maxEpisodes = 0
+
+        extractSelectBlock(html, "serial-series-box")?.let { seriesBlock ->
+            val optRegex = Regex("<option\\b[^>]*>", RegexOption.IGNORE_CASE)
+            for (m in optRegex.findAll(seriesBlock)) {
+                val epNum = extractHtmlAttr(m.value, "value")?.trim()?.toIntOrNull()
+                if (epNum != null && epNum > maxEpisodes) {
+                    maxEpisodes = epNum
+                }
+            }
+        }
+
+        val serialBlock = extractSelectBlock(html, "serial-translations-box")
+        val movieBlock = if (serialBlock == null) extractSelectBlock(html, "movie-translations-box") else null
+        val block = serialBlock ?: movieBlock
+        val defaultIsMovie = serialBlock == null && movieBlock != null
+
+        val translations = ArrayList<KodikTranslation>()
+        val seenKeys = HashSet<String>()
+
+        if (block != null) {
+            val optRegex = Regex("(<option\\b[^>]*>)(.*?)(?:</option>|(?=<option\\b|</select>))", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            for (m in optRegex.findAll(block)) {
+                val tag = m.groupValues[1]
+                val innerText = stripHtmlTags(m.groupValues[2])
+                val mid = extractHtmlAttr(tag, "data-media-id")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                val mhash = extractHtmlAttr(tag, "data-media-hash")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                val mediaType = extractHtmlAttr(tag, "data-media-type")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: if (defaultIsMovie) "video" else "serial"
+                val trType = extractHtmlAttr(tag, "data-translation-type")?.lowercase() ?: ""
+                val isSub = trType.contains("sub")
+                val rawTitle = extractHtmlAttr(tag, "data-title")?.trim()?.takeIf { it.isNotEmpty() } ?: innerText
+                var title = rawTitle.ifBlank { "Озвучка #$mid" }
+                if (isSub && !title.lowercase().contains("субтит")) {
+                    title = "$title (Субтитры)"
+                }
+                val embedUrl = "$origin/$mediaType/$mid/$mhash/720p"
+                val dedupKey = "$mid:$mhash:$embedUrl"
+                if (!seenKeys.add(dedupKey)) continue
+                val isMovie = defaultIsMovie || mediaType == "video"
+                translations.add(
+                    KodikTranslation(
+                        title = title,
+                        embedUrl = embedUrl,
+                        episodesCount = if (isMovie) 1 else maxEpisodes,
+                        isSubtitles = isSub,
+                        isMovie = isMovie,
+                        isFallbackFindPlayer = false
+                    )
+                )
+            }
+        }
+        return translations to maxEpisodes
+    }
+
+    private fun extractFirstIframeSrc(html: String): String? {
+        val m = Regex("<iframe\\b[^>]*>", RegexOption.IGNORE_CASE).find(html) ?: return null
+        val src = extractHtmlAttr(m.value, "src")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return when {
+            src.startsWith("//") -> "https:$src"
+            src.startsWith("http://") || src.startsWith("https://") -> src
+            else -> null
+        }
+    }
+
+    private fun originFromUrl(urlStr: String): String {
+        return try {
+            val u = URL(urlStr)
+            "${u.protocol}://${u.authority}"
+        } catch (_: Exception) {
+            "https://kodik.info"
+        }
+    }
+
+    private fun fetchKodikHtml(urlStr: String): Pair<String, String>? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                requestMethod = "GET"
+                connectTimeout = 4000
+                readTimeout = 5000
+                setRequestProperty("User-Agent", KODIK_BROWSER_UA)
+                setRequestProperty("Referer", "https://shikimori.one/")
+                setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                setRequestProperty("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+            }
+            if (conn.responseCode >= 400) return null
+            val finalUrl = conn.url?.toString() ?: urlStr
+            val html = conn.inputStream.use { s ->
+                BufferedReader(InputStreamReader(s, Charsets.UTF_8)).readText()
+            }
+            finalUrl to html
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    fun fetchKodikCatalog(shikimoriId: Long): ApiResult<KodikCatalog> {
         val candidates = listOf(
             "https://kodik.info/find-player?shikimoriID=$shikimoriId",
             "https://kodik.biz/find-player?shikimoriID=$shikimoriId",
@@ -491,25 +648,54 @@ object AnimeApi {
             "https://kodik.cc/find-player?shikimoriID=$shikimoriId"
         )
         for (urlStr in candidates) {
-            var conn: HttpURLConnection? = null
-            try {
-                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = true
-                    requestMethod = "GET"
-                    connectTimeout = 3000
-                    readTimeout = 3000
-                    setRequestProperty("User-Agent", USER_AGENT)
-                    setRequestProperty("Referer", "https://shikimori.one/")
+            val (finalUrl, html) = fetchKodikHtml(urlStr) ?: continue
+            val origin = originFromUrl(finalUrl)
+            var (translations, _) = parseKodikTranslationsHtml(html, origin)
+
+            if (translations.isEmpty()) {
+                val innerSrc = extractFirstIframeSrc(html)
+                if (innerSrc != null) {
+                    val inner = fetchKodikHtml(innerSrc)
+                    if (inner != null) {
+                        val (innerFinalUrl, innerHtml) = inner
+                        if (isKodikBlockedHtml(innerHtml)) continue
+                        val (parsedInner, _) = parseKodikTranslationsHtml(innerHtml, originFromUrl(innerFinalUrl))
+                        val list = if (parsedInner.isNotEmpty()) {
+                            parsedInner
+                        } else {
+                            listOf(
+                                KodikTranslation(
+                                    title = "Kodik (Все озвучки)",
+                                    embedUrl = innerFinalUrl,
+                                    isFallbackFindPlayer = true
+                                )
+                            )
+                        }
+                        return ApiResult.Ok(KodikCatalog(browserUrl = urlStr, translations = list))
+                    }
                 }
-                if (conn.responseCode == 200) {
-                    return ApiResult.Ok(urlStr)
-                }
-            } catch (_: Exception) {
-            } finally {
-                conn?.disconnect()
             }
+
+            if (isKodikBlockedHtml(html)) continue
+
+            if (translations.isEmpty()) {
+                translations = listOf(
+                    KodikTranslation(
+                        title = "Kodik (Все озвучки)",
+                        embedUrl = urlStr,
+                        isFallbackFindPlayer = true
+                    )
+                )
+            }
+            return ApiResult.Ok(KodikCatalog(browserUrl = urlStr, translations = translations))
         }
-        return ApiResult.Err("Плеер Kodik временно недоступен в вашей сети")
+        return ApiResult.Err("Плеер Kodik недоступен в вашей сети или заблокирован в регионе")
+    }
+
+    fun checkKodikUrlAccessible(urlStr: String): Pair<Boolean, String?> {
+        val fetched = fetchKodikHtml(urlStr) ?: return false to "network"
+        val (_, html) = fetched
+        return if (isKodikBlockedHtml(html)) false to "geo_blocked" else true to null
     }
 
     fun fetchAniLibertyEpisodes(

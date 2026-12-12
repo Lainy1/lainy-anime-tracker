@@ -4,14 +4,15 @@ use std::thread;
 use std::time::Duration;
 
 use eframe::egui::ColorImage;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::models::{
     normalize_shikimori_url, AnimeEpisode, AnimeName, AnimeRelease, AnimeSource, Poster,
     ReleaseType, ShikimoriAnime, ShikimoriImage, WatchedEntry, BASE_URL, SHIKIMORI_BASE_URL,
 };
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.3.0";
+const USER_AGENT: &str = "LainyAnimeTracker/1.4.0";
+const KODIK_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone)]
 pub struct FetchedMetadata {
@@ -542,12 +543,278 @@ pub fn clean_markup(input: &str) -> String {
     out.trim().to_string()
 }
 
-pub fn probe_kodik_player_url(shikimori_id: u64) -> Result<String, String> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KodikTranslation {
+    pub title: String,
+    pub embed_url: String,
+    pub episodes_count: u32,
+    pub is_subtitles: bool,
+    pub is_movie: bool,
+    pub is_fallback_find_player: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KodikCatalog {
+    pub browser_url: String,
+    pub translations: Vec<KodikTranslation>,
+}
+
+pub fn is_kodik_blocked_html(html: &str) -> bool {
+    let lower = html.to_lowercase();
+    if lower.contains("error code:")
+        || lower.contains("видео недоступно")
+        || lower.contains("недоступно в вашей стране")
+        || lower.contains("доступ ограничен")
+        || lower.contains("video not found")
+        || lower.contains("blocked in your country")
+    {
+        return true;
+    }
+    html.len() < 2000
+        && !lower.contains("<iframe")
+        && !lower.contains("translations-box")
+        && !lower.contains("serial-translations-box")
+        && !lower.contains("movie-translations-box")
+}
+
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+}
+
+fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_lowercase();
+    let needle = attr_name.to_lowercase();
+    let mut offset = 0usize;
+    while let Some(pos) = lower[offset..].find(&needle) {
+        let abs = offset + pos;
+        let prev_ok = abs == 0
+            || tag.as_bytes()[abs - 1].is_ascii_whitespace()
+            || tag.as_bytes()[abs - 1] == b'<';
+        let after_name = &tag[abs + needle.len()..];
+        let trimmed = after_name.trim_start();
+        if prev_ok && trimmed.starts_with('=') {
+            let after_eq = trimmed[1..].trim_start();
+            let mut chars = after_eq.chars();
+            if let Some(quote) = chars.next() {
+                if quote == '"' || quote == '\'' {
+                    let rest = &after_eq[quote.len_utf8()..];
+                    if let Some(end_q) = rest.find(quote) {
+                        return Some(decode_html_entities(&rest[..end_q]));
+                    }
+                } else {
+                    let val: String = after_eq
+                        .chars()
+                        .take_while(|c| !c.is_whitespace() && *c != '>')
+                        .collect();
+                    if !val.is_empty() {
+                        return Some(decode_html_entities(&val));
+                    }
+                }
+            }
+        }
+        offset = abs + needle.len();
+    }
+    None
+}
+
+fn strip_html_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    decode_html_entities(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_select_block<'a>(html: &'a str, marker_class: &str) -> Option<&'a str> {
+    let lower = html.to_lowercase();
+    let marker_pos = lower.find(&marker_class.to_lowercase())?;
+    let after_marker = &html[marker_pos..];
+    let after_marker_lower = &lower[marker_pos..];
+    let select_start = after_marker_lower.find("<select")?;
+    let select_rest = &after_marker[select_start..];
+    let select_rest_lower = &after_marker_lower[select_start..];
+    let select_end = select_rest_lower.find("</select>")?;
+    Some(&select_rest[..select_end + "</select>".len()])
+}
+
+pub fn parse_kodik_translations_html(html: &str, host_origin: &str) -> (Vec<KodikTranslation>, u32) {
+    let origin = host_origin.trim_end_matches('/');
+    let mut max_episodes = 0u32;
+
+    if let Some(series_block) = extract_select_block(html, "serial-series-box") {
+        let lower_block = series_block.to_lowercase();
+        let mut idx = 0usize;
+        while let Some(pos) = lower_block[idx..].find("<option") {
+            let abs = idx + pos;
+            if let Some(tag_end) = series_block[abs..].find('>') {
+                let tag = &series_block[abs..abs + tag_end + 1];
+                if let Some(val) = extract_attr(tag, "value") {
+                    if let Ok(num) = val.trim().parse::<u32>() {
+                        max_episodes = max_episodes.max(num);
+                    }
+                }
+                idx = abs + tag_end + 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let (block_opt, default_is_movie) =
+        if let Some(b) = extract_select_block(html, "serial-translations-box") {
+            (Some(b), false)
+        } else if let Some(b) = extract_select_block(html, "movie-translations-box") {
+            (Some(b), true)
+        } else {
+            (None, false)
+        };
+
+    let mut translations = Vec::new();
+    let mut seen_keys = HashSet::new();
+
+    if let Some(block) = block_opt {
+        let lower_block = block.to_lowercase();
+        let mut idx = 0usize;
+        while let Some(pos) = lower_block[idx..].find("<option") {
+            let abs = idx + pos;
+            let Some(tag_end) = block[abs..].find('>') else {
+                break;
+            };
+            let tag = &block[abs..abs + tag_end + 1];
+            let after_tag = abs + tag_end + 1;
+            let close_opt = lower_block[after_tag..]
+                .find("</option>")
+                .map(|c| after_tag + c)
+                .unwrap_or(block.len());
+            let inner_text = strip_html_tags(&block[after_tag..close_opt]);
+            idx = (close_opt + "</option>".len()).min(block.len());
+
+            let media_id = extract_attr(tag, "data-media-id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let media_hash = extract_attr(tag, "data-media-hash")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let (Some(mid), Some(mhash)) = (media_id, media_hash) else {
+                continue;
+            };
+
+            let media_type = extract_attr(tag, "data-media-type")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if default_is_movie {
+                        "video".to_string()
+                    } else {
+                        "serial".to_string()
+                    }
+                });
+
+            let tr_type = extract_attr(tag, "data-translation-type")
+                .unwrap_or_default()
+                .to_lowercase();
+            let is_subtitles = tr_type.contains("sub");
+
+            let raw_title = extract_attr(tag, "data-title")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(inner_text);
+            let mut title = if raw_title.is_empty() {
+                format!("Озвучка #{mid}")
+            } else {
+                raw_title
+            };
+            if is_subtitles && !title.to_lowercase().contains("субтит") {
+                title.push_str(" (Субтитры)");
+            }
+
+            let embed_url = format!("{origin}/{media_type}/{mid}/{mhash}/720p");
+            let dedup_key = format!("{mid}:{mhash}:{embed_url}");
+            if !seen_keys.insert(dedup_key) {
+                continue;
+            }
+
+            let is_movie = default_is_movie || media_type == "video";
+            translations.push(KodikTranslation {
+                title,
+                embed_url,
+                episodes_count: if is_movie { 1 } else { max_episodes },
+                is_subtitles,
+                is_movie,
+                is_fallback_find_player: false,
+            });
+        }
+    }
+
+    (translations, max_episodes)
+}
+
+fn extract_first_iframe_src(html: &str) -> Option<String> {
+    let lower = html.to_lowercase();
+    let pos = lower.find("<iframe")?;
+    let end = html[pos..].find('>')?;
+    let tag = &html[pos..pos + end + 1];
+    let src = extract_attr(tag, "src")?.trim().to_string();
+    if src.is_empty() {
+        return None;
+    }
+    if src.starts_with("//") {
+        Some(format!("https:{src}"))
+    } else if src.starts_with("http://") || src.starts_with("https://") {
+        Some(src)
+    } else {
+        None
+    }
+}
+
+fn origin_from_url(url: &str) -> String {
+    if let Some(scheme_end) = url.find("://") {
+        let rest = &url[scheme_end + 3..];
+        let host_end = rest.find('/').unwrap_or(rest.len());
+        return url[..scheme_end + 3 + host_end].to_string();
+    }
+    "https://kodik.info".to_string()
+}
+
+fn fetch_kodik_html(agent: &ureq::Agent, url: &str) -> Result<(String, String), String> {
+    let resp = agent
+        .get(url)
+        .set("Referer", "https://shikimori.one/")
+        .set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .set("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+        .call()
+        .map_err(|e| format!("Kodik HTTP error: {e}"))?;
+    let final_url = resp.get_url().to_string();
+    let mut body = String::new();
+    resp.into_reader()
+        .take(2 * 1024 * 1024)
+        .read_to_string(&mut body)
+        .map_err(|e| format!("Kodik read error: {e}"))?;
+    Ok((final_url, body))
+}
+
+pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
     let probe_agent = ureq::AgentBuilder::new()
         .redirects(5)
-        .timeout_connect(Duration::from_secs(3))
-        .timeout_read(Duration::from_secs(3))
-        .user_agent(USER_AGENT)
+        .timeout_connect(Duration::from_secs(4))
+        .timeout_read(Duration::from_secs(5))
+        .user_agent(KODIK_BROWSER_UA)
         .build();
 
     let candidates = [
@@ -559,18 +826,62 @@ pub fn probe_kodik_player_url(shikimori_id: u64) -> Result<String, String> {
     ];
 
     for url in candidates {
-        if let Ok(resp) = probe_agent
-            .get(&url)
-            .set("Referer", "https://shikimori.one/")
-            .call()
-        {
-            if resp.status() == 200 {
-                return Ok(url);
+        let Ok((final_url, html)) = fetch_kodik_html(&probe_agent, &url) else {
+            continue;
+        };
+
+        let origin = origin_from_url(&final_url);
+        let (mut translations, _) = parse_kodik_translations_html(&html, &origin);
+
+        if translations.is_empty() {
+            if let Some(iframe_src) = extract_first_iframe_src(&html) {
+                if let Ok((iframe_final_url, iframe_html)) = fetch_kodik_html(&probe_agent, &iframe_src) {
+                    if is_kodik_blocked_html(&iframe_html) {
+                        continue;
+                    }
+                    let iframe_origin = origin_from_url(&iframe_final_url);
+                    let (parsed_inner, _) = parse_kodik_translations_html(&iframe_html, &iframe_origin);
+                    translations = parsed_inner;
+                    if translations.is_empty() {
+                        translations.push(KodikTranslation {
+                            title: "Kodik (Все озвучки)".to_string(),
+                            embed_url: iframe_final_url,
+                            episodes_count: 0,
+                            is_subtitles: false,
+                            is_movie: false,
+                            is_fallback_find_player: true,
+                        });
+                    }
+                    return Ok(KodikCatalog {
+                        browser_url: url,
+                        translations,
+                    });
+                }
             }
         }
+
+        if is_kodik_blocked_html(&html) {
+            continue;
+        }
+
+        if translations.is_empty() {
+            translations.push(KodikTranslation {
+                title: "Kodik (Все озвучки)".to_string(),
+                embed_url: url.clone(),
+                episodes_count: 0,
+                is_subtitles: false,
+                is_movie: false,
+                is_fallback_find_player: true,
+            });
+        }
+
+        return Ok(KodikCatalog {
+            browser_url: url,
+            translations,
+        });
     }
 
-    Err("Плеер Kodik временно недоступен в вашей сети".to_string())
+    Err("Плеер Kodik недоступен в вашей сети или заблокирован в регионе".to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -979,5 +1290,60 @@ mod tests {
         assert!(is_newer_version("v2.0.0", "v1.3.0"));
         assert!(!is_newer_version("v1.3.0", "1.3.0"));
         assert!(!is_newer_version("v1.2.9", "1.3.0"));
+    }
+
+    #[test]
+    fn parses_kodik_serial_and_movie_translations() {
+        let serial_html = r#"
+        <div class="serial-series-box">
+          <select>
+            <option value="1">1 серия</option>
+            <option value="12">12 серия</option>
+          </select>
+        </div>
+        <div class="serial-translations-box">
+          <select>
+            <option value="610" data-media-id="111" data-media-hash="aaa111" data-media-type="serial" data-translation-type="voice" data-title="AniDUB">AniDUB (12 эп.)</option>
+            <option value="611" data-media-id="222" data-media-hash="bbb222" data-media-type="serial" data-translation-type="subtitles" data-title="Crunchyroll">Crunchyroll</option>
+          </select>
+        </div>"#;
+        let (trs, max_ep) = super::parse_kodik_translations_html(serial_html, "https://kodik.info");
+        assert_eq!(max_ep, 12);
+        assert_eq!(trs.len(), 2);
+        assert_eq!(trs[0].title, "AniDUB");
+        assert_eq!(trs[0].embed_url, "https://kodik.info/serial/111/aaa111/720p");
+        assert_eq!(trs[0].episodes_count, 12);
+        assert!(!trs[0].is_subtitles);
+        assert!(!trs[0].is_movie);
+        assert_eq!(trs[1].title, "Crunchyroll (Субтитры)");
+        assert!(trs[1].is_subtitles);
+
+        let serialized = serde_json::to_value(&trs[0]).unwrap();
+        assert!(serialized.get("embedUrl").is_some());
+        assert!(serialized.get("episodesCount").is_some());
+
+        let movie_html = r#"
+        <div class="movie-translations-box">
+          <select>
+            <option value="700" data-media-id="333" data-media-hash="ccc333" data-media-type="video" data-translation-type="voice">Студийная Банда &amp; Co</option>
+          </select>
+        </div>"#;
+        let (mtrs, _) = super::parse_kodik_translations_html(movie_html, "https://kodik.biz/");
+        assert_eq!(mtrs.len(), 1);
+        assert_eq!(mtrs[0].title, "Студийная Банда & Co");
+        assert_eq!(mtrs[0].embed_url, "https://kodik.biz/video/333/ccc333/720p");
+        assert!(mtrs[0].is_movie);
+        assert_eq!(mtrs[0].episodes_count, 1);
+    }
+
+    #[test]
+    fn detects_kodik_blocked_html() {
+        assert!(super::is_kodik_blocked_html("<html><body>Error code: 5</body></html>"));
+        assert!(super::is_kodik_blocked_html("<html><body>Видео недоступно в вашей стране</body></html>"));
+        let valid = format!(
+            "<html><body><div class=\"serial-translations-box\"><select><option data-media-id=\"1\" data-media-hash=\"a\">Test</option></select></div>{}</body></html>",
+            "x".repeat(2100)
+        );
+        assert!(!super::is_kodik_blocked_html(&valid));
     }
 }
