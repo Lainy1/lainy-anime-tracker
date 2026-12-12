@@ -39,7 +39,7 @@ data class AnimeRelease(
     }
 
     fun effectiveShikimoriId(): Long? =
-        shikimoriId ?: if (source == AnimeSource.Shikimori && id > 0L) id else null
+        shikimoriId?.takeIf { it > 0L } ?: if (source == AnimeSource.Shikimori && id > 0L) id else null
 
     fun toWatchedEntry(): WatchedEntry = WatchedEntry(
         id = id,
@@ -85,7 +85,7 @@ data class WatchedEntry(
         description = description,
         posterUrl = normalizeCachedPosterUrl(posterUrl, source),
         thumbUrl = normalizeCachedPosterUrl(thumbUrl, source),
-        shikimoriId = shikimoriId ?: if (source == AnimeSource.Shikimori && id > 0L) id else null,
+        shikimoriId = shikimoriId?.takeIf { it > 0L } ?: if (source == AnimeSource.Shikimori && id > 0L) id else null,
         genres = genres
     )
 
@@ -158,6 +158,14 @@ data class WatchedEntry(
     }
 }
 
+data class AnimeEpisode(
+    val ordinal: Double? = null,
+    val name: String? = null,
+    val hls480: String? = null,
+    val hls720: String? = null,
+    val hls1080: String? = null
+)
+
 fun JSONObject.optStringOrNull(key: String): String? {
     if (!has(key) || isNull(key)) return null
     val s = optString(key, "")
@@ -167,6 +175,12 @@ fun JSONObject.optStringOrNull(key: String): String? {
 fun JSONObject.optIntOrNull(key: String): Int? {
     if (!has(key) || isNull(key)) return null
     return optInt(key)
+}
+
+fun JSONObject.optDoubleOrNull(key: String): Double? {
+    if (!has(key) || isNull(key)) return null
+    val d = optDouble(key, Double.NaN)
+    return if (d.isNaN()) null else d
 }
 
 fun normalizeAniLibertyUrl(path: String): String = when {

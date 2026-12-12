@@ -195,16 +195,124 @@ pub fn search_releases(query: &str) -> Result<Vec<AnimeRelease>, String> {
     }
 }
 
+pub fn normalize_title_for_match(title: &str) -> String {
+    title
+        .to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn score_title_match(query: &str, candidate: &str) -> u32 {
+    let q = normalize_title_for_match(query);
+    let c = normalize_title_for_match(candidate);
+    if q.is_empty() || c.is_empty() {
+        return 0;
+    }
+    if c == q {
+        return 1000;
+    }
+
+    let q_tokens: HashSet<&str> = q.split_whitespace().collect();
+    let c_tokens: HashSet<&str> = c.split_whitespace().collect();
+    if q_tokens.is_empty() || c_tokens.is_empty() {
+        return 0;
+    }
+
+    let q_chars = q.chars().count();
+    let c_chars = c.chars().count();
+    if c.starts_with(&format!("{q} ")) {
+        return 850 - c_chars.saturating_sub(q_chars).min(150) as u32;
+    }
+    if q.starts_with(&format!("{c} ")) && c_tokens.len() * 2 >= q_tokens.len() {
+        return 800 - q_chars.saturating_sub(c_chars).min(150) as u32;
+    }
+
+    let common = q_tokens.intersection(&c_tokens).count();
+    if common == 0 {
+        return 0;
+    }
+    let union = q_tokens.union(&c_tokens).count();
+    let jaccard = common as f64 / union as f64;
+    let coverage = common as f64 / q_tokens.len() as f64;
+    if jaccard >= 0.5 || (coverage >= 0.75 && common >= 2) {
+        300 + (jaccard * 400.0) as u32 + (coverage * 100.0) as u32
+    } else {
+        0
+    }
+}
+
+fn best_score_for_candidate(query: &str, russian: Option<&str>, english: Option<&str>) -> u32 {
+    let s1 = russian.map(|r| score_title_match(query, r)).unwrap_or(0);
+    let s2 = english.map(|e| score_title_match(query, e)).unwrap_or(0);
+    s1.max(s2)
+}
+
+fn query_shikimori_and_pick_best(search_query: &str, score_against: &str) -> Option<u64> {
+    let encoded = percent_encode(search_query);
+    let url = format!("{SHIKIMORI_BASE_URL}/api/animes?search={encoded}&limit=5");
+    let body = get_json_text(&url).ok()?;
+    let items = serde_json::from_str::<Vec<ShikimoriAnime>>(&body).ok()?;
+    let mut best: Option<(u64, u32)> = None;
+    for s in items {
+        if s.id == 0 {
+            continue;
+        }
+        let russian = s.russian.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        let score = best_score_for_candidate(score_against, russian, Some(&s.name));
+        if score >= 450 && best.map(|(_, b)| score > b).unwrap_or(true) {
+            best = Some((s.id, score));
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
 fn find_shikimori_id_by_query(query: &str) -> Option<u64> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let encoded = percent_encode(trimmed);
-    let url = format!("{SHIKIMORI_BASE_URL}/api/animes?search={encoded}&limit=1");
-    let body = get_json_text(&url).ok()?;
-    let items = serde_json::from_str::<Vec<ShikimoriAnime>>(&body).ok()?;
-    items.into_iter().next().map(|s| s.id).filter(|&id| id > 0)
+    if let Some(id) = query_shikimori_and_pick_best(trimmed, trimmed) {
+        return Some(id);
+    }
+    let cleaned = normalize_title_for_match(trimmed);
+    if !cleaned.is_empty() && cleaned != trimmed {
+        return query_shikimori_and_pick_best(&cleaned, trimmed);
+    }
+    None
+}
+
+fn find_best_aniliberty_match(title: &str, english_title: Option<&str>) -> Option<AnimeRelease> {
+    for q in [Some(title), english_title].into_iter().flatten() {
+        let trimmed = q.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(items) = search_aniliberty(&percent_encode(trimmed)) {
+            let mut best: Option<(AnimeRelease, u32)> = None;
+            for item in items {
+                if item.id == 0 {
+                    continue;
+                }
+                let score = best_score_for_candidate(
+                    trimmed,
+                    Some(&item.name.main),
+                    item.name.english.as_deref(),
+                );
+                if score >= 500 && best.as_ref().map(|(_, b)| score > *b).unwrap_or(true) {
+                    best = Some((item, score));
+                }
+            }
+            if let Some((item, _)) = best {
+                return Some(item);
+            }
+        }
+    }
+    None
 }
 
 fn map_shikimori_kind_label(kind: &str) -> &str {
@@ -299,7 +407,13 @@ pub fn fetch_anime_metadata(
     id: u64,
     existing_shikimori_id: Option<u64>,
 ) -> Result<FetchedMetadata, String> {
+    let franchise_base = crate::storage::extract_franchise_name(title);
+    let franchise_alt = (!franchise_base.is_empty()
+        && !franchise_base.eq_ignore_ascii_case(title.trim()))
+    .then_some(franchise_base.as_str());
+
     let target_sh_id = existing_shikimori_id
+        .filter(|&v| v > 0)
         .or_else(|| {
             if source == AnimeSource::Shikimori && id > 0 {
                 Some(id)
@@ -308,7 +422,8 @@ pub fn fetch_anime_metadata(
             }
         })
         .or_else(|| find_shikimori_id_by_query(title))
-        .or_else(|| english_title.and_then(find_shikimori_id_by_query));
+        .or_else(|| english_title.and_then(find_shikimori_id_by_query))
+        .or_else(|| franchise_alt.and_then(find_shikimori_id_by_query));
 
     if let Some(sh_id) = target_sh_id {
         if let Ok(meta) = fetch_shikimori_details(sh_id) {
@@ -316,28 +431,22 @@ pub fn fetch_anime_metadata(
         }
     }
 
-    let trimmed = title.trim();
-    if !trimmed.is_empty() {
-        let encoded = percent_encode(trimmed);
-        if let Ok(items) = search_aniliberty(&encoded) {
-            if let Some(first) = items.into_iter().next() {
-                return Ok(FetchedMetadata {
-                    shikimori_id: None,
-                    poster_url: first.poster_full_url(),
-                    thumb_url: first.poster_thumb_url(),
-                    description: first
-                        .description
-                        .as_deref()
-                        .map(clean_markup)
-                        .filter(|s| !s.trim().is_empty()),
-                    episodes_total: first.episodes_total,
-                    year: first.year,
-                    genres: first.genres,
-                    release_type: first.release_type.and_then(|t| t.description.or(t.value)),
-                    age_rating: first.age_rating.and_then(|a| a.label),
-                });
-            }
-        }
+    if let Some(best) = find_best_aniliberty_match(title, english_title) {
+        return Ok(FetchedMetadata {
+            shikimori_id: None,
+            poster_url: best.poster_full_url(),
+            thumb_url: best.poster_thumb_url(),
+            description: best
+                .description
+                .as_deref()
+                .map(clean_markup)
+                .filter(|s| !s.trim().is_empty()),
+            episodes_total: best.episodes_total,
+            year: best.year,
+            genres: best.genres,
+            release_type: best.release_type.and_then(|t| t.description.or(t.value)),
+            age_rating: best.age_rating.and_then(|a| a.label),
+        });
     }
 
     Err("Метаданные не найдены".to_string())
@@ -352,20 +461,9 @@ pub fn fetch_aniliberty_episodes(
     let al_id = if source == AnimeSource::AniLiberty && id > 0 {
         id
     } else {
-        let mut found = None;
-        for q in [Some(title), english_title].into_iter().flatten() {
-            let trimmed = q.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(items) = search_aniliberty(&percent_encode(trimmed)) {
-                if let Some(first) = items.into_iter().find(|r| r.id > 0) {
-                    found = Some(first.id);
-                    break;
-                }
-            }
-        }
-        found.ok_or_else(|| "Релиз не найден на AniLiberty".to_string())?
+        find_best_aniliberty_match(title, english_title)
+            .map(|r| r.id)
+            .ok_or_else(|| "Релиз не найден на AniLiberty".to_string())?
     };
 
     let url = format!("{BASE_URL}/api/v1/anime/releases/{al_id}");
@@ -488,7 +586,7 @@ pub fn download_image(url: &str) -> Result<ColorImage, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::merge_and_rank_results;
+    use super::{merge_and_rank_results, score_title_match};
     use crate::models::{AnimeName, AnimeRelease, AnimeSource};
 
     fn mk_release(id: u64, source: AnimeSource, title: &str) -> AnimeRelease {
@@ -525,5 +623,15 @@ mod tests {
         assert!(merged[0].display_title().starts_with("Мастер фруктов"));
         assert_eq!(merged[1].source, AnimeSource::AniLiberty);
         assert_eq!(merged[1].display_title(), "Мастер меча");
+    }
+
+    #[test]
+    fn scores_title_matches_accurately() {
+        assert_eq!(score_title_match("Звёздное дитя", "Звёздное дитя"), 1000);
+        assert_eq!(score_title_match("Звёздное дитя", "Звездное дитя"), 1000);
+        assert_eq!(
+            score_title_match("Звёздное дитя", "Звёздные войны: Видения"),
+            0
+        );
     }
 }

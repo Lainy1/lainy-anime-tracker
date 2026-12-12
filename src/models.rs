@@ -105,7 +105,7 @@ impl AnimeRelease {
     }
 
     pub fn effective_shikimori_id(&self) -> Option<u64> {
-        self.shikimori_id.or_else(|| {
+        self.shikimori_id.filter(|&id| id > 0).or_else(|| {
             if self.source == AnimeSource::Shikimori && self.id > 0 {
                 Some(self.id)
             } else {
@@ -230,7 +230,7 @@ impl From<&WatchedEntry> for AnimeRelease {
             } else {
                 None
             },
-            shikimori_id: w.shikimori_id.or_else(|| {
+            shikimori_id: w.shikimori_id.filter(|&id| id > 0).or_else(|| {
                 if w.source == AnimeSource::Shikimori && w.id > 0 {
                     Some(w.id)
                 } else {
