@@ -433,6 +433,34 @@ pub fn clean_markup(input: &str) -> String {
     out.trim().to_string()
 }
 
+pub fn probe_kodik_player_url(shikimori_id: u64) -> Result<String, String> {
+    let probe_agent = ureq::AgentBuilder::new()
+        .redirects(5)
+        .timeout_connect(Duration::from_secs(3))
+        .timeout_read(Duration::from_secs(3))
+        .user_agent(USER_AGENT)
+        .build();
+
+    let candidates = [
+        format!("https://kodik.cc/find-player?shikimoriID={shikimori_id}"),
+        format!("https://kodik.info/find-player?shikimoriID={shikimori_id}"),
+    ];
+
+    for url in candidates {
+        if let Ok(resp) = probe_agent
+            .get(&url)
+            .set("Referer", "https://shikimori.one/")
+            .call()
+        {
+            if resp.status() < 400 {
+                return Ok(url);
+            }
+        }
+    }
+
+    Err("Плеер Kodik не ответил за 3 сек.".to_string())
+}
+
 pub fn download_image(url: &str) -> Result<ColorImage, String> {
     let normalized = url
         .replace("https://shikimori.io/", &format!("{SHIKIMORI_BASE_URL}/"))

@@ -46,6 +46,7 @@ type SearchMsg = (u64, Result<Vec<AnimeRelease>, String>);
 type ImageMsg = (String, Result<ColorImage, String>);
 type DetailMsg = (String, Result<FetchedMetadata, String>);
 type EpisodesMsg = (String, Result<Vec<AnimeEpisode>, String>);
+type KodikProbeMsg = (u64, Result<String, String>);
 
 enum FirebaseMsg {
     AuthSuccess {
@@ -99,6 +100,8 @@ struct AniLibertyApp {
     detail_rx: Receiver<DetailMsg>,
     episodes_tx: Sender<EpisodesMsg>,
     episodes_rx: Receiver<EpisodesMsg>,
+    kodik_tx: Sender<KodikProbeMsg>,
+    kodik_rx: Receiver<KodikProbeMsg>,
 
     // In-memory texture & metadata cache
     app_logo: Option<TextureHandle>,
@@ -113,6 +116,8 @@ struct AniLibertyApp {
     player_webview_failed: bool,
     player_tab: PlayerTab,
     player_loaded_url: Option<String>,
+    kodik_probing_id: Option<u64>,
+    kodik_resolved_urls: HashMap<u64, Result<String, String>>,
     al_loaded_stream_key: Option<String>,
     al_episodes_key: Option<String>,
     al_episodes: Vec<AnimeEpisode>,
@@ -131,6 +136,7 @@ impl AniLibertyApp {
         let (image_tx, image_rx) = mpsc::channel();
         let (detail_tx, detail_rx) = mpsc::channel();
         let (episodes_tx, episodes_rx) = mpsc::channel();
+        let (kodik_tx, kodik_rx) = mpsc::channel();
         let (firebase_tx, firebase_rx) = mpsc::channel();
 
         let firebase_cfg = FirebaseConfig::load(&storage::data_dir());
@@ -168,6 +174,8 @@ impl AniLibertyApp {
             detail_rx,
             episodes_tx,
             episodes_rx,
+            kodik_tx,
+            kodik_rx,
             app_logo,
             textures: HashMap::new(),
             loading_images: HashSet::new(),
@@ -178,6 +186,8 @@ impl AniLibertyApp {
             player_webview_failed: false,
             player_tab: PlayerTab::Kodik,
             player_loaded_url: None,
+            kodik_probing_id: None,
+            kodik_resolved_urls: HashMap::new(),
             al_loaded_stream_key: None,
             al_episodes_key: None,
             al_episodes: Vec::new(),
@@ -261,12 +271,32 @@ impl AniLibertyApp {
                         self.al_episodes_error = None;
                         self.al_selected_ep = 0;
                         self.al_loaded_stream_key = None;
+                        if self.player_tab == PlayerTab::Kodik && !self.al_episodes.is_empty() {
+                            if let Screen::Detail(ref r) = self.screen {
+                                if let Some(sh_id) = r.effective_shikimori_id() {
+                                    if matches!(self.kodik_resolved_urls.get(&sh_id), Some(Err(_))) {
+                                        self.player_tab = PlayerTab::AniLiberty;
+                                    }
+                                }
+                            }
+                        }
                     }
                     Err(err) => {
                         self.al_episodes.clear();
                         self.al_episodes_error = Some(err);
                     }
                 }
+            }
+        }
+
+        while let Ok((sh_id, res)) = self.kodik_rx.try_recv() {
+            if self.kodik_probing_id == Some(sh_id) {
+                self.kodik_probing_id = None;
+            }
+            let is_err = res.is_err();
+            self.kodik_resolved_urls.insert(sh_id, res);
+            if is_err && self.player_tab == PlayerTab::Kodik && !self.al_episodes.is_empty() {
+                self.player_tab = PlayerTab::AniLiberty;
             }
         }
 
@@ -452,9 +482,28 @@ impl AniLibertyApp {
         });
     }
 
+    fn ensure_kodik_url(&mut self, ctx: &egui::Context, sh_id: u64) {
+        if self.kodik_resolved_urls.contains_key(&sh_id) || self.kodik_probing_id == Some(sh_id) {
+            return;
+        }
+        self.kodik_probing_id = Some(sh_id);
+        let tx = self.kodik_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = api::probe_kodik_player_url(sh_id);
+            let _ = tx.send((sh_id, res));
+            ctx_clone.request_repaint();
+        });
+    }
+
     fn open_detail(&mut self, release: AnimeRelease) {
-        self.player_tab = PlayerTab::Kodik;
+        self.player_tab = if release.source == AnimeSource::AniLiberty {
+            PlayerTab::AniLiberty
+        } else {
+            PlayerTab::Kodik
+        };
         self.player_loaded_url = None;
+        self.kodik_probing_id = None;
         self.al_loaded_stream_key = None;
         self.al_episodes_key = None;
         self.al_episodes.clear();
@@ -1206,13 +1255,6 @@ impl AniLibertyApp {
             if back_clicked {
                 go_back = true;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(APP_VERSION)
-                        .size(12.0)
-                        .color(Color32::from_rgb(125, 140, 170)),
-                );
-            });
         });
 
         ui.add_space(10.0);
@@ -1231,28 +1273,76 @@ impl AniLibertyApp {
             false
         };
 
+        // Always fetch AniLiberty episodes in background so episode strip & fallback work seamlessly
+        self.ensure_al_episodes(ctx, &release);
+
         let poster_url = release.poster_full_url();
         let watched = self.is_watched(&release);
         let mut toggle_clicked = false;
+        let mut player_target: Option<(egui::Rect, PlayerContent)> = None;
+
+        let sh_id = release.effective_shikimori_id();
+        if let Some(id) = sh_id {
+            if self.player_tab == PlayerTab::Kodik {
+                self.ensure_kodik_url(ctx, id);
+            }
+        }
+        let kodik_fallback_url =
+            sh_id.map(|id| format!("https://kodik.cc/find-player?shikimoriID={id}"));
+
+        let total_avail_h = ui.available_height().max(420.0);
+        let left_w = 260.0_f32;
 
         ui.horizontal_top(|ui| {
-            // Left: Poster
-            let poster_size = Vec2::new(180.0, 255.0);
-            egui::Frame::none()
-                .fill(Color32::from_rgb(24, 28, 37))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 72)))
-                .rounding(Rounding::same(8.0))
-                .show(ui, |ui| {
-                    if let Some(url) = poster_url.as_deref() {
-                        match self.get_or_load_image(ctx, url) {
-                            ImageState::Loaded(tex) => {
-                                ui.add(
-                                    egui::Image::new(tex)
-                                        .fit_to_exact_size(poster_size)
-                                        .rounding(Rounding::same(8.0)),
-                                );
-                            }
-                            ImageState::Loading => {
+            // ==================== LEFT COLUMN (fixed width ~260px) ====================
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, total_avail_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    // 1. Poster (2:3 aspect ratio, rounded)
+                    let poster_size = Vec2::new(240.0, 360.0);
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(24, 28, 37))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 72)))
+                        .rounding(Rounding::same(10.0))
+                        .show(ui, |ui| {
+                            if let Some(url) = poster_url.as_deref() {
+                                match self.get_or_load_image(ctx, url) {
+                                    ImageState::Loaded(tex) => {
+                                        ui.add(
+                                            egui::Image::new(tex)
+                                                .fit_to_exact_size(poster_size)
+                                                .rounding(Rounding::same(10.0)),
+                                        );
+                                    }
+                                    ImageState::Loading => {
+                                        ui.allocate_ui_with_layout(
+                                            poster_size,
+                                            egui::Layout::centered_and_justified(
+                                                egui::Direction::LeftToRight,
+                                            ),
+                                            |ui| {
+                                                ui.spinner();
+                                            },
+                                        );
+                                    }
+                                    ImageState::Failed => {
+                                        ui.allocate_ui_with_layout(
+                                            poster_size,
+                                            egui::Layout::centered_and_justified(
+                                                egui::Direction::LeftToRight,
+                                            ),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new("Нет постера")
+                                                        .color(Color32::GRAY)
+                                                        .size(13.5),
+                                                );
+                                            },
+                                        );
+                                    }
+                                }
+                            } else if is_loading_meta {
                                 ui.allocate_ui_with_layout(
                                     poster_size,
                                     egui::Layout::centered_and_justified(
@@ -1262,8 +1352,7 @@ impl AniLibertyApp {
                                         ui.spinner();
                                     },
                                 );
-                            }
-                            ImageState::Failed => {
+                            } else {
                                 ui.allocate_ui_with_layout(
                                     poster_size,
                                     egui::Layout::centered_and_justified(
@@ -1278,387 +1367,494 @@ impl AniLibertyApp {
                                     },
                                 );
                             }
+                        });
+
+                    ui.add_space(10.0);
+
+                    // 2. Compact 2-line grey metadata block under poster
+                    let mut line1_parts = Vec::new();
+                    if let Some(t) = release.type_label() {
+                        line1_parts.push(t.to_string());
+                    }
+                    if let Some(ep) = release.episodes_total {
+                        line1_parts.push(format!("{ep} сер."));
+                    }
+                    if let Some(year) = release.year {
+                        line1_parts.push(year.to_string());
+                    }
+
+                    let mut line2_parts = Vec::new();
+                    if !release.genres.is_empty() {
+                        line2_parts.push(release.genres.join(", "));
+                    }
+                    if let Some(age) = release.age_rating.as_ref().and_then(|a| a.label.as_deref())
+                    {
+                        line2_parts.push(age.to_string());
+                    }
+
+                    if !line1_parts.is_empty() {
+                        let mut l1 = line1_parts.join(" • ");
+                        if !line2_parts.is_empty() {
+                            l1.push_str(" •");
                         }
-                    } else if is_loading_meta {
-                        ui.allocate_ui_with_layout(
-                            poster_size,
-                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                            |ui| {
-                                ui.spinner();
-                            },
-                        );
-                    } else {
-                        ui.allocate_ui_with_layout(
-                            poster_size,
-                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                            |ui| {
-                                ui.label(
-                                    RichText::new("Нет постера")
-                                        .color(Color32::GRAY)
-                                        .size(13.5),
-                                );
-                            },
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(l1)
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(155, 165, 184)),
+                            )
+                            .wrap(),
                         );
                     }
-                });
+                    if !line2_parts.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(line2_parts.join(" • "))
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(140, 152, 174)),
+                            )
+                            .wrap(),
+                        );
+                    }
+
+                    // 3. Version v1.1.0 pinned at the bottom-left corner
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        ui.label(
+                            RichText::new(APP_VERSION)
+                                .size(11.5)
+                                .color(Color32::from_rgb(108, 120, 145)),
+                        );
+                    });
+                },
+            );
 
             ui.add_space(16.0);
 
-            // Right: Info & Action
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(release.display_title())
-                        .size(20.0)
-                        .strong()
-                        .color(Color32::from_rgb(242, 245, 250)),
-                );
-
-                if let Some(eng) = &release.name.english {
-                    if !eng.trim().is_empty() {
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(eng)
-                                .size(13.5)
-                                .color(Color32::from_rgb(155, 165, 184)),
-                        );
-                    }
-                }
-
-                ui.add_space(8.0);
-
-                // Metadata badges
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(year) = release.year {
-                        info_chip(ui, &format!("{year} г."));
-                    }
-                    if let Some(t) = release.type_label() {
-                        info_chip(ui, t);
-                    }
-                    if let Some(ep) = release.episodes_total {
-                        info_chip(ui, &format!("{ep} эп."));
-                    }
-                    if let Some(age) = release.age_rating.as_ref().and_then(|a| a.label.as_deref()) {
-                        info_chip(ui, age);
-                    }
-                });
-
-                if !release.genres.is_empty() {
-                    ui.add_space(5.0);
-                    ui.label(
-                        RichText::new(format!("Жанры: {}", release.genres.join(", ")))
-                            .size(12.5)
-                            .color(Color32::from_rgb(140, 160, 196)),
-                    );
-                }
-
-                ui.add_space(10.0);
-
-                // Primary watched button
-                let (btn_text, btn_fill, text_color) = if watched {
-                    (
-                        "В просмотренных ✓",
-                        Color32::from_rgb(38, 102, 68),
-                        Color32::from_rgb(225, 250, 235),
-                    )
-                } else {
-                    (
-                        "Добавить в просмотренные",
-                        Color32::from_rgb(66, 118, 218),
-                        Color32::WHITE,
-                    )
-                };
-
-                let btn = ui
-                    .scope(|ui| {
-                        ui.spacing_mut().button_padding = Vec2::new(16.0, 8.0);
-                        ui.add(
-                            egui::Button::new(
-                                RichText::new(btn_text)
-                                    .size(14.0)
-                                    .strong()
-                                    .color(text_color),
-                            )
-                            .fill(btn_fill)
-                            .rounding(Rounding::same(8.0)),
+            // ==================== RIGHT COLUMN (remaining width) ====================
+            let right_w = ui.available_width().max(260.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, total_avail_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    // 1. Large title
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(release.display_title())
+                                .size(22.0)
+                                .strong()
+                                .color(Color32::from_rgb(242, 245, 250)),
                         )
-                    })
-                    .inner;
-                let btn = if watched {
-                    btn.on_hover_text("Нажмите, чтобы убрать из просмотренных")
-                } else {
-                    btn
-                };
-                if btn.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    toggle_clicked = true;
-                }
+                        .wrap(),
+                    );
 
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
+                    if let Some(eng) = &release.name.english {
+                        if !eng.trim().is_empty() && eng.trim() != release.display_title() {
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(eng)
+                                        .size(13.5)
+                                        .color(Color32::from_rgb(155, 165, 184)),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
 
-                if is_loading_meta && needs_desc {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new("Загрузка описания и постера...")
-                                .size(13.5)
-                                .color(Color32::from_rgb(160, 170, 188)),
-                        );
-                    });
-                } else {
-                    let desc = release
-                        .description
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Описание отсутствует.");
+                    ui.add_space(10.0);
 
-                    egui::ScrollArea::vertical()
-                        .id_salt("detail_desc_scroll")
-                        .max_height(130.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
+                    // 2. Green status button
+                    let (btn_text, btn_fill, text_color) = if watched {
+                        (
+                            "В просмотренных ✓",
+                            Color32::from_rgb(38, 102, 68),
+                            Color32::from_rgb(225, 250, 235),
+                        )
+                    } else {
+                        (
+                            "Добавить в просмотренные",
+                            Color32::from_rgb(66, 118, 218),
+                            Color32::WHITE,
+                        )
+                    };
+
+                    let btn = ui
+                        .scope(|ui| {
+                            ui.spacing_mut().button_padding = Vec2::new(18.0, 8.0);
+                            ui.add(
+                                egui::Button::new(
+                                    RichText::new(btn_text)
+                                        .size(14.0)
+                                        .strong()
+                                        .color(text_color),
+                                )
+                                .fill(btn_fill)
+                                .rounding(Rounding::same(8.0)),
+                            )
+                        })
+                        .inner;
+                    let btn = if watched {
+                        btn.on_hover_text("Нажмите, чтобы убрать из просмотренных")
+                    } else {
+                        btn
+                    };
+                    if btn.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        toggle_clicked = true;
+                    }
+
+                    ui.add_space(10.0);
+
+                    // 3. Description with proper wrapping and bottom padding
+                    if is_loading_meta && needs_desc {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
                             ui.label(
-                                RichText::new(desc)
+                                RichText::new("Загрузка описания и постера...")
                                     .size(13.5)
-                                    .color(Color32::from_rgb(205, 212, 224)),
+                                    .color(Color32::from_rgb(160, 170, 188)),
                             );
                         });
-                }
-            });
-        });
-
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        // --- ONLINE PLAYER SECTION ---
-        let mut player_target: Option<(egui::Rect, PlayerContent)> = None;
-        let sh_id = release.effective_shikimori_id();
-        let kodik_url = sh_id.map(|id| format!("https://kodik.cc/find-player?shikimoriID={id}"));
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("▶ Онлайн-плеер")
-                    .size(15.5)
-                    .strong()
-                    .color(Color32::from_rgb(240, 245, 255)),
-            );
-            ui.add_space(8.0);
-
-            let kodik_active = self.player_tab == PlayerTab::Kodik;
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Kodik (все озвучки)")
-                            .size(12.5)
-                            .color(if kodik_active {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_rgb(180, 195, 220)
-                            }),
-                    )
-                    .fill(if kodik_active {
-                        Color32::from_rgb(66, 118, 218)
                     } else {
-                        Color32::from_rgb(28, 34, 48)
-                    })
-                    .rounding(Rounding::same(6.0)),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                self.player_tab = PlayerTab::Kodik;
-            }
+                        let desc = release
+                            .description
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Описание отсутствует.");
 
-            let al_active = self.player_tab == PlayerTab::AniLiberty;
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("AniLiberty (HLS)")
-                            .size(12.5)
-                            .color(if al_active {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_rgb(180, 195, 220)
-                            }),
-                    )
-                    .fill(if al_active {
-                        Color32::from_rgb(66, 118, 218)
-                    } else {
-                        Color32::from_rgb(28, 34, 48)
-                    })
-                    .rounding(Rounding::same(6.0)),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                self.player_tab = PlayerTab::AniLiberty;
-                self.ensure_al_episodes(ctx, &release);
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(url) = kodik_url.as_deref() {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Открыть плеер в браузере")
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(220, 230, 250)),
-                            )
-                            .fill(Color32::from_rgb(28, 34, 48))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(54, 68, 102)))
-                            .rounding(Rounding::same(6.0)),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        open_in_browser(url);
+                        egui::ScrollArea::vertical()
+                            .id_salt("detail_desc_scroll")
+                            .max_height(120.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(desc)
+                                            .size(13.5)
+                                            .color(Color32::from_rgb(205, 212, 224)),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(12.0);
+                            });
                     }
-                }
-            });
-        });
 
-        if self.player_tab == PlayerTab::AniLiberty {
-            self.ensure_al_episodes(ctx, &release);
-            if !self.al_episodes.is_empty() {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Серия:").size(12.5).color(Color32::GRAY));
-                    let ep_count = self.al_episodes.len();
-                    let sel = self.al_selected_ep.min(ep_count - 1);
-                    let cur_label = self.al_episodes[sel]
-                        .ordinal
-                        .map(|o| format!("Серия {}", o))
-                        .unwrap_or_else(|| format!("Серия {}", sel + 1));
-                    egui::ComboBox::from_id_salt("al_ep_combo")
-                        .selected_text(cur_label)
-                        .show_ui(ui, |ui| {
-                            for (idx, ep) in self.al_episodes.iter().enumerate() {
-                                let label = ep
-                                    .ordinal
-                                    .map(|o| format!("Серия {}", o))
-                                    .unwrap_or_else(|| format!("Серия {}", idx + 1));
-                                if ui.selectable_label(idx == sel, label).clicked() {
-                                    self.al_selected_ep = idx;
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // 4. Online Player block
+                    // Top player control bar in one horizontal line
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("▶ Онлайн Плеер")
+                                .size(15.0)
+                                .strong()
+                                .color(Color32::from_rgb(240, 245, 255)),
+                        );
+                        ui.add_space(8.0);
+
+                        let voice_label = match self.player_tab {
+                            PlayerTab::AniLiberty => "Озвучка: AniLiberty (Дубляж)",
+                            PlayerTab::Kodik => "Озвучка: Kodik (Все озвучки)",
+                        };
+                        egui::ComboBox::from_id_salt("player_voice_combo")
+                            .selected_text(RichText::new(voice_label).size(12.5))
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.player_tab == PlayerTab::AniLiberty,
+                                        "AniLiberty (Дубляж / HLS)",
+                                    )
+                                    .clicked()
+                                {
+                                    self.player_tab = PlayerTab::AniLiberty;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        self.player_tab == PlayerTab::Kodik,
+                                        "Kodik (Все озвучки / Субтитры)",
+                                    )
+                                    .clicked()
+                                {
+                                    self.player_tab = PlayerTab::Kodik;
+                                }
+                            });
+
+                        if self.player_tab == PlayerTab::AniLiberty && !self.al_episodes.is_empty()
+                        {
+                            for q in [1080u16, 720, 480] {
+                                let active = self.al_selected_quality == q;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(format!("{q}p"))
+                                                .size(11.5)
+                                                .color(if active {
+                                                    Color32::WHITE
+                                                } else {
+                                                    Color32::from_rgb(165, 178, 200)
+                                                }),
+                                        )
+                                        .fill(if active {
+                                            Color32::from_rgb(66, 118, 218)
+                                        } else {
+                                            Color32::from_rgb(26, 32, 46)
+                                        })
+                                        .rounding(Rounding::same(5.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.al_selected_quality = q;
+                                }
+                            }
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(url) = kodik_fallback_url.as_deref() {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("В браузере")
+                                                .size(12.0)
+                                                .color(Color32::from_rgb(220, 230, 250)),
+                                        )
+                                        .fill(Color32::from_rgb(28, 34, 48))
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            Color32::from_rgb(54, 68, 102),
+                                        ))
+                                        .rounding(Rounding::same(6.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    open_in_browser(url);
                                 }
                             }
                         });
+                    });
 
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Качество:").size(12.5).color(Color32::GRAY));
-                    for q in [1080u16, 720, 480] {
-                        let active = self.al_selected_quality == q;
-                        if ui
-                            .selectable_label(active, format!("{q}p"))
-                            .clicked()
-                        {
-                            self.al_selected_quality = q;
-                        }
-                    }
-                });
-            }
-        }
-
-        ui.add_space(6.0);
-
-        let player_height = ui.available_height().max(260.0);
-        let player_size = Vec2::new(ui.available_width().max(200.0), player_height);
-        let frame_resp = egui::Frame::none()
-            .fill(Color32::from_rgb(8, 10, 15))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 68)))
-            .rounding(Rounding::same(8.0))
-            .show(ui, |ui| {
-                ui.allocate_ui_with_layout(
-                    player_size,
-                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                    |ui| {
-                        match self.player_tab {
-                            PlayerTab::Kodik => {
-                                if self.player_webview_failed {
-                                    ui.label(
-                                        RichText::new("WebView2 недоступен. Нажмите «Открыть плеер в браузере».")
-                                            .color(Color32::from_rgb(230, 160, 120))
-                                            .size(13.5),
-                                    );
-                                } else if let Some(url) = kodik_url {
-                                    player_target = Some((ui.max_rect(), PlayerContent::Url(url)));
-                                } else if is_loading_meta {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label(
-                                            RichText::new("Поиск плеера по Shikimori ID...")
-                                                .color(Color32::GRAY)
-                                                .size(13.5),
+                    // Episode strip: compact square buttons [1] [2] [3] ... with horizontal scroll
+                    if self.player_tab == PlayerTab::AniLiberty && !self.al_episodes.is_empty() {
+                        ui.add_space(6.0);
+                        let sel = self.al_selected_ep.min(self.al_episodes.len() - 1);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("al_episodes_strip")
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    for (idx, ep) in self.al_episodes.iter().enumerate() {
+                                        let label = ep
+                                            .ordinal
+                                            .map(|o| {
+                                                if (o - o.round()).abs() < 0.01 {
+                                                    format!("{}", o.round() as i32)
+                                                } else {
+                                                    format!("{o}")
+                                                }
+                                            })
+                                            .unwrap_or_else(|| format!("{}", idx + 1));
+                                        let is_active = idx == sel;
+                                        let fill = if is_active {
+                                            Color32::from_rgb(92, 86, 224)
+                                        } else {
+                                            Color32::from_rgb(26, 32, 46)
+                                        };
+                                        let stroke = if is_active {
+                                            Stroke::new(1.2_f32, Color32::from_rgb(0, 229, 255))
+                                        } else {
+                                            Stroke::new(1.0_f32, Color32::from_rgb(46, 56, 78))
+                                        };
+                                        let resp = ui.add_sized(
+                                            Vec2::new(30.0, 28.0),
+                                            egui::Button::new(
+                                                RichText::new(label)
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(if is_active {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        Color32::from_rgb(195, 206, 226)
+                                                    }),
+                                            )
+                                            .fill(fill)
+                                            .stroke(stroke)
+                                            .rounding(Rounding::same(6.0)),
                                         );
-                                    });
-                                } else {
-                                    ui.label(
-                                        RichText::new("Плеер Kodik не найден (отсутствует shikimori_id).")
-                                            .color(Color32::GRAY)
-                                            .size(13.5),
-                                    );
-                                }
-                            }
-                            PlayerTab::AniLiberty => {
-                                if self.al_episodes_loading {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label(
-                                            RichText::new("Загрузка серий AniLiberty...")
-                                                .color(Color32::GRAY)
-                                                .size(13.5),
-                                        );
-                                    });
-                                } else if let Some(err) = &self.al_episodes_error {
-                                    ui.label(
-                                        RichText::new(err)
-                                            .color(Color32::from_rgb(200, 150, 140))
-                                            .size(13.5),
-                                    );
-                                } else if let Some(ep) =
-                                    self.al_episodes.get(self.al_selected_ep)
-                                {
-                                    let stream_url = match self.al_selected_quality {
-                                        1080 => ep
-                                            .hls_1080
-                                            .as_deref()
-                                            .or(ep.hls_720.as_deref())
-                                            .or(ep.hls_480.as_deref()),
-                                        720 => ep
-                                            .hls_720
-                                            .as_deref()
-                                            .or(ep.hls_1080.as_deref())
-                                            .or(ep.hls_480.as_deref()),
-                                        _ => ep
-                                            .hls_480
-                                            .as_deref()
-                                            .or(ep.hls_720.as_deref())
-                                            .or(ep.hls_1080.as_deref()),
-                                    };
-                                    if let Some(hls) = stream_url {
-                                        player_target = Some((
-                                            ui.max_rect(),
-                                            PlayerContent::HlsStream(hls.to_string()),
-                                        ));
-                                    } else {
-                                        ui.label(
-                                            RichText::new("Нет HLS-потока для выбранной серии.")
-                                                .color(Color32::GRAY),
-                                        );
+                                        if resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            self.al_selected_ep = idx;
+                                        }
                                     }
-                                }
-                            }
-                        }
-                    },
-                );
-            });
+                                });
+                            });
+                    }
 
-        if let Some((_, content)) = &mut player_target {
-            let rect = frame_resp.response.rect.shrink(2.0);
-            let content_cloned = content.clone();
-            player_target = Some((rect, content_cloned));
-        }
+                    ui.add_space(6.0);
+
+                    // Video player area: strictly 16:9 stretched to full right column width
+                    let player_w = ui.available_width().max(240.0);
+                    let player_h = (player_w * 9.0 / 16.0).round();
+                    let player_size = Vec2::new(player_w, player_h);
+
+                    let frame_resp = egui::Frame::none()
+                        .fill(Color32::from_rgb(8, 10, 15))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 68)))
+                        .rounding(Rounding::same(8.0))
+                        .show(ui, |ui| {
+                            ui.allocate_ui_with_layout(
+                                player_size,
+                                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                |ui| match self.player_tab {
+                                    PlayerTab::Kodik => {
+                                        if self.player_webview_failed {
+                                            ui.label(
+                                                RichText::new(
+                                                    "WebView2 недоступен. Нажмите «В браузере».",
+                                                )
+                                                .color(Color32::from_rgb(230, 160, 120))
+                                                .size(13.5),
+                                            );
+                                        } else if let Some(id) = sh_id {
+                                            if self.kodik_probing_id == Some(id) {
+                                                ui.horizontal(|ui| {
+                                                    ui.spinner();
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Подключение к плееру Kodik...",
+                                                        )
+                                                        .color(Color32::GRAY)
+                                                        .size(13.5),
+                                                    );
+                                                });
+                                            } else {
+                                                match self.kodik_resolved_urls.get(&id) {
+                                                    Some(Ok(url)) => {
+                                                        player_target = Some((
+                                                            ui.max_rect(),
+                                                            PlayerContent::Url(url.clone()),
+                                                        ));
+                                                    }
+                                                    Some(Err(err)) => {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{err} Попробуйте вкладку AniLiberty или кнопку «В браузере»."
+                                                            ))
+                                                            .color(Color32::from_rgb(215, 165, 130))
+                                                            .size(13.0),
+                                                        );
+                                                    }
+                                                    None => {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spinner();
+                                                            ui.label(
+                                                                RichText::new(
+                                                                    "Подготовка плеера Kodik...",
+                                                                )
+                                                                .color(Color32::GRAY)
+                                                                .size(13.5),
+                                                            );
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        } else if is_loading_meta {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Поиск плеера по Shikimori ID...",
+                                                    )
+                                                    .color(Color32::GRAY)
+                                                    .size(13.5),
+                                                );
+                                            });
+                                        } else {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Плеер Kodik не найден (отсутствует shikimori_id).",
+                                                )
+                                                .color(Color32::GRAY)
+                                                .size(13.5),
+                                            );
+                                        }
+                                    }
+                                    PlayerTab::AniLiberty => {
+                                        if self.player_webview_failed {
+                                            ui.label(
+                                                RichText::new(
+                                                    "WebView2 недоступен. Нажмите «В браузере».",
+                                                )
+                                                .color(Color32::from_rgb(230, 160, 120))
+                                                .size(13.5),
+                                            );
+                                        } else if self.al_episodes_loading {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.label(
+                                                    RichText::new("Загрузка серий AniLiberty...")
+                                                        .color(Color32::GRAY)
+                                                        .size(13.5),
+                                                );
+                                            });
+                                        } else if let Some(err) = &self.al_episodes_error {
+                                            ui.label(
+                                                RichText::new(err)
+                                                    .color(Color32::from_rgb(200, 150, 140))
+                                                    .size(13.5),
+                                            );
+                                        } else if let Some(ep) =
+                                            self.al_episodes.get(self.al_selected_ep)
+                                        {
+                                            let stream_url = match self.al_selected_quality {
+                                                1080 => ep
+                                                    .hls_1080
+                                                    .as_deref()
+                                                    .or(ep.hls_720.as_deref())
+                                                    .or(ep.hls_480.as_deref()),
+                                                720 => ep
+                                                    .hls_720
+                                                    .as_deref()
+                                                    .or(ep.hls_1080.as_deref())
+                                                    .or(ep.hls_480.as_deref()),
+                                                _ => ep
+                                                    .hls_480
+                                                    .as_deref()
+                                                    .or(ep.hls_720.as_deref())
+                                                    .or(ep.hls_1080.as_deref()),
+                                            };
+                                            if let Some(hls) = stream_url {
+                                                player_target = Some((
+                                                    ui.max_rect(),
+                                                    PlayerContent::HlsStream(hls.to_string()),
+                                                ));
+                                            } else {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Нет HLS-потока для выбранной серии.",
+                                                    )
+                                                    .color(Color32::GRAY),
+                                                );
+                                            }
+                                        }
+                                    }
+                                },
+                            );
+                        });
+
+                    if let Some((_, content)) = &mut player_target {
+                        let rect = frame_resp.response.rect.shrink(2.0);
+                        let content_cloned = content.clone();
+                        player_target = Some((rect, content_cloned));
+                    }
+                },
+            );
+        });
 
         if toggle_clicked {
             self.toggle_watched(ctx, &release);
@@ -1843,7 +2039,8 @@ impl AniLibertyApp {
         frame: &eframe::Frame,
         target: Option<(egui::Rect, PlayerContent)>,
     ) {
-        if self.show_auth_window || target.is_none() {
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if is_minimized || self.show_auth_window || target.is_none() {
             if let Some(wv) = &self.player_webview {
                 let _ = wv.set_visible(false);
             }
@@ -2028,7 +2225,7 @@ fn build_hls_player_html(hls_url: &str) -> String {
   html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: #080a0f; overflow: hidden; display: flex; align-items: center; justify-content: center; }}
   video {{ width: 100%; height: 100%; outline: none; background: #000; }}
 </style>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
 </head>
 <body>
 <video id="v" controls autoplay playsinline></video>
@@ -2224,8 +2421,8 @@ fn configure_theme(ctx: &egui::Context) {
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([860.0, 620.0])
-        .with_min_inner_size([640.0, 460.0])
+        .with_inner_size([980.0, 680.0])
+        .with_min_inner_size([740.0, 560.0])
         .with_title("Lainy Anime Tracker");
 
     if let Some(icon) = load_app_icon() {
