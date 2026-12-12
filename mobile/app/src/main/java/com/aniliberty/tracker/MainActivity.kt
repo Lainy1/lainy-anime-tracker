@@ -25,11 +25,17 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import org.json.JSONArray
+import org.json.JSONObject
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import android.widget.BaseAdapter
@@ -113,38 +119,22 @@ class MainActivity : Activity() {
     // Online Player UI references
     private lateinit var playerContainer: FrameLayout
     private lateinit var detailWebView: WebView
-    private lateinit var playerStatusText: TextView
-    private lateinit var playerFullscreenBtn: TextView
     private lateinit var playerOpenBrowserBtn: TextView
-    private lateinit var tabKodikBtn: TextView
-    private lateinit var tabAniLibertyBtn: TextView
-    private lateinit var alControlsContainer: LinearLayout
-    private lateinit var q1080Btn: TextView
-    private lateinit var q720Btn: TextView
-    private lateinit var q480Btn: TextView
-    private lateinit var alEpisodesRow: LinearLayout
-
-    private enum class PlayerTab { Kodik, AniLiberty }
 
     private var currentDetailToken = 0L
-    private var playerTab = PlayerTab.Kodik
     private var isMetaFetching = false
-    private var kodikProbing = false
-    private var resolvedKodikUrl: String? = null
+    private var kodikLoading = false
+    private var kodikCatalog: KodikCatalog? = null
     private var kodikError: String? = null
     private var alEpisodesLoading = false
     private var alEpisodes: List<AnimeEpisode> = emptyList()
     private var alEpisodesError: String? = null
-    private var alSelectedEp = 0
-    private var alSelectedQuality = 1080
     private var pendingResumeEpisode: Int? = null
     private var pendingResumeSec: Int = 0
-    private var loadedWebContentKey: String? = null
+    private var playerPageTokenLoaded: Long = -1L
     private var currentBrowserUrl: String? = null
     private var customVideoView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
-    private var isNativeFullscreen = false
-    private var nativeFullscreenOverlay: FrameLayout? = null
 
     private val searchResults = ArrayList<AnimeRelease>()
     private val flatRows = ArrayList<WatchedRow>()
@@ -155,8 +145,8 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_EXPORT_TXT = 1001
         private const val REQ_IMPORT_TXT = 1002
-        private const val APP_VERSION = "v1.3.0"
-        private const val APP_VERSION_NUM = "1.3.0"
+        private const val APP_VERSION = "v1.4.0"
+        private const val APP_VERSION_NUM = "1.4.0"
         private const val GITHUB_OWNER = "Lainy1"
         private const val GITHUB_REPO = "lainy-anime-tracker"
         private const val AUTO_SYNC_INTERVAL_MS = 300_000L
@@ -211,7 +201,6 @@ class MainActivity : Activity() {
     private fun handleBackPress() {
         when {
             customVideoView != null -> hideCustomVideoView()
-            isNativeFullscreen -> exitNativePlayerFullscreen()
             detailView.visibility == View.VISIBLE -> closeDetail()
             else -> @Suppress("DEPRECATION") super.onBackPressed()
         }
@@ -269,7 +258,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.parseColor("#0B0D13"))
             descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
             setOnApplyWindowInsetsListener { v, insets ->
-                if (customVideoView != null || isNativeFullscreen) {
+                if (customVideoView != null) {
                     v.setPadding(0, 0, 0, 0)
                     return@setOnApplyWindowInsetsListener insets
                 }
@@ -735,7 +724,7 @@ class MainActivity : Activity() {
         }
         container.addView(detailGenresText)
 
-        // --- ONLINE PLAYER SECTION ---
+        // --- UNIFIED ONLINE PLAYER SECTION ---
         val playerHeaderRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -751,9 +740,6 @@ class MainActivity : Activity() {
             setTextColor(Color.parseColor("#F0F4FA"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        playerFullscreenBtn = makeChipButton("На весь экран", "#1B2234", "#00E5FF") {
-            if (isNativeFullscreen) exitNativePlayerFullscreen() else enterNativePlayerFullscreen()
-        }
         playerOpenBrowserBtn = makeChipButton("В браузере", "#1B2234", "#DCE6FA") {
             val url = currentBrowserUrl ?: return@makeChipButton
             try {
@@ -763,99 +749,17 @@ class MainActivity : Activity() {
             }
         }
         playerHeaderRow.addView(playerTitle)
-        playerHeaderRow.addView(playerFullscreenBtn, marginEndParams(dp(6)))
         playerHeaderRow.addView(playerOpenBrowserBtn)
         container.addView(playerHeaderRow)
 
-        // Source switcher: Kodik vs AniLiberty (HLS)
-        val sourceScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-        }
-        val sourceRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        tabKodikBtn = makeChipButton("Kodik (все озвучки)", "#1B2234", "#DCE6FA") {
-            selectPlayerTab(PlayerTab.Kodik)
-        }
-        tabAniLibertyBtn = makeChipButton("AniLiberty (HLS)", "#1B2234", "#DCE6FA") {
-            selectPlayerTab(PlayerTab.AniLiberty)
-        }
-        sourceRow.addView(tabKodikBtn, marginEndParams(dp(8)))
-        sourceRow.addView(tabAniLibertyBtn)
-        sourceScroll.addView(sourceRow)
-        container.addView(sourceScroll)
-
-        // AniLiberty HLS quality & episode controls
-        alControlsContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-        }
-        val qualityRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        qualityRow.addView(TextView(this).apply {
-            text = "Качество:"
-            textSize = 12f
-            setTextColor(Color.parseColor("#8CA0C4"))
-            layoutParams = marginEndParams(dp(8))
-        })
-        q1080Btn = makeChipButton("1080p", "#1A202E", "#A5B2C8") {
-            alSelectedQuality = 1080
-            updatePlayerUi()
-        }
-        q720Btn = makeChipButton("720p", "#1A202E", "#A5B2C8") {
-            alSelectedQuality = 720
-            updatePlayerUi()
-        }
-        q480Btn = makeChipButton("480p", "#1A202E", "#A5B2C8") {
-            alSelectedQuality = 480
-            updatePlayerUi()
-        }
-        qualityRow.addView(q1080Btn, marginEndParams(dp(6)))
-        qualityRow.addView(q720Btn, marginEndParams(dp(6)))
-        qualityRow.addView(q480Btn)
-        alControlsContainer.addView(qualityRow)
-
-        val episodesScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(6) }
-        }
-        alEpisodesRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        episodesScroll.addView(alEpisodesRow)
-        alControlsContainer.addView(episodesScroll)
-        container.addView(alControlsContainer)
-
-        playerStatusText = TextView(this).apply {
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#8CA0C4"))
-            setPadding(0, dp(6), 0, dp(6))
-        }
-        container.addView(playerStatusText)
-
         val playerWidthPx = (resources.displayMetrics.widthPixels - dp(28)).coerceAtLeast(dp(240))
-        val playerHeightPx = (playerWidthPx * 9 / 16).coerceAtLeast(dp(210))
+        val playerHeightPx = (playerWidthPx * 9 / 16 + dp(42)).coerceAtLeast(dp(250))
         playerContainer = FrameLayout(this).apply {
             background = roundedBg(Color.parseColor("#080A0F"), 8, Color.parseColor("#2A3244"))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 playerHeightPx
-            ).apply { topMargin = dp(6) }
+            ).apply { topMargin = dp(8) }
         }
 
         detailWebView = createPlayerWebView()
@@ -886,6 +790,54 @@ class MainActivity : Activity() {
                 handlePlayerProgress(episode, sec, ended = true)
             }
         }
+
+        @JavascriptInterface
+        fun onEpisodeChange(episode: Int, voice: String?) {
+            mainHandler.post {
+                if (episode > 0) {
+                    handlePlayerProgress(episode, 0, ended = false)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onVoiceChange(episode: Int, sec: Int, voice: String?, browserUrl: String?) {
+            mainHandler.post {
+                if (!browserUrl.isNullOrBlank()) {
+                    currentBrowserUrl = browserUrl
+                    updateBrowserButtonVisibility()
+                }
+                if (episode > 0) {
+                    handlePlayerProgress(episode, sec.coerceAtLeast(0), ended = false)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onBrowserUrl(url: String?) {
+            mainHandler.post {
+                if (!url.isNullOrBlank()) {
+                    currentBrowserUrl = url
+                    updateBrowserButtonVisibility()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun checkKodikUrl(url: String, seq: Int) {
+            val token = currentDetailToken
+            bgPool.execute {
+                val (ok, reason) = AnimeApi.checkKodikUrlAccessible(url)
+                mainHandler.post {
+                    if (token != currentDetailToken) return@post
+                    val qReason = JSONObject.quote(reason ?: "")
+                    detailWebView.evaluateJavascript(
+                        "window.__lainyKodikCheckResult && window.__lainyKodikCheckResult($seq, $ok, $qReason);",
+                        null
+                    )
+                }
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility", "AddJavascriptInterface")
@@ -901,8 +853,50 @@ class MainActivity : Activity() {
                 allowContentAccess = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             }
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             addJavascriptInterface(PlayerJsBridge(), "LainyPlayer")
-            webViewClient = object : WebViewClient() {}
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (url != null && url != "about:blank" && currentDetail != null) {
+                        pushSourcesToWebView()
+                    }
+                }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    super.onReceivedError(view, request, error)
+                    if (request != null && !request.isForMainFrame) {
+                        val u = request.url?.toString()?.lowercase() ?: ""
+                        if (u.contains("kodik") || u.contains("aniqit")) {
+                            view?.evaluateJavascript(
+                                "window.__lainyKodikFrameError && window.__lainyKodikFrameError('network');",
+                                null
+                            )
+                        }
+                    }
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    super.onReceivedHttpError(view, request, errorResponse)
+                    if (request != null && !request.isForMainFrame && (errorResponse?.statusCode ?: 0) >= 400) {
+                        val u = request.url?.toString()?.lowercase() ?: ""
+                        if (u.contains("kodik") || u.contains("aniqit")) {
+                            view?.evaluateJavascript(
+                                "window.__lainyKodikFrameError && window.__lainyKodikFrameError('http');",
+                                null
+                            )
+                        }
+                    }
+                }
+            }
             webChromeClient = object : WebChromeClient() {
                 override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                     if (view == null) return
@@ -979,75 +973,7 @@ class MainActivity : Activity() {
         val cb = customViewCallback
         customViewCallback = null
         cb?.onCustomViewHidden()
-        if (!isNativeFullscreen) {
-            applyFullscreenSystemUi(false)
-        }
-    }
-
-    private fun enterNativePlayerFullscreen() {
-        if (isNativeFullscreen) return
-        (detailWebView.parent as? ViewGroup)?.removeView(detailWebView)
-
-        val overlay = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-        }
-        overlay.addView(
-            detailWebView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
-        val exitBtn = TextView(this).apply {
-            text = "✕ Свернуть"
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#00E5FF"))
-            background = roundedBg(Color.parseColor("#CC161B2A"), 6, Color.parseColor("#00E5FF"))
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            setOnClickListener { exitNativePlayerFullscreen() }
-        }
-        val exitLp = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.END
-        ).apply {
-            topMargin = dp(12)
-            marginEnd = dp(16)
-        }
-        overlay.addView(exitBtn, exitLp)
-
-        rootContainer.addView(
-            overlay,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
-        nativeFullscreenOverlay = overlay
-        isNativeFullscreen = true
-        applyFullscreenSystemUi(true)
-    }
-
-    private fun exitNativePlayerFullscreen() {
-        if (!isNativeFullscreen) return
-        isNativeFullscreen = false
-        nativeFullscreenOverlay?.let { overlay ->
-            overlay.removeView(detailWebView)
-            rootContainer.removeView(overlay)
-        }
-        nativeFullscreenOverlay = null
-        if (detailWebView.parent == null) {
-            playerContainer.addView(
-                detailWebView,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            )
-        }
-        if (customVideoView == null) {
-            applyFullscreenSystemUi(false)
-        }
+        applyFullscreenSystemUi(false)
     }
 
     private fun setupSearchWatcher() {
@@ -1165,24 +1091,15 @@ class MainActivity : Activity() {
         ImageLoader.loadInto(this, release.posterUrl ?: release.thumbUrl, detailPoster, 500)
         renderDetailMeta(release)
 
-        // Reset player state
-        playerTab = if (release.source == AnimeSource.AniLiberty && release.id > 0L) {
-            PlayerTab.AniLiberty
-        } else {
-            PlayerTab.Kodik
-        }
-        kodikProbing = false
-        resolvedKodikUrl = null
+        // Reset unified player state
+        kodikLoading = false
+        kodikCatalog = null
         kodikError = null
         alEpisodesLoading = false
         alEpisodes = emptyList()
         alEpisodesError = null
-        alSelectedEp = 0
-        alEpisodesRow.removeAllViews()
-        loadedWebContentKey = null
+        playerPageTokenLoaded = -1L
         currentBrowserUrl = null
-        detailWebView.loadUrl("about:blank")
-        detailWebView.onPause()
 
         val initialShId = release.effectiveShikimoriId()
         val suspectAlMeta = release.id == 0L &&
@@ -1200,19 +1117,16 @@ class MainActivity : Activity() {
             detailDesc.text = if (needsMetaFetch) "Загрузка описания и постера..." else "Описание отсутствует."
         }
 
-        // Always load AniLiberty HLS episodes in background for switcher & automatic fallback
+        // Load AniLiberty HLS episodes and Kodik catalog in parallel for the unified voice list
         startAniLibertyEpisodesFetch(token, release)
-
         if (initialShId != null) {
-            startKodikProbe(token, initialShId)
-        } else {
-            updatePlayerUi()
+            startKodikCatalogFetch(token, initialShId)
         }
-
         if (needsMetaFetch) {
             fetchAndApplyDetailMetadata(token, release, forceOverwrite = false, checkStaleAl = suspectAlMeta)
         }
 
+        updatePlayerUi()
         updateDetailControls()
     }
 
@@ -1351,16 +1265,9 @@ class MainActivity : Activity() {
                     }
 
                     val shId = updatedRelease.effectiveShikimoriId()
-                    if (shId != null) {
-                        if (!kodikProbing && resolvedKodikUrl == null && kodikError == null) {
-                            startKodikProbe(token, shId)
-                        } else {
-                            updatePlayerUi()
-                        }
+                    if (shId != null && !kodikLoading && kodikCatalog == null && kodikError == null) {
+                        startKodikCatalogFetch(token, shId)
                     } else {
-                        if (playerTab == PlayerTab.Kodik && alEpisodes.isNotEmpty()) {
-                            playerTab = PlayerTab.AniLiberty
-                        }
                         updatePlayerUi()
                     }
                 } else {
@@ -1369,12 +1276,6 @@ class MainActivity : Activity() {
                     }
                     if (active.description.isNullOrBlank()) {
                         detailDesc.text = "Описание отсутствует."
-                    }
-                    if (active.effectiveShikimoriId() == null &&
-                        playerTab == PlayerTab.Kodik &&
-                        alEpisodes.isNotEmpty()
-                    ) {
-                        playerTab = PlayerTab.AniLiberty
                     }
                     updatePlayerUi()
                 }
@@ -1398,41 +1299,25 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun selectPlayerTab(tab: PlayerTab) {
-        if (playerTab == tab) return
-        playerTab = tab
-        if (tab == PlayerTab.Kodik) {
-            val shId = currentDetail?.effectiveShikimoriId()
-            if (shId != null && !kodikProbing && resolvedKodikUrl == null) {
-                startKodikProbe(currentDetailToken, shId)
-                return
-            }
-        }
-        updatePlayerUi()
-    }
-
-    private fun startKodikProbe(token: Long, shikimoriId: Long) {
-        kodikProbing = true
+    private fun startKodikCatalogFetch(token: Long, shikimoriId: Long) {
+        kodikLoading = true
         kodikError = null
-        resolvedKodikUrl = null
+        kodikCatalog = null
         updatePlayerUi()
 
         bgPool.execute {
-            val res = AnimeApi.probeKodikPlayerUrl(shikimoriId)
+            val res = AnimeApi.fetchKodikCatalog(shikimoriId)
             mainHandler.post {
                 if (token != currentDetailToken) return@post
-                kodikProbing = false
+                kodikLoading = false
                 when (res) {
                     is ApiResult.Ok -> {
-                        resolvedKodikUrl = res.value
+                        kodikCatalog = res.value
                         kodikError = null
                     }
                     is ApiResult.Err -> {
-                        resolvedKodikUrl = null
+                        kodikCatalog = null
                         kodikError = res.message
-                        if (playerTab == PlayerTab.Kodik && alEpisodes.isNotEmpty()) {
-                            playerTab = PlayerTab.AniLiberty
-                        }
                     }
                 }
                 updatePlayerUi()
@@ -1444,7 +1329,6 @@ class MainActivity : Activity() {
         alEpisodesLoading = true
         alEpisodesError = null
         alEpisodes = emptyList()
-        alSelectedEp = 0
         updatePlayerUi()
 
         val title = release.displayTitle()
@@ -1460,16 +1344,6 @@ class MainActivity : Activity() {
                     is ApiResult.Ok -> {
                         alEpisodes = res.value
                         alEpisodesError = null
-                        val targetEp = pendingResumeEpisode
-                        pendingResumeEpisode = null
-                        alSelectedEp = if (targetEp != null && targetEp > 0) {
-                            val byOrd = alEpisodes.indexOfFirst {
-                                (it.ordinal?.let { o -> Math.round(o).toInt() } ?: -1) == targetEp
-                            }
-                            if (byOrd >= 0) byOrd else (targetEp - 1).coerceIn(0, (alEpisodes.size - 1).coerceAtLeast(0))
-                        } else {
-                            0
-                        }
                         if (alEpisodes.isNotEmpty()) {
                             val activeRel = currentDetail
                             if (activeRel != null) {
@@ -1488,11 +1362,6 @@ class MainActivity : Activity() {
                                 }
                             }
                         }
-                        rebuildEpisodeButtons()
-                        val noShId = currentDetail?.effectiveShikimoriId() == null && !isMetaFetching
-                        if (playerTab == PlayerTab.Kodik && alEpisodes.isNotEmpty() && (kodikError != null || noShId)) {
-                            playerTab = PlayerTab.AniLiberty
-                        }
                     }
                     is ApiResult.Err -> {
                         alEpisodes = emptyList()
@@ -1504,260 +1373,636 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun episodeNumberAt(idx: Int): Int {
-        val ep = alEpisodes.getOrNull(idx)
-        return ep?.ordinal?.let { Math.round(it).toInt().coerceAtLeast(1) } ?: (idx + 1)
+    private fun updateBrowserButtonVisibility() {
+        val fallback = currentBrowserUrl ?: currentDetail?.effectiveShikimoriId()?.let {
+            kodikCatalog?.browserUrl ?: "https://kodik.info/find-player?shikimoriID=$it"
+        }
+        playerOpenBrowserBtn.visibility = if (!fallback.isNullOrBlank()) View.VISIBLE else View.GONE
     }
 
-    private fun rebuildEpisodeButtons() {
-        alEpisodesRow.removeAllViews()
+    private fun buildUnifiedPlayerStateJson(): String {
+        val shId = currentDetail?.effectiveShikimoriId()
+        val alArr = JSONArray()
         for ((idx, ep) in alEpisodes.withIndex()) {
+            val ord = ep.ordinal?.let { Math.round(it).toInt().coerceAtLeast(1) } ?: (idx + 1)
             val label = ep.ordinal?.let { o ->
-                val rounded = Math.round(o)
-                if (Math.abs(o - rounded) < 0.01) rounded.toString() else o.toString()
+                val r = Math.round(o)
+                if (Math.abs(o - r) < 0.01) r.toString() else o.toString()
             } ?: (idx + 1).toString()
-
-            val btn = TextView(this).apply {
-                text = label
-                textSize = 12.5f
-                setTypeface(null, Typeface.BOLD)
-                gravity = Gravity.CENTER
-                minWidth = dp(34)
-                setPadding(dp(10), dp(6), dp(10), dp(6))
-                setOnClickListener {
-                    if (alSelectedEp != idx) {
-                        alSelectedEp = idx
-                        pendingResumeSec = 0
-                        handlePlayerProgress(episodeNumberAt(idx), 0, ended = false)
-                        updatePlayerUi()
-                    }
+            alArr.put(
+                JSONObject().apply {
+                    put("ordinal", ord)
+                    put("label", label)
+                    put("hls1080", ep.hls1080 ?: JSONObject.NULL)
+                    put("hls720", ep.hls720 ?: JSONObject.NULL)
+                    put("hls480", ep.hls480 ?: JSONObject.NULL)
                 }
-            }
-            alEpisodesRow.addView(btn, marginEndParams(dp(6)))
+            )
         }
-        updateEpisodeButtonsSelection()
+
+        val kodikArr = JSONArray()
+        kodikCatalog?.translations?.forEach { tr ->
+            kodikArr.put(
+                JSONObject().apply {
+                    put("title", tr.title)
+                    put("embedUrl", tr.embedUrl)
+                    put("episodesCount", tr.episodesCount)
+                    put("isSubtitles", tr.isSubtitles)
+                    put("isMovie", tr.isMovie)
+                    put("isFallbackFindPlayer", tr.isFallbackFindPlayer)
+                }
+            )
+        }
+
+        val isLoadingKodik = if (shId != null) {
+            kodikLoading || (kodikCatalog == null && kodikError == null)
+        } else {
+            isMetaFetching
+        }
+        val effectiveKodikErr = when {
+            shId != null -> kodikError
+            isMetaFetching -> null
+            else -> "Shikimori ID не найден"
+        }
+        val browserUrl = kodikCatalog?.browserUrl
+            ?: shId?.let { "https://kodik.info/find-player?shikimoriID=$it" }
+
+        return JSONObject().apply {
+            put("token", currentDetailToken)
+            put("initialEpisode", (pendingResumeEpisode ?: 1).coerceAtLeast(1))
+            put("initialTimeSec", pendingResumeSec.coerceAtLeast(0))
+            put("loadingAl", alEpisodesLoading)
+            put("loadingKodik", isLoadingKodik)
+            put("kodikError", effectiveKodikErr ?: JSONObject.NULL)
+            put("kodikBrowserUrl", browserUrl ?: JSONObject.NULL)
+            put("alEpisodes", alArr)
+            put("kodikTranslations", kodikArr)
+        }.toString()
     }
 
-    private fun updateEpisodeButtonsSelection() {
-        for (i in 0 until alEpisodesRow.childCount) {
-            val btn = alEpisodesRow.getChildAt(i) as? TextView ?: continue
-            val active = i == alSelectedEp
-            btn.background = if (active) {
-                roundedBg(Color.parseColor("#5C56E0"), 6, Color.parseColor("#00E5FF"))
-            } else {
-                roundedBg(Color.parseColor("#1A202E"), 6, Color.parseColor("#2E384E"))
-            }
-            btn.setTextColor(if (active) Color.WHITE else Color.parseColor("#C3CEE2"))
-        }
-    }
-
-    private fun styleTabAndQualityButtons() {
-        val kodikActive = playerTab == PlayerTab.Kodik
-        tabKodikBtn.background = if (kodikActive) {
-            roundedBg(Color.parseColor("#142C3A"), 6, Color.parseColor("#00E5FF"))
-        } else {
-            roundedBg(Color.parseColor("#1A202E"), 6, Color.parseColor("#2E384E"))
-        }
-        tabKodikBtn.setTextColor(if (kodikActive) Color.parseColor("#A0F8FF") else Color.parseColor("#A5B2C8"))
-
-        tabAniLibertyBtn.background = if (!kodikActive) {
-            roundedBg(Color.parseColor("#3A1230"), 6, Color.parseColor("#FF6EC7"))
-        } else {
-            roundedBg(Color.parseColor("#1A202E"), 6, Color.parseColor("#2E384E"))
-        }
-        tabAniLibertyBtn.setTextColor(if (!kodikActive) Color.parseColor("#FFC7EA") else Color.parseColor("#A5B2C8"))
-
-        val qButtons = listOf(1080 to q1080Btn, 720 to q720Btn, 480 to q480Btn)
-        for ((q, btn) in qButtons) {
-            val active = alSelectedQuality == q
-            btn.background = if (active) {
-                roundedBg(Color.parseColor("#4276DA"), 5, Color.parseColor("#6D9DFF"))
-            } else {
-                roundedBg(Color.parseColor("#1A202E"), 5, Color.parseColor("#2E384E"))
-            }
-            btn.setTextColor(if (active) Color.WHITE else Color.parseColor("#A5B2C8"))
-        }
+    private fun pushSourcesToWebView() {
+        val json = buildUnifiedPlayerStateJson()
+        detailWebView.evaluateJavascript(
+            "window.__lainyUpdateSources && window.__lainyUpdateSources($json);",
+            null
+        )
     }
 
     private fun updatePlayerUi() {
-        styleTabAndQualityButtons()
-        updateEpisodeButtonsSelection()
-
-        when (playerTab) {
-            PlayerTab.Kodik -> {
-                alControlsContainer.visibility = View.GONE
-                val shId = currentDetail?.effectiveShikimoriId()
-                if (shId == null) {
-                    currentBrowserUrl = null
-                    playerContainer.visibility = View.GONE
-                    playerStatusText.visibility = View.VISIBLE
-                    playerStatusText.text = if (isMetaFetching || alEpisodesLoading) {
-                        "Поиск плеера (Kodik / Shikimori)..."
-                    } else {
-                        "Плеер не найден (отсутствует shikimori_id)"
-                    }
-                } else {
-                    currentBrowserUrl = resolvedKodikUrl ?: "https://kodik.info/find-player?shikimoriID=$shId"
-                    if (kodikProbing) {
-                        playerContainer.visibility = View.GONE
-                        playerStatusText.visibility = View.VISIBLE
-                        playerStatusText.text = "Подключение к плееру Kodik..."
-                    } else if (resolvedKodikUrl != null) {
-                        val url = resolvedKodikUrl!!
-                        playerStatusText.visibility = View.GONE
-                        playerContainer.visibility = View.VISIBLE
-                        val key = "kodik:$url"
-                        if (loadedWebContentKey != key) {
-                            loadedWebContentKey = key
-                            detailWebView.onResume()
-                            detailWebView.loadUrl(url, mapOf("Referer" to "https://shikimori.one/"))
-                        }
-                    } else if (kodikError != null) {
-                        playerContainer.visibility = View.GONE
-                        playerStatusText.visibility = View.VISIBLE
-                        playerStatusText.text = if (alEpisodes.isNotEmpty()) {
-                            "$kodikError — переключитесь на AniLiberty (HLS) или откройте в браузере"
-                        } else {
-                            kodikError
-                        }
-                    } else {
-                        playerContainer.visibility = View.GONE
-                        playerStatusText.visibility = View.VISIBLE
-                        playerStatusText.text = "Подготовка плеера Kodik..."
-                    }
-                }
-            }
-            PlayerTab.AniLiberty -> {
-                val fallbackKodikUrl = resolvedKodikUrl ?: currentDetail?.effectiveShikimoriId()?.let {
-                    "https://kodik.info/find-player?shikimoriID=$it"
-                }
-                if (alEpisodesLoading) {
-                    alControlsContainer.visibility = View.GONE
-                    currentBrowserUrl = fallbackKodikUrl
-                    playerContainer.visibility = View.GONE
-                    playerStatusText.visibility = View.VISIBLE
-                    playerStatusText.text = "Загрузка серий AniLiberty..."
-                } else if (alEpisodesError != null) {
-                    alControlsContainer.visibility = View.GONE
-                    currentBrowserUrl = fallbackKodikUrl
-                    playerContainer.visibility = View.GONE
-                    playerStatusText.visibility = View.VISIBLE
-                    playerStatusText.text = alEpisodesError
-                } else if (alEpisodes.isNotEmpty()) {
-                    alControlsContainer.visibility = View.VISIBLE
-                    val idx = alSelectedEp.coerceIn(0, alEpisodes.size - 1)
-                    alSelectedEp = idx
-                    updateEpisodeButtonsSelection()
-                    val ep = alEpisodes[idx]
-                    val hlsUrl = when (alSelectedQuality) {
-                        1080 -> ep.hls1080 ?: ep.hls720 ?: ep.hls480
-                        720 -> ep.hls720 ?: ep.hls1080 ?: ep.hls480
-                        else -> ep.hls480 ?: ep.hls720 ?: ep.hls1080
-                    }
-                    if (!hlsUrl.isNullOrBlank()) {
-                        currentBrowserUrl = hlsUrl
-                        playerStatusText.visibility = View.GONE
-                        playerContainer.visibility = View.VISIBLE
-                        val epNum = episodeNumberAt(idx)
-                        val key = "hls:$epNum:$hlsUrl"
-                        if (loadedWebContentKey != key) {
-                            loadedWebContentKey = key
-                            val startSec = pendingResumeSec
-                            pendingResumeSec = 0
-                            detailWebView.onResume()
-                            detailWebView.loadDataWithBaseURL(
-                                "https://aniliberty.top/",
-                                buildHlsPlayerHtml(hlsUrl, epNum, startSec),
-                                "text/html",
-                                "UTF-8",
-                                null
-                            )
-                        }
-                    } else {
-                        currentBrowserUrl = fallbackKodikUrl
-                        playerContainer.visibility = View.GONE
-                        playerStatusText.visibility = View.VISIBLE
-                        playerStatusText.text = "Нет HLS-потока для выбранной серии"
-                    }
-                } else {
-                    alControlsContainer.visibility = View.GONE
-                    currentBrowserUrl = fallbackKodikUrl
-                    playerContainer.visibility = View.GONE
-                    playerStatusText.visibility = View.VISIBLE
-                    playerStatusText.text = "Серии AniLiberty не найдены"
-                }
-            }
+        if (currentDetail == null) return
+        if (currentBrowserUrl == null) {
+            currentBrowserUrl = kodikCatalog?.browserUrl
+                ?: currentDetail?.effectiveShikimoriId()?.let { "https://kodik.info/find-player?shikimoriID=$it" }
         }
+        updateBrowserButtonVisibility()
 
-        playerOpenBrowserBtn.visibility = if (currentBrowserUrl != null) View.VISIBLE else View.GONE
-        playerFullscreenBtn.visibility = if (playerContainer.visibility == View.VISIBLE) View.VISIBLE else View.GONE
+        if (playerPageTokenLoaded != currentDetailToken) {
+            playerPageTokenLoaded = currentDetailToken
+            val stateJson = buildUnifiedPlayerStateJson()
+            detailWebView.onResume()
+            detailWebView.loadDataWithBaseURL(
+                "https://shikimori.one/",
+                buildUnifiedPlayerHtml(stateJson),
+                "text/html",
+                "UTF-8",
+                null
+            )
+        } else {
+            pushSourcesToWebView()
+        }
     }
 
-    private fun buildHlsPlayerHtml(hlsUrl: String, episodeNum: Int, startSec: Int): String {
-        val escaped = hlsUrl
-            .replace("\\", "\\\\")
-            .replace("\"", "\\\"")
-            .replace("\n", "")
-            .replace("\r", "")
+    private fun buildUnifiedPlayerHtml(initialStateJson: String): String {
+        val safeJson = initialStateJson.replace("</", "<\\/")
         return """<!DOCTYPE html>
-<html>
+<html lang="ru">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<meta name="referrer" content="origin" />
 <style>
-  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #080A0F; overflow: hidden; display: flex; align-items: center; justify-content: center; }
-  video { width: 100%; height: 100%; outline: none; background: #000; object-fit: contain; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #080A0F; color: #EEF3FF; overflow: hidden;
+    font-family: sans-serif;
+  }
+  .shell { display: flex; flex-direction: column; width: 100%; height: 100%; background: #080A0F; }
+  #topBar {
+    height: 42px; flex: 0 0 42px; display: flex; align-items: center; gap: 5px;
+    padding: 0 6px; background: #0E131F; border-bottom: 1px solid #1E2A44; overflow-x: auto;
+  }
+  select, button {
+    height: 30px; border-radius: 6px; font-size: 12px; outline: none; font-family: inherit;
+  }
+  select {
+    background: #161D2E; color: #EAF1FF; border: 1px solid #2C3B5C; padding: 0 6px;
+  }
+  #voiceSelect { flex: 1 1 auto; min-width: 95px; max-width: 170px; }
+  #episodeSelect { min-width: 78px; max-width: 105px; }
+  #qualitySelect { min-width: 62px; flex-shrink: 0; }
+  .nav-btn {
+    background: #161D2E; color: #CFE2FF; border: 1px solid #2C3B5C;
+    padding: 0 8px; white-space: nowrap; flex-shrink: 0;
+  }
+  .nav-btn:disabled { opacity: 0.42; }
+  #stage {
+    position: relative; flex: 1 1 auto; min-height: 0; width: 100%;
+    background: #05070C; display: flex; align-items: center; justify-content: center; overflow: hidden;
+  }
+  #hlsVideo { width: 100%; height: 100%; background: #000; object-fit: contain; outline: none; display: none; }
+  #kodikFrame { width: 100%; height: 100%; border: 0; display: none; background: #05070C; }
+  #statusOverlay {
+    position: absolute; inset: 0; z-index: 15; display: none;
+    align-items: center; justify-content: center; flex-direction: column; gap: 10px;
+    background: rgba(8, 10, 15, 0.9); padding: 14px; text-align: center;
+  }
+  .status-text { font-size: 13px; color: #C7D4EC; line-height: 1.4; }
+  .retry-btn {
+    background: #142C3A; color: #00E5FF; border: 1px solid #00E5FF; padding: 0 12px; font-weight: 600;
+  }
+  #noticeBanner {
+    position: absolute; top: 6px; left: 8px; right: 8px; z-index: 20; display: none;
+    align-items: center; justify-content: space-between; gap: 8px;
+    background: rgba(16, 26, 44, 0.94); border: 1px solid rgba(0, 229, 255, 0.55);
+    color: #B8F6FF; border-radius: 6px; padding: 5px 10px; font-size: 11.5px;
+  }
+  #noticeClose { background: transparent; border: 0; color: #00E5FF; height: auto; padding: 0 4px; font-size: 13px; }
 </style>
 <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
 </head>
 <body>
-<video id="v" controls autoplay playsinline></video>
+<div class="shell">
+  <div id="topBar">
+    <select id="voiceSelect" title="Озвучка"></select>
+    <button id="prevEpBtn" class="nav-btn" type="button">← Пред.</button>
+    <select id="episodeSelect" title="Серия"></select>
+    <button id="nextEpBtn" class="nav-btn" type="button">След. →</button>
+    <select id="qualitySelect" title="Качество" style="display:none;">
+      <option value="1080">1080p</option>
+      <option value="720">720p</option>
+      <option value="480">480p</option>
+    </select>
+  </div>
+  <div id="stage">
+    <video id="hlsVideo" controls playsinline></video>
+    <iframe id="kodikFrame" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="origin"></iframe>
+    <div id="noticeBanner">
+      <span id="noticeText"></span>
+      <button id="noticeClose" type="button">✕</button>
+    </div>
+    <div id="statusOverlay">
+      <div id="statusText" class="status-text">Загрузка плеера...</div>
+      <button id="retryBtn" class="retry-btn" type="button" style="display:none;">Повторить</button>
+    </div>
+  </div>
+</div>
 <script>
-  const src = "$escaped";
-  const currentEpisode = $episodeNum;
-  const resumeSec = $startSec;
-  const video = document.getElementById('v');
-  let didInitialSeek = false;
-  let lastReportMs = 0;
+  let state = $safeJson;
+  const openedAtMs = Date.now();
+  const voiceSelect = document.getElementById('voiceSelect');
+  const episodeSelect = document.getElementById('episodeSelect');
+  const prevEpBtn = document.getElementById('prevEpBtn');
+  const nextEpBtn = document.getElementById('nextEpBtn');
+  const qualitySelect = document.getElementById('qualitySelect');
+  const video = document.getElementById('hlsVideo');
+  const kodikFrame = document.getElementById('kodikFrame');
+  const statusOverlay = document.getElementById('statusOverlay');
+  const statusText = document.getElementById('statusText');
+  const retryBtn = document.getElementById('retryBtn');
+  const noticeBanner = document.getElementById('noticeBanner');
+  const noticeText = document.getElementById('noticeText');
+  const noticeClose = document.getElementById('noticeClose');
 
-  function applyResumeSeek() {
-    if (!didInitialSeek && resumeSec > 2) {
-      didInitialSeek = true;
-      try {
-        if (!Number.isFinite(video.duration) || resumeSec < video.duration - 2) {
-          video.currentTime = resumeSec;
-        }
-      } catch (_) {}
+  let voices = [];
+  let activeVoiceId = null;
+  let activeKind = null;
+  let currentEpisode = Math.max(1, Number(state.initialEpisode) || 1);
+  let pendingSeekSec = Math.max(0, Number(state.initialTimeSec) || 0);
+  let selectedQuality = 1080;
+  let hlsInstance = null;
+  let lastProgressMs = 0;
+  let lastKodikReportMs = 0;
+  let kodikWatchdog = null;
+  let kodikLoadSeq = 0;
+  let kodikFrameLoadedSeq = 0;
+  let kodikCheckOkSeq = 0;
+  let deferredPickTimer = null;
+  let noticeTimer = null;
+  let activeStreamKey = '';
+  let activeKodikSrc = '';
+
+  function showNotice(msg) {
+    noticeText.textContent = msg;
+    noticeBanner.style.display = 'flex';
+    if (noticeTimer) clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { noticeBanner.style.display = 'none'; }, 7000);
+  }
+  noticeClose.addEventListener('click', () => {
+    noticeBanner.style.display = 'none';
+    if (noticeTimer) clearTimeout(noticeTimer);
+  });
+
+  function showStatus(msg, showRetry) {
+    statusText.textContent = msg;
+    retryBtn.style.display = showRetry ? 'inline-block' : 'none';
+    statusOverlay.style.display = 'flex';
+  }
+  function hideStatus() { statusOverlay.style.display = 'none'; }
+
+  function buildVoices(st) {
+    const list = [];
+    const alEps = Array.isArray(st.alEpisodes) ? st.alEpisodes : [];
+    const hasAl = alEps.length > 0;
+    if (hasAl) {
+      list.push({ id: 'al', kind: 'al', label: 'AniLibria (1080p)', episodesCount: alEps.length, isMovie: false });
+    }
+    const kodikList = Array.isArray(st.kodikTranslations) ? st.kodikTranslations : [];
+    kodikList.forEach((tr, idx) => {
+      let lbl = (tr.title || ('Озвучка #' + (idx + 1))).trim();
+      const low = lbl.toLowerCase();
+      if (hasAl && (low.indexOf('anilibria') !== -1 || low.indexOf('анилибри') !== -1)) {
+        lbl = lbl + ' (Kodik)';
+      }
+      list.push({
+        id: 'kodik:' + idx + ':' + tr.embedUrl,
+        kind: 'kodik',
+        label: lbl,
+        embedUrl: tr.embedUrl,
+        episodesCount: Number(tr.episodesCount) || 0,
+        isMovie: !!tr.isMovie,
+        isFallback: !!tr.isFallbackFindPlayer
+      });
+    });
+    return list;
+  }
+
+  function getActiveVoice() {
+    return voices.find(v => v.id === activeVoiceId) || null;
+  }
+
+  function computeMaxEpisodes() {
+    const v = getActiveVoice();
+    if (v && v.kind === 'al' && Array.isArray(state.alEpisodes)) {
+      return Math.max(1, state.alEpisodes.length);
+    }
+    if (v && v.kind === 'kodik') {
+      if (v.isMovie) return 1;
+      const alLen = Array.isArray(state.alEpisodes) ? state.alEpisodes.length : 0;
+      return Math.max(1, v.episodesCount || alLen || currentEpisode);
+    }
+    const alLen = Array.isArray(state.alEpisodes) ? state.alEpisodes.length : 0;
+    const kMax = voices.reduce((m, item) => Math.max(m, item.episodesCount || 0), 0);
+    return Math.max(1, alLen, kMax, currentEpisode);
+  }
+
+  function renderVoiceSelect() {
+    voiceSelect.innerHTML = '';
+    if (voices.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = (state.loadingAl || state.loadingKodik) ? 'Поиск озвучек...' : 'Озвучки не найдены';
+      voiceSelect.appendChild(opt);
+      voiceSelect.disabled = true;
+      return;
+    }
+    voiceSelect.disabled = false;
+    voices.forEach(v => {
+      const opt = document.createElement('option');
+      opt.value = v.id;
+      opt.textContent = v.label;
+      if (v.id === activeVoiceId) opt.selected = true;
+      voiceSelect.appendChild(opt);
+    });
+  }
+
+  function renderEpisodeSelect() {
+    const maxEp = computeMaxEpisodes();
+    if (currentEpisode > maxEp) currentEpisode = maxEp;
+    if (currentEpisode < 1) currentEpisode = 1;
+    episodeSelect.innerHTML = '';
+    const v = getActiveVoice();
+    if (v && v.kind === 'al' && Array.isArray(state.alEpisodes) && state.alEpisodes.length > 0) {
+      state.alEpisodes.forEach((ep, idx) => {
+        const num = Number(ep.ordinal) || (idx + 1);
+        const opt = document.createElement('option');
+        opt.value = String(num);
+        opt.textContent = 'Серия ' + (ep.label || num);
+        if (num === currentEpisode) opt.selected = true;
+        episodeSelect.appendChild(opt);
+      });
+      if (!Array.from(episodeSelect.options).some(o => Number(o.value) === currentEpisode)) {
+        const firstVal = Number(episodeSelect.options[0] && episodeSelect.options[0].value) || 1;
+        currentEpisode = firstVal;
+        episodeSelect.value = String(firstVal);
+      }
+    } else {
+      for (let i = 1; i <= maxEp; i++) {
+        const opt = document.createElement('option');
+        opt.value = String(i);
+        opt.textContent = 'Серия ' + i;
+        if (i === currentEpisode) opt.selected = true;
+        episodeSelect.appendChild(opt);
+      }
+    }
+    prevEpBtn.disabled = currentEpisode <= 1;
+    nextEpBtn.disabled = currentEpisode >= maxEp;
+  }
+
+  function destroyHls() {
+    if (hlsInstance) { try { hlsInstance.destroy(); } catch (_) {} hlsInstance = null; }
+  }
+
+  function stopHlsVideo() {
+    destroyHls();
+    try { video.pause(); video.removeAttribute('src'); video.load(); } catch (_) {}
+    video.style.display = 'none';
+    activeStreamKey = '';
+  }
+
+  function clearKodikWatchdog() {
+    if (kodikWatchdog) { clearTimeout(kodikWatchdog); kodikWatchdog = null; }
+  }
+
+  function stopKodikFrame() {
+    clearKodikWatchdog();
+    kodikLoadSeq++;
+    kodikFrame.style.display = 'none';
+    if (kodikFrame.src && kodikFrame.src !== 'about:blank') kodikFrame.src = 'about:blank';
+    activeKodikSrc = '';
+  }
+
+  function pickAlEpisodeObject(epNum) {
+    const eps = Array.isArray(state.alEpisodes) ? state.alEpisodes : [];
+    if (eps.length === 0) return null;
+    let found = eps.find(e => Number(e.ordinal) === epNum);
+    if (!found) found = eps[Math.max(0, Math.min(eps.length - 1, epNum - 1))];
+    return found || null;
+  }
+
+  function pickHlsUrl(epObj, quality) {
+    if (!epObj) return null;
+    if (quality === 1080) return epObj.hls1080 || epObj.hls720 || epObj.hls480 || null;
+    if (quality === 720) return epObj.hls720 || epObj.hls1080 || epObj.hls480 || null;
+    return epObj.hls480 || epObj.hls720 || epObj.hls1080 || null;
+  }
+
+  function playAniLiberty(resumeTimeOverride, shouldAutoPlay) {
+    stopKodikFrame();
+    qualitySelect.style.display = 'inline-block';
+    qualitySelect.value = String(selectedQuality);
+    const epObj = pickAlEpisodeObject(currentEpisode);
+    const url = pickHlsUrl(epObj, selectedQuality);
+    if (!url) {
+      stopHlsVideo();
+      showStatus('Нет HLS-потока для выбранной серии.', false);
+      return;
+    }
+    hideStatus();
+    video.style.display = 'block';
+    try { window.LainyPlayer?.onBrowserUrl(url); } catch (_) {}
+
+    const streamKey = currentEpisode + ':' + url;
+    if (activeStreamKey === streamKey) return;
+    activeStreamKey = streamKey;
+
+    const seekSec = (resumeTimeOverride !== null && resumeTimeOverride !== undefined) ? resumeTimeOverride : pendingSeekSec;
+    pendingSeekSec = 0;
+
+    destroyHls();
+    let didSeek = false;
+    function applySeek() {
+      if (!didSeek && seekSec > 2) {
+        didSeek = true;
+        try {
+          if (!Number.isFinite(video.duration) || seekSec < video.duration - 2) video.currentTime = seekSec;
+        } catch (_) {}
+      }
+    }
+
+    if (window.Hls && Hls.isSupported()) {
+      hlsInstance = new Hls();
+      hlsInstance.loadSource(url);
+      hlsInstance.attachMedia(video);
+      hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
+        applySeek();
+        if (shouldAutoPlay !== false) video.play().catch(() => {});
+      });
+    } else {
+      video.src = url;
+      video.addEventListener('loadedmetadata', applySeek, { once: true });
+      if (shouldAutoPlay !== false) video.play().catch(() => {});
     }
   }
 
-  if (window.Hls && Hls.isSupported()) {
-    const hls = new Hls();
-    hls.loadSource(src);
-    hls.attachMedia(video);
-    hls.on(Hls.Events.MANIFEST_PARSED, applyResumeSeek);
-  } else {
-    video.src = src;
+  function buildKodikEmbedUrl(voiceObj, epNum) {
+    const base = voiceObj.embedUrl || '';
+    const sep = base.indexOf('?') === -1 ? '?' : '&';
+    let url = base + sep + 'episode=' + encodeURIComponent(String(epNum));
+    if (!voiceObj.isMovie && url.indexOf('season=') === -1) url += '&season=1';
+    if (!voiceObj.isFallback && url.indexOf('hide_selectors=') === -1) url += '&hide_selectors=true';
+    return url;
   }
-  video.addEventListener('loadedmetadata', applyResumeSeek);
+
+  function onKodikFailed(seq, reason) {
+    if (seq !== kodikLoadSeq || activeKind !== 'kodik') return;
+    clearKodikWatchdog();
+    const alVoice = voices.find(v => v.kind === 'al');
+    if (alVoice) {
+      activeVoiceId = alVoice.id;
+      activeKind = 'al';
+      renderVoiceSelect();
+      renderEpisodeSelect();
+      playAniLiberty(0, true);
+      showNotice('Kodik недоступен или заблокирован в регионе — включена озвучка AniLibria (1080p)');
+      try { window.LainyPlayer?.onVoiceChange(currentEpisode, 0, alVoice.label, state.kodikBrowserUrl || ''); } catch (_) {}
+    } else {
+      stopKodikFrame();
+      const msg = reason === 'geo_blocked'
+        ? 'Озвучка Kodik заблокирована в вашем регионе (Error code). Попробуйте другую озвучку, отключите VPN или откройте в браузере.'
+        : 'Плеер Kodik не ответил за 6 сек. Возможно, он заблокирован в регионе или перегружен.';
+      showStatus(msg, true);
+    }
+  }
+
+  window.__lainyKodikFrameError = function(reason) {
+    onKodikFailed(kodikLoadSeq, reason || 'network');
+  };
+
+  window.__lainyKodikCheckResult = function(seq, ok, reason) {
+    if (seq !== kodikLoadSeq || activeKind !== 'kodik') return;
+    if (!ok) {
+      onKodikFailed(seq, reason || 'geo_blocked');
+      return;
+    }
+    kodikCheckOkSeq = seq;
+    if (kodikFrameLoadedSeq === seq) {
+      clearKodikWatchdog();
+      hideStatus();
+    }
+  };
+
+  function playKodik(voiceObj, forceReload) {
+    stopHlsVideo();
+    qualitySelect.style.display = 'none';
+    const embedUrl = buildKodikEmbedUrl(voiceObj, currentEpisode);
+    try { window.LainyPlayer?.onBrowserUrl(embedUrl); } catch (_) {}
+    if (!forceReload && activeKodikSrc === embedUrl && kodikFrame.style.display === 'block') return;
+    activeKodikSrc = embedUrl;
+    clearKodikWatchdog();
+    const seq = ++kodikLoadSeq;
+    kodikFrameLoadedSeq = 0;
+    kodikCheckOkSeq = 0;
+    kodikFrame.style.display = 'block';
+    showStatus('Подключение к плееру Kodik...', false);
+
+    kodikWatchdog = setTimeout(() => { onKodikFailed(seq, 'timeout'); }, 6000);
+    try { window.LainyPlayer?.checkKodikUrl(embedUrl, seq); } catch (_) {}
+
+    kodikFrame.onload = () => {
+      if (seq === kodikLoadSeq && activeKind === 'kodik') {
+        kodikFrameLoadedSeq = seq;
+        hideStatus();
+        if (kodikCheckOkSeq === seq) clearKodikWatchdog();
+      }
+    };
+    kodikFrame.src = embedUrl;
+  }
+
+  function activateVoice(voiceId, opts) {
+    const options = opts || {};
+    const v = voices.find(item => item.id === voiceId);
+    if (!v) return;
+    activeVoiceId = v.id;
+    activeKind = v.kind;
+    renderVoiceSelect();
+    renderEpisodeSelect();
+    if (v.kind === 'al') {
+      playAniLiberty(options.resumeTime, options.autoPlay);
+    } else {
+      playKodik(v, !!options.forceReload);
+    }
+    if (options.userAction) {
+      const bUrl = v.kind === 'kodik'
+        ? buildKodikEmbedUrl(v, currentEpisode)
+        : (pickHlsUrl(pickAlEpisodeObject(currentEpisode), selectedQuality) || state.kodikBrowserUrl || '');
+      try { window.LainyPlayer?.onVoiceChange(currentEpisode, 0, v.label, bUrl); } catch (_) {}
+    }
+  }
+
+  function evaluateSelection() {
+    voices = buildVoices(state);
+    renderVoiceSelect();
+    renderEpisodeSelect();
+
+    if (activeVoiceId && voices.some(v => v.id === activeVoiceId)) return;
+    if (voices.some(v => v.kind === 'al')) {
+      if (deferredPickTimer) { clearTimeout(deferredPickTimer); deferredPickTimer = null; }
+      activateVoice('al', { userAction: false });
+      return;
+    }
+    if (state.loadingAl) {
+      const waitMs = Math.max(0, 2500 - (Date.now() - openedAtMs));
+      if (waitMs > 0) {
+        showStatus('Поиск озвучек (AniLiberty и Kodik)...', false);
+        if (!deferredPickTimer) {
+          deferredPickTimer = setTimeout(() => {
+            deferredPickTimer = null;
+            state.loadingAl = false;
+            evaluateSelection();
+          }, waitMs);
+        }
+        return;
+      }
+    }
+    if (voices.length > 0) {
+      activateVoice(voices[0].id, { userAction: false });
+    } else if (state.loadingAl || state.loadingKodik) {
+      showStatus('Поиск озвучек (AniLiberty и Kodik)...', false);
+    } else {
+      showStatus(state.kodikError || 'Не удалось загрузить ни одну озвучку для этого тайтла.', false);
+    }
+  }
+
+  window.__lainyUpdateSources = function(nextState) {
+    if (!nextState || nextState.token !== state.token) return;
+    const hadAl = voices.some(v => v.kind === 'al');
+    state = nextState;
+    voices = buildVoices(state);
+    const hasAlNow = voices.some(v => v.kind === 'al');
+    if (!activeVoiceId || (!hadAl && hasAlNow && activeKind !== 'kodik')) {
+      evaluateSelection();
+    } else {
+      renderVoiceSelect();
+      renderEpisodeSelect();
+    }
+  };
+
+  voiceSelect.addEventListener('change', () => {
+    if (voiceSelect.value) {
+      pendingSeekSec = 0;
+      activateVoice(voiceSelect.value, { userAction: true, forceReload: true });
+    }
+  });
+
+  function switchEpisode(nextEp) {
+    const maxEp = computeMaxEpisodes();
+    const clamped = Math.max(1, Math.min(maxEp, nextEp));
+    if (clamped === currentEpisode) return;
+    currentEpisode = clamped;
+    pendingSeekSec = 0;
+    renderEpisodeSelect();
+    const v = getActiveVoice();
+    try { window.LainyPlayer?.onEpisodeChange(currentEpisode, v ? v.label : ''); } catch (_) {}
+    if (v) {
+      if (v.kind === 'al') playAniLiberty(0, true);
+      else playKodik(v, true);
+    }
+  }
+
+  episodeSelect.addEventListener('change', () => {
+    const ep = Number(episodeSelect.value);
+    if (Number.isFinite(ep) && ep > 0) switchEpisode(ep);
+  });
+  prevEpBtn.addEventListener('click', () => switchEpisode(currentEpisode - 1));
+  nextEpBtn.addEventListener('click', () => switchEpisode(currentEpisode + 1));
+
+  qualitySelect.addEventListener('change', () => {
+    const q = Number(qualitySelect.value);
+    if (q === 1080 || q === 720 || q === 480) {
+      selectedQuality = q;
+      if (activeKind === 'al') {
+        const curSec = Math.max(0, Math.floor(video.currentTime || 0));
+        const shouldPlay = !video.paused && !video.ended;
+        activeStreamKey = '';
+        playAniLiberty(curSec, shouldPlay);
+      }
+    }
+  });
+
+  retryBtn.addEventListener('click', () => {
+    const v = getActiveVoice();
+    if (v && v.kind === 'kodik') playKodik(v, true);
+    else if (v && v.kind === 'al') { activeStreamKey = ''; playAniLiberty(0, true); }
+  });
 
   video.addEventListener('timeupdate', () => {
+    if (activeKind !== 'al') return;
     const now = Date.now();
-    if (now - lastReportMs >= 10000) {
-      lastReportMs = now;
-      const sec = Math.max(0, Math.floor(video.currentTime || 0));
-      try { window.LainyPlayer?.onProgress(currentEpisode, sec); } catch (_) {}
+    if (now - lastProgressMs >= 10000) {
+      lastProgressMs = now;
+      try { window.LainyPlayer?.onProgress(currentEpisode, Math.max(0, Math.floor(video.currentTime || 0))); } catch (_) {}
     }
   });
   video.addEventListener('pause', () => {
-    if (!video.ended) {
-      const sec = Math.max(0, Math.floor(video.currentTime || 0));
-      try { window.LainyPlayer?.onProgress(currentEpisode, sec); } catch (_) {}
+    if (activeKind === 'al' && !video.ended) {
+      try { window.LainyPlayer?.onProgress(currentEpisode, Math.max(0, Math.floor(video.currentTime || 0))); } catch (_) {}
     }
   });
   video.addEventListener('ended', () => {
-    const sec = Math.max(0, Math.floor(video.duration || video.currentTime || 0));
-    try { window.LainyPlayer?.onEnded(currentEpisode, sec); } catch (_) {}
+    if (activeKind === 'al') {
+      try { window.LainyPlayer?.onEnded(currentEpisode, Math.max(0, Math.floor(video.duration || video.currentTime || 0))); } catch (_) {}
+    }
   });
   video.addEventListener('dblclick', () => {
     if (document.fullscreenElement || document.webkitFullscreenElement) {
@@ -1766,6 +2011,39 @@ class MainActivity : Activity() {
       (video.requestFullscreen || video.webkitRequestFullscreen)?.call(video)?.catch?.(() => {});
     }
   });
+
+  window.addEventListener('message', (e) => {
+    if (!e || !e.data) return;
+    let msg = e.data;
+    if (typeof msg === 'string') {
+      try { msg = JSON.parse(msg); } catch (_) { return; }
+    }
+    if (!msg || typeof msg !== 'object' || typeof msg.key !== 'string') return;
+    if (msg.key.indexOf('kodik_player_') === 0) {
+      clearKodikWatchdog();
+      hideStatus();
+    }
+    if (msg.key === 'kodik_player_current_episode') {
+      const epVal = (msg.value && typeof msg.value === 'object') ? msg.value.episode : msg.value;
+      const epNum = Number(epVal);
+      if (Number.isFinite(epNum) && epNum > 0 && epNum !== currentEpisode) {
+        currentEpisode = epNum;
+        renderEpisodeSelect();
+        try { window.LainyPlayer?.onProgress(currentEpisode, 0); } catch (_) {}
+      }
+    } else if (msg.key === 'kodik_player_time_update') {
+      const sec = Math.max(0, Math.floor(Number(msg.value) || 0));
+      const now = Date.now();
+      if (now - lastKodikReportMs >= 10000) {
+        lastKodikReportMs = now;
+        try { window.LainyPlayer?.onProgress(currentEpisode, sec); } catch (_) {}
+      }
+    } else if (msg.key === 'kodik_player_video_ended') {
+      try { window.LainyPlayer?.onEnded(currentEpisode, 0); } catch (_) {}
+    }
+  });
+
+  evaluateSelection();
 </script>
 </body>
 </html>"""
@@ -1953,13 +2231,10 @@ class MainActivity : Activity() {
         if (customVideoView != null) {
             hideCustomVideoView()
         }
-        if (isNativeFullscreen) {
-            exitNativePlayerFullscreen()
-        }
         applyFullscreenSystemUi(false)
         detailWebView.loadUrl("about:blank")
         detailWebView.onPause()
-        loadedWebContentKey = null
+        playerPageTokenLoaded = -1L
         currentBrowserUrl = null
         detailView.visibility = View.GONE
         homeView.visibility = View.VISIBLE

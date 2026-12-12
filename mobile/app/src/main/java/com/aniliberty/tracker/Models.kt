@@ -221,6 +221,20 @@ data class AnimeEpisode(
     val hls1080: String? = null
 )
 
+data class KodikTranslation(
+    val title: String,
+    val embedUrl: String,
+    val episodesCount: Int = 0,
+    val isSubtitles: Boolean = false,
+    val isMovie: Boolean = false,
+    val isFallbackFindPlayer: Boolean = false
+)
+
+data class KodikCatalog(
+    val browserUrl: String,
+    val translations: List<KodikTranslation>
+)
+
 fun JSONObject.optStringOrNull(key: String): String? {
     if (!has(key) || isNull(key)) return null
     val s = optString(key, "")
