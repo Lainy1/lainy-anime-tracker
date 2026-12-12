@@ -16,6 +16,7 @@ data class FetchedMetadata(
     val thumbUrl: String? = null,
     val description: String? = null,
     val episodesTotal: Int? = null,
+    val episodesAired: Int? = null,
     val year: Int? = null,
     val genres: List<String> = emptyList(),
     val releaseType: String? = null,
@@ -24,8 +25,18 @@ data class FetchedMetadata(
     val replaceExistingMeta: Boolean = false
 )
 
+sealed class DirectLookup {
+    data class ShikimoriId(val id: Long) : DirectLookup()
+    data class AniLibertyRelease(val key: String) : DirectLookup()
+}
+
+data class ReleaseUpdate(
+    val tagName: String,
+    val downloadUrl: String
+)
+
 object AnimeApi {
-    private const val USER_AGENT = "LainyAnimeTracker/1.2.0"
+    private const val USER_AGENT = "LainyAnimeTracker/1.3.0"
     private val searchPool = Executors.newFixedThreadPool(4)
 
     private fun getJsonText(urlStr: String): ApiResult<String> {
@@ -391,6 +402,7 @@ object AnimeApi {
             val year = airedOn?.takeIf { it.length >= 4 }?.substring(0, 4)?.toIntOrNull()
             val episodes = obj.optIntOrNull("episodes")?.takeIf { it > 0 }
                 ?: obj.optIntOrNull("episodes_aired")?.takeIf { it > 0 }
+            val episodesAired = obj.optIntOrNull("episodes_aired")?.takeIf { it > 0 }
             val kind = obj.optStringOrNull("kind")?.let { mapShikimoriKind(it) }?.takeIf { it.isNotEmpty() }
 
             val genresArr = obj.optJSONArray("genres")
@@ -410,6 +422,7 @@ object AnimeApi {
                 thumbUrl = thumbUrl,
                 description = desc,
                 episodesTotal = episodes,
+                episodesAired = episodesAired,
                 year = year,
                 genres = genres,
                 releaseType = kind,
@@ -546,6 +559,253 @@ object AnimeApi {
             }
         } catch (e: Exception) {
             ApiResult.Err("Ошибка разбора серий AniLiberty: ${e.message}")
+        }
+    }
+
+    fun parseDirectLookup(query: String): DirectLookup? {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return null
+
+        if (trimmed.length in 1..9 && trimmed.all { it in '0'..'9' }) {
+            val id = trimmed.toLongOrNull()
+            if (id != null && id > 0L) return DirectLookup.ShikimoriId(id)
+        }
+
+        val lower = trimmed.lowercase()
+        for (host in listOf("shikimori.one/animes/", "shikimori.me/animes/", "shikimori.io/animes/")) {
+            val pos = lower.indexOf(host)
+            if (pos >= 0) {
+                val after = trimmed.substring(pos + host.length)
+                val withoutPrefix = after.dropWhile { it !in '0'..'9' }
+                val digits = withoutPrefix.takeWhile { it in '0'..'9' }
+                val id = digits.toLongOrNull()
+                if (id != null && id > 0L) return DirectLookup.ShikimoriId(id)
+            }
+        }
+
+        val alHost = "aniliberty.top/anime/releases/release/"
+        val alPos = lower.indexOf(alHost)
+        if (alPos >= 0) {
+            val after = trimmed.substring(alPos + alHost.length)
+            val seg = after.split('?', '#', '/').firstOrNull()?.trim() ?: ""
+            if (seg.isNotEmpty()) return DirectLookup.AniLibertyRelease(seg)
+        }
+
+        return null
+    }
+
+    fun fetchReleaseByDirectLookup(lookup: DirectLookup): ApiResult<AnimeRelease> {
+        return when (lookup) {
+            is DirectLookup.ShikimoriId -> {
+                val url = "$SHIKIMORI_BASE_URL/api/animes/${lookup.id}"
+                val body = when (val r = getJsonText(url)) {
+                    is ApiResult.Ok -> r.value
+                    is ApiResult.Err -> return r
+                }
+                try {
+                    val obj = JSONObject(body)
+                    val name = obj.optStringOrNull("name")
+                    val russian = obj.optStringOrNull("russian")?.trim()?.takeIf { it.isNotEmpty() }
+                    val main = russian ?: name ?: "Shikimori #${lookup.id}"
+                    val rawDesc = obj.optStringOrNull("description")?.takeIf { it.isNotBlank() }
+                        ?: obj.optStringOrNull("description_html")?.takeIf { it.isNotBlank() }
+                    val desc = rawDesc?.let { cleanMarkup(it) }?.takeIf { it.isNotBlank() }
+                    val imgObj = obj.optJSONObject("image")
+                    val orig = imgObj?.optStringOrNull("original")
+                    val preview = imgObj?.optStringOrNull("preview")
+                    val x96 = imgObj?.optStringOrNull("x96")
+                    val posterUrl = (orig ?: preview)?.let { normalizeShikimoriUrl(it) }
+                    val thumbUrl = (preview ?: x96 ?: orig)?.let { normalizeShikimoriUrl(it) }
+                    val airedOn = obj.optStringOrNull("aired_on")
+                    val year = airedOn?.takeIf { it.length >= 4 }?.substring(0, 4)?.toIntOrNull()
+                    val episodes = obj.optIntOrNull("episodes")?.takeIf { it > 0 }
+                        ?: obj.optIntOrNull("episodes_aired")?.takeIf { it > 0 }
+                    val kind = obj.optStringOrNull("kind")?.let { mapShikimoriKind(it) }?.takeIf { it.isNotEmpty() }
+                    val genresArr = obj.optJSONArray("genres")
+                    val genres = ArrayList<String>()
+                    if (genresArr != null) {
+                        for (i in 0 until genresArr.length()) {
+                            val g = genresArr.optJSONObject(i) ?: continue
+                            val label = g.optStringOrNull("russian")?.takeIf { it.isNotBlank() }
+                                ?: g.optStringOrNull("name")?.takeIf { it.isNotBlank() }
+                            if (label != null) genres.add(label)
+                        }
+                    }
+                    ApiResult.Ok(
+                        AnimeRelease(
+                            id = lookup.id,
+                            source = AnimeSource.Shikimori,
+                            mainTitle = main,
+                            englishTitle = name,
+                            releaseType = kind,
+                            year = year,
+                            episodesTotal = episodes,
+                            description = desc,
+                            posterUrl = posterUrl,
+                            thumbUrl = thumbUrl,
+                            shikimoriId = lookup.id,
+                            genres = genres
+                        )
+                    )
+                } catch (e: Exception) {
+                    ApiResult.Err("Ошибка разбора Shikimori: ${e.message}")
+                }
+            }
+            is DirectLookup.AniLibertyRelease -> {
+                val encoded = URLEncoder.encode(lookup.key, "UTF-8").replace("+", "%20")
+                val url = "$BASE_URL/api/v1/anime/releases/$encoded"
+                val body = (getJsonText(url) as? ApiResult.Ok)?.value
+                if (body != null) {
+                    try {
+                        val obj = JSONObject(body)
+                        val relId = obj.optLong("id", 0L)
+                        if (relId > 0L) {
+                            val nameObj = obj.optJSONObject("name")
+                            val typeObj = obj.optJSONObject("type")
+                            val ageObj = obj.optJSONObject("age_rating")
+                            val posterObj = obj.optJSONObject("poster")
+                            val fullPath = posterObj?.optStringOrNull("preview")
+                                ?: posterObj?.optStringOrNull("src")
+                                ?: posterObj?.optStringOrNull("thumbnail")
+                            val thumbPath = posterObj?.optStringOrNull("thumbnail")
+                                ?: posterObj?.optStringOrNull("preview")
+                                ?: posterObj?.optStringOrNull("src")
+                            val genresArr = obj.optJSONArray("genres")
+                            val genres = ArrayList<String>()
+                            if (genresArr != null) {
+                                for (i in 0 until genresArr.length()) {
+                                    val gObj = genresArr.optJSONObject(i)
+                                    val label = gObj?.optStringOrNull("name") ?: genresArr.optString(i, "")
+                                    if (label.isNotBlank()) genres.add(label)
+                                }
+                            }
+                            return ApiResult.Ok(
+                                AnimeRelease(
+                                    id = relId,
+                                    source = AnimeSource.AniLiberty,
+                                    mainTitle = nameObj?.optString("main", "") ?: "",
+                                    englishTitle = nameObj?.optStringOrNull("english"),
+                                    releaseType = typeObj?.optStringOrNull("description") ?: typeObj?.optStringOrNull("value"),
+                                    year = obj.optIntOrNull("year"),
+                                    episodesTotal = obj.optIntOrNull("episodes_total"),
+                                    ageRating = ageObj?.optStringOrNull("label"),
+                                    description = obj.optStringOrNull("description")?.let { cleanMarkup(it) },
+                                    posterUrl = fullPath?.let { normalizeAniLibertyUrl(it) },
+                                    thumbUrl = thumbPath?.let { normalizeAniLibertyUrl(it) },
+                                    genres = genres
+                                )
+                            )
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+                val fallbackQ = URLEncoder.encode(lookup.key.replace('-', ' '), "UTF-8").replace("+", "%20")
+                when (val r = searchAniLiberty(fallbackQ)) {
+                    is ApiResult.Ok -> {
+                        val first = r.value.firstOrNull()
+                        if (first != null) ApiResult.Ok(first) else ApiResult.Err("Релиз по ссылке AniLiberty не найден")
+                    }
+                    is ApiResult.Err -> r
+                }
+            }
+        }
+    }
+
+    fun fetchReleasedEpisodesCount(entry: WatchedEntry): Pair<Int, Int?>? {
+        if (entry.source == AnimeSource.AniLiberty && entry.id > 0L) {
+            val url = "$BASE_URL/api/v1/anime/releases/${entry.id}"
+            val body = (getJsonText(url) as? ApiResult.Ok)?.value
+            if (body != null) {
+                try {
+                    val obj = JSONObject(body)
+                    val count = obj.optJSONArray("episodes")?.length() ?: 0
+                    val total = obj.optIntOrNull("episodes_total")?.takeIf { it > 0 }
+                    if (count > 0 || total != null) return count to total
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        val shId = entry.shikimoriId?.takeIf { it > 0L }
+            ?: (if (entry.source == AnimeSource.Shikimori && entry.id > 0L) entry.id else null)
+            ?: findShikimoriIdByQuery(entry.title)
+            ?: entry.englishTitle?.let { findShikimoriIdByQuery(it) }
+            ?: return null
+
+        val url = "$SHIKIMORI_BASE_URL/api/animes/$shId"
+        val body = (getJsonText(url) as? ApiResult.Ok)?.value ?: return null
+        return try {
+            val obj = JSONObject(body)
+            val total = obj.optIntOrNull("episodes")?.takeIf { it > 0 }
+            val status = obj.optStringOrNull("status")
+            val aired = obj.optIntOrNull("episodes_aired")?.takeIf { it > 0 }
+                ?: (if (status == "released") total else null)
+                ?: 0
+            if (aired > 0 || total != null) aired to total else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseSemverTriple(ver: String): Triple<Int, Int, Int> {
+        val clean = ver.trim().trimStart('v', 'V').substringBefore('-').substringBefore('+')
+        val parts = clean.split('.')
+        val maj = parts.getOrNull(0)?.toIntOrNull() ?: 0
+        val min = parts.getOrNull(1)?.toIntOrNull() ?: 0
+        val pat = parts.getOrNull(2)?.toIntOrNull() ?: 0
+        return Triple(maj, min, pat)
+    }
+
+    fun isNewerVersion(remoteTag: String, currentVersion: String): Boolean {
+        val r = parseSemverTriple(remoteTag)
+        val c = parseSemverTriple(currentVersion)
+        if (r.first != c.first) return r.first > c.first
+        if (r.second != c.second) return r.second > c.second
+        return r.third > c.third
+    }
+
+    fun checkGithubUpdate(owner: String, repo: String, currentVersion: String, assetExt: String): ReleaseUpdate? {
+        val url = "https://api.github.com/repos/$owner/$repo/releases/latest"
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                requestMethod = "GET"
+                connectTimeout = 5000
+                readTimeout = 8000
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Accept", "application/vnd.github+json")
+            }
+            if (conn.responseCode >= 400) return null
+            val text = conn.inputStream.use { s ->
+                BufferedReader(InputStreamReader(s, Charsets.UTF_8)).readText()
+            }
+            val obj = JSONObject(text)
+            val tagName = obj.optString("tag_name", "").trim()
+            if (tagName.isEmpty() || !isNewerVersion(tagName, currentVersion)) return null
+
+            val extLower = assetExt.lowercase()
+            var assetUrl: String? = null
+            val assets = obj.optJSONArray("assets")
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val a = assets.optJSONObject(i) ?: continue
+                    val name = a.optString("name", "").lowercase()
+                    val dl = a.optString("browser_download_url", "")
+                    if (name.endsWith(extLower) && dl.isNotBlank()) {
+                        assetUrl = dl
+                        break
+                    }
+                }
+            }
+            val htmlUrl = obj.optString("html_url", "").ifBlank {
+                "https://github.com/$owner/$repo/releases/latest"
+            }
+            ReleaseUpdate(tagName, assetUrl ?: htmlUrl)
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
         }
     }
 }

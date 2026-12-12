@@ -226,15 +226,16 @@ object FranchiseGrouping {
         return isNumberOrRoman(trimmed) || isOrdinalOrNumber(trimmed)
     }
 
-    fun groupWatched(entries: List<WatchedEntry>): List<WatchedGroup> {
-        val extracted = entries.map { extractFranchiseName(it.title) }
+    fun groupWatchedIndexed(indexed: List<Pair<Int, WatchedEntry>>): List<WatchedGroup> {
+        val extracted = indexed.map { extractFranchiseName(it.second.title) }
         val knownKeys = extracted.map { it.lowercase() }.toHashSet()
 
         val groups = ArrayList<WatchedGroup>()
         val indexByKey = HashMap<String, Int>()
 
-        for ((idx, entry) in entries.withIndex()) {
-            var base = extracted[idx]
+        for ((pos, pair) in indexed.withIndex()) {
+            val (origIdx, entry) = pair
+            var base = extracted[pos]
             var key = base.lowercase()
 
             val sub = splitSubtitle(base)
@@ -249,19 +250,23 @@ object FranchiseGrouping {
 
             val existingIdx = indexByKey[key]
             if (existingIdx != null) {
-                groups[existingIdx].items.add(idx to entry)
+                groups[existingIdx].items.add(origIdx to entry)
             } else {
                 indexByKey[key] = groups.size
                 groups.add(
                     WatchedGroup(
                         key = key,
                         title = base,
-                        items = mutableListOf(idx to entry)
+                        items = mutableListOf(origIdx to entry)
                     )
                 )
             }
         }
 
         return groups
+    }
+
+    fun groupWatched(entries: List<WatchedEntry>): List<WatchedGroup> {
+        return groupWatchedIndexed(entries.mapIndexed { idx, entry -> idx to entry })
     }
 }

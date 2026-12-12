@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
-  <title>Lainy Anime Tracker — Трекер аниме для Windows и Android</title>
-  <meta name="description" content="Лёгкий трекер просмотренного аниме для Windows и Android с единой облачной синхронизацией." />
+  <title>Lainy Anime Tracker — Центр просмотра и учёта аниме для Windows и Android</title>
+  <meta name="description" content="Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с встроенным онлайн-плеером (AniLiberty 1080p HLS и Kodik) и облачной автосинхронизацией прогресса." />
   <link rel="icon" type="image/png" href="assets/icon.png" />
   <link rel="stylesheet" href="style.css" />
 </head>
@@ -22,6 +22,7 @@
       </a>
       <nav class="nav-links">
         <a href="#features">Возможности</a>
+        <a href="#changelog">Что нового</a>
         <a href="#install">Установка</a>
         <a id="nav-repo" href="https://github.com/Lainy1/lainy-anime-tracker" target="_blank" rel="noopener">GitHub</a>
       </nav>
@@ -34,10 +35,10 @@
         <div class="hero-logo-wrap">
           <img src="assets/icon.png" alt="Логотип Lainy Anime Tracker" class="hero-logo" width="128" height="128" />
         </div>
-        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.2.0</div>
+        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.3.0</div>
         <h1>Lainy Anime Tracker</h1>
         <p class="hero-subtitle">
-          Лёгкий трекер просмотренного аниме для Windows и Android с единой облачной синхронизацией
+          Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с встроенным онлайн-плеером, запоминанием таймкода и автосинхронизацией прогресса
         </p>
 
         <div class="download-actions">
@@ -69,40 +70,59 @@
         <h2 class="section-title"><span class="sparkle">✦</span> Почему Lainy Anime Tracker</h2>
         <div class="features-grid">
           <article class="card">
-            <div class="card-icon cyan">☁</div>
-            <h3>Единая облачная синхронизация</h3>
-            <p>Ваш список просмотренного мгновенно синхронизируется между ПК и смартфоном через Cloud Firestore.</p>
+            <div class="card-icon cyan">▶</div>
+            <h3>Встроенный онлайн-плеер</h3>
+            <p>Просмотр прямо в приложении (AniLiberty 1080p HLS и выбор озвучек Kodik) с полноэкранным режимом и запоминанием серии и таймкода.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon purple">☁</div>
+            <h3>Автосинхронизация в реальном времени</h3>
+            <p>Фоновый обмен с облаком каждые 5 минут и при правках — начните серию на ПК и продолжите с той же секунды на смартфоне.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon pink">★</div>
+            <h3>Гибкие списки, оценки и заметки</h3>
+            <p>Разделение на «Смотрю», «В планах», «Просмотрено» и «Брошено», личный рейтинг 1–10 ★, заметки к тайтлам и импорт/экспорт <code>.txt</code>.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon cyan">🔔</div>
+            <h3>Уведомления о новых сериях</h3>
+            <p>Автоматическая проверка выхода свежих эпизодов для онгоингов из вашего списка «Смотрю» с неоновым бейджем в карточке.</p>
           </article>
 
           <article class="card">
             <div class="card-icon purple">🔎</div>
-            <h3>Поиск AniLiberty + Shikimori</h3>
-            <p>Параллельный поиск сразу по двум базам с удобными бейджами источников <code>[AniLiberty]</code> и <code>[Shikimori]</code>.</p>
+            <h3>Двойной поиск и умные франшизы</h3>
+            <p>Поиск по AniLiberty, Shikimori и прямым ссылкам/ID, постеры, описания, ручное обновление метаданных и автогруппировка сезонов.</p>
           </article>
 
           <article class="card">
-            <div class="card-icon pink">🗂</div>
-            <h3>Умная группировка сезонов</h3>
-            <p>Сезоны, фильмы и OVA одной франшизы автоматически объединяются в аккуратные раскрывающиеся папки.</p>
+            <div class="card-icon pink">📊</div>
+            <h3>Личная статистика и лёгкость</h3>
+            <p>Подсчёт просмотренных серий, часов и любимых жанров при минимальном потреблении ОЗУ (нативный Rust и Kotlin) + проверка обновлений.</p>
           </article>
+        </div>
+      </div>
+    </section>
 
-          <article class="card">
-            <div class="card-icon cyan">⚡</div>
-            <h3>Минимум ресурсов</h3>
-            <p>Нативный Rust (<code>eframe</code>) на Windows и чистый Kotlin без тяжёлых фреймворков на Android — APK всего ~140 КБ.</p>
-          </article>
-
-          <article class="card">
-            <div class="card-icon purple">📄</div>
-            <h3>Импорт и экспорт .txt</h3>
-            <p>Переносите свою коллекцию в обычный текстовый файл и обратно без создания дубликатов.</p>
-          </article>
-
-          <article class="card">
-            <div class="card-icon pink">🔒</div>
-            <h3>Офлайн-кэш и приватность</h3>
-            <p>Список всегда доступен без интернета, данные изолированы на уровне аккаунта, без рекламы и трекинга.</p>
-          </article>
+    <section id="changelog" class="section">
+      <div class="container">
+        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.3.0</h2>
+        <div class="card changelog-card">
+          <div class="changelog-head">
+            <span class="changelog-tag">v1.3.0</span>
+            <span class="changelog-sub">Крупное обновление для Windows и Android</span>
+          </div>
+          <ul class="changelog-list">
+            <li><strong>Стабильная строка поиска:</strong> исправлены сброс фокуса и резкое выделение при вводе и удалении символов, добавлен мягкий неоново-голубой цвет выделения.</li>
+            <li><strong>Статусы, оценки и заметки:</strong> вкладки «Все», «Смотрю», «В планах», «Просмотрено», «Брошено», рейтинг 1–10 ★, заметки и обратная совместимость <code>.txt</code>.</li>
+            <li><strong>Прогресс серий и таймкода:</strong> плеер запоминает текущую серию и секунду остановки и автоматически переводит тайтл в «Просмотрено» после финала сезона.</li>
+            <li><strong>Автосинхронизация каждые 5 минут:</strong> фоновый двусторонний обмен с Cloud Firestore и отложенная отправка правок без блокировки интерфейса.</li>
+            <li><strong>Мониторинг онгоингов и статистика:</strong> бейдж <code>Новая серия!</code> для «Смотрю», вкладка «Статистика» с топ-3 жанров, кнопка «↻ Обновить данные», поиск по ссылкам и проверка обновлений.</li>
+          </ul>
         </div>
       </div>
     </section>

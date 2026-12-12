@@ -7,11 +7,11 @@ use eframe::egui::ColorImage;
 use serde::Deserialize;
 
 use crate::models::{
-    normalize_shikimori_url, AnimeEpisode, AnimeRelease, AnimeSource, ShikimoriAnime,
-    ShikimoriImage, BASE_URL, SHIKIMORI_BASE_URL,
+    normalize_shikimori_url, AnimeEpisode, AnimeName, AnimeRelease, AnimeSource, Poster,
+    ReleaseType, ShikimoriAnime, ShikimoriImage, WatchedEntry, BASE_URL, SHIKIMORI_BASE_URL,
 };
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.2.0";
+const USER_AGENT: &str = "LainyAnimeTracker/1.3.0";
 
 #[derive(Debug, Clone)]
 pub struct FetchedMetadata {
@@ -20,6 +20,7 @@ pub struct FetchedMetadata {
     pub thumb_url: Option<String>,
     pub description: Option<String>,
     pub episodes_total: Option<u32>,
+    pub episodes_aired: Option<u32>,
     pub year: Option<u32>,
     pub genres: Vec<String>,
     pub release_type: Option<String>,
@@ -36,6 +37,12 @@ struct ShikimoriGenre {
 
 #[derive(Deserialize)]
 struct ShikimoriDetail {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    russian: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
@@ -58,6 +65,8 @@ struct ShikimoriDetail {
 struct AniLibertyReleaseDetail {
     #[serde(default)]
     episodes: Vec<AnimeEpisode>,
+    #[serde(default)]
+    episodes_total: Option<u32>,
 }
 
 fn agent() -> ureq::Agent {
@@ -393,6 +402,7 @@ pub fn fetch_shikimori_details(id: u64) -> Result<FetchedMetadata, String> {
         thumb_url,
         description,
         episodes_total,
+        episodes_aired: detail.episodes_aired,
         year,
         genres,
         release_type,
@@ -442,6 +452,7 @@ pub fn fetch_anime_metadata(
                 .map(clean_markup)
                 .filter(|s| !s.trim().is_empty()),
             episodes_total: best.episodes_total,
+            episodes_aired: None,
             year: best.year,
             genres: best.genres,
             release_type: best.release_type.and_then(|t| t.description.or(t.value)),
@@ -562,6 +573,309 @@ pub fn probe_kodik_player_url(shikimori_id: u64) -> Result<String, String> {
     Err("Плеер Kodik временно недоступен в вашей сети".to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectLookup {
+    ShikimoriId(u64),
+    AniLibertyRelease(String),
+}
+
+pub fn parse_direct_lookup(query: &str) -> Option<DirectLookup> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if (1..=9).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(id) = trimmed.parse::<u64>() {
+            if id > 0 {
+                return Some(DirectLookup::ShikimoriId(id));
+            }
+        }
+    }
+
+    let lower = trimmed.to_lowercase();
+    for host in [
+        "shikimori.one/animes/",
+        "shikimori.me/animes/",
+        "shikimori.io/animes/",
+    ] {
+        if let Some(pos) = lower.find(host) {
+            let after = &trimmed[pos + host.len()..];
+            let without_prefix = after.trim_start_matches(|c: char| !c.is_ascii_digit());
+            let digits: String = without_prefix
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(id) = digits.parse::<u64>() {
+                if id > 0 {
+                    return Some(DirectLookup::ShikimoriId(id));
+                }
+            }
+        }
+    }
+
+    if let Some(pos) = lower.find("aniliberty.top/anime/releases/release/") {
+        let after = &trimmed[pos + "aniliberty.top/anime/releases/release/".len()..];
+        let segment = after
+            .split(['?', '#', '/'])
+            .next()
+            .map(str::trim)
+            .unwrap_or("");
+        if !segment.is_empty() {
+            return Some(DirectLookup::AniLibertyRelease(segment.to_string()));
+        }
+    }
+
+    None
+}
+
+pub fn fetch_release_by_direct_lookup(lookup: &DirectLookup) -> Result<AnimeRelease, String> {
+    match lookup {
+        DirectLookup::ShikimoriId(id) => {
+            let url = format!("{SHIKIMORI_BASE_URL}/api/animes/{id}");
+            let body = get_json_text(&url)?;
+            let detail = serde_json::from_str::<ShikimoriDetail>(&body)
+                .map_err(|e| format!("Ошибка разбора Shikimori: {e}"))?;
+
+            let main = detail
+                .russian
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    detail
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| format!("Shikimori #{id}"));
+
+            let year = detail
+                .aired_on
+                .as_deref()
+                .and_then(|d| d.get(0..4))
+                .and_then(|y| y.parse::<u32>().ok());
+            let episodes_total = detail
+                .episodes
+                .filter(|&e| e > 0)
+                .or_else(|| detail.episodes_aired.filter(|&e| e > 0));
+            let kind_label = detail
+                .kind
+                .as_deref()
+                .map(map_shikimori_kind_label)
+                .filter(|k| !k.is_empty())
+                .map(str::to_string);
+            let raw_desc = detail
+                .description
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    detail
+                        .description_html
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let description = raw_desc.map(clean_markup).filter(|s| !s.trim().is_empty());
+            let poster = detail.image.map(|img| Poster {
+                src: img.original.as_deref().map(normalize_shikimori_url),
+                preview: img
+                    .preview
+                    .as_deref()
+                    .or(img.original.as_deref())
+                    .map(normalize_shikimori_url),
+                thumbnail: img
+                    .preview
+                    .as_deref()
+                    .or(img.x96.as_deref())
+                    .or(img.original.as_deref())
+                    .map(normalize_shikimori_url),
+            });
+            let genres = detail
+                .genres
+                .into_iter()
+                .filter_map(|g| {
+                    g.russian
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| g.name.filter(|s| !s.trim().is_empty()))
+                })
+                .collect();
+
+            Ok(AnimeRelease {
+                id: *id,
+                source: AnimeSource::Shikimori,
+                name: AnimeName {
+                    main,
+                    english: detail.name.filter(|s| !s.trim().is_empty()),
+                    alternative: None,
+                },
+                release_type: kind_label.map(|k| ReleaseType {
+                    value: Some(k.clone()),
+                    description: Some(k),
+                }),
+                year,
+                episodes_total,
+                age_rating: None,
+                description,
+                poster,
+                shikimori_id: Some(*id),
+                genres,
+            })
+        }
+        DirectLookup::AniLibertyRelease(key) => {
+            let encoded = percent_encode(key);
+            let url = format!("{BASE_URL}/api/v1/anime/releases/{encoded}");
+            if let Ok(body) = get_json_text(&url) {
+                if let Ok(mut release) = serde_json::from_str::<AnimeRelease>(&body) {
+                    if release.id > 0 {
+                        release.source = AnimeSource::AniLiberty;
+                        return Ok(release);
+                    }
+                }
+            }
+            let query = key.replace('-', " ");
+            let items = search_aniliberty(&percent_encode(&query))?;
+            items
+                .into_iter()
+                .next()
+                .ok_or_else(|| "Релиз по ссылке AniLiberty не найден".to_string())
+        }
+    }
+}
+
+pub fn fetch_released_episodes_count(entry: &WatchedEntry) -> Option<(u32, Option<u32>)> {
+    if entry.source == AnimeSource::AniLiberty && entry.id > 0 {
+        let url = format!("{BASE_URL}/api/v1/anime/releases/{}", entry.id);
+        if let Ok(body) = get_json_text(&url) {
+            if let Ok(detail) = serde_json::from_str::<AniLibertyReleaseDetail>(&body) {
+                let count = detail.episodes.len() as u32;
+                let total = detail.episodes_total.filter(|&e| e > 0);
+                if count > 0 || total.is_some() {
+                    return Some((count, total));
+                }
+            }
+        }
+    }
+
+    let sh_id = entry
+        .shikimori_id
+        .filter(|&id| id > 0)
+        .or_else(|| (entry.source == AnimeSource::Shikimori && entry.id > 0).then_some(entry.id))
+        .or_else(|| find_shikimori_id_by_query(&entry.title))
+        .or_else(|| {
+            entry
+                .english_title
+                .as_deref()
+                .and_then(find_shikimori_id_by_query)
+        })?;
+
+    let url = format!("{SHIKIMORI_BASE_URL}/api/animes/{sh_id}");
+    let body = get_json_text(&url).ok()?;
+    let detail = serde_json::from_str::<ShikimoriDetail>(&body).ok()?;
+    let total = detail.episodes.filter(|&e| e > 0);
+    let aired = detail
+        .episodes_aired
+        .filter(|&e| e > 0)
+        .or_else(|| {
+            if detail.status.as_deref() == Some("released") {
+                total
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    if aired > 0 || total.is_some() {
+        Some((aired, total))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReleaseUpdate {
+    pub tag_name: String,
+    pub download_url: String,
+}
+
+#[derive(Deserialize)]
+struct GitHubReleaseResp {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GitHubAsset {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    browser_download_url: String,
+}
+
+fn parse_semver_tuple(ver: &str) -> (u32, u32, u32) {
+    let clean = ver.trim().trim_start_matches(['v', 'V']);
+    let clean = clean.split(['-', '+']).next().unwrap_or(clean);
+    let mut parts = clean.split('.');
+    let major = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+pub fn is_newer_version(remote_tag: &str, current_version: &str) -> bool {
+    parse_semver_tuple(remote_tag) > parse_semver_tuple(current_version)
+}
+
+pub fn check_github_update(
+    owner: &str,
+    repo: &str,
+    current_version: &str,
+    asset_ext: &str,
+) -> Option<ReleaseUpdate> {
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
+    let resp = agent()
+        .get(&url)
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .ok()?;
+    let mut body = String::new();
+    resp.into_reader()
+        .take(512 * 1024)
+        .read_to_string(&mut body)
+        .ok()?;
+    let parsed: GitHubReleaseResp = serde_json::from_str(&body).ok()?;
+    if parsed.tag_name.trim().is_empty() || !is_newer_version(&parsed.tag_name, current_version) {
+        return None;
+    }
+
+    let ext_lower = asset_ext.to_lowercase();
+    let asset_url = parsed
+        .assets
+        .into_iter()
+        .find(|a| {
+            a.name.to_lowercase().ends_with(&ext_lower) && !a.browser_download_url.is_empty()
+        })
+        .map(|a| a.browser_download_url);
+
+    let download_url = asset_url.unwrap_or_else(|| {
+        if !parsed.html_url.trim().is_empty() {
+            parsed.html_url
+        } else {
+            format!("https://github.com/{owner}/{repo}/releases/latest")
+        }
+    });
+
+    Some(ReleaseUpdate {
+        tag_name: parsed.tag_name,
+        download_url,
+    })
+}
+
 pub fn download_image(url: &str) -> Result<ColorImage, String> {
     let normalized = url
         .replace("https://shikimori.io/", &format!("{SHIKIMORI_BASE_URL}/"))
@@ -586,7 +900,10 @@ pub fn download_image(url: &str) -> Result<ColorImage, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_and_rank_results, score_title_match};
+    use super::{
+        is_newer_version, merge_and_rank_results, parse_direct_lookup, score_title_match,
+        DirectLookup,
+    };
     use crate::models::{AnimeName, AnimeRelease, AnimeSource};
 
     fn mk_release(id: u64, source: AnimeSource, title: &str) -> AnimeRelease {
@@ -633,5 +950,34 @@ mod tests {
             score_title_match("Звёздное дитя", "Звёздные войны: Видения"),
             0
         );
+    }
+
+    #[test]
+    fn parses_direct_urls_and_ids() {
+        assert_eq!(
+            parse_direct_lookup("https://shikimori.one/animes/52991-sousou-no-frieren"),
+            Some(DirectLookup::ShikimoriId(52991))
+        );
+        assert_eq!(
+            parse_direct_lookup("https://shikimori.one/animes/z52991-frieren"),
+            Some(DirectLookup::ShikimoriId(52991))
+        );
+        assert_eq!(
+            parse_direct_lookup("52991"),
+            Some(DirectLookup::ShikimoriId(52991))
+        );
+        assert_eq!(
+            parse_direct_lookup("https://aniliberty.top/anime/releases/release/solo-leveling"),
+            Some(DirectLookup::AniLibertyRelease("solo-leveling".to_string()))
+        );
+        assert_eq!(parse_direct_lookup("Звёздное дитя"), None);
+    }
+
+    #[test]
+    fn compares_semver_tags() {
+        assert!(is_newer_version("v1.3.1", "1.3.0"));
+        assert!(is_newer_version("v2.0.0", "v1.3.0"));
+        assert!(!is_newer_version("v1.3.0", "1.3.0"));
+        assert!(!is_newer_version("v1.2.9", "1.3.0"));
     }
 }

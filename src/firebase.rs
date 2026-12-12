@@ -9,7 +9,7 @@ use crate::firebase_config::FirebaseConfig;
 use crate::models::WatchedEntry;
 use crate::storage;
 
-const USER_AGENT: &str = "aniliberty-tracker/1.0";
+const USER_AGENT: &str = "LainyAnimeTracker/1.3.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthSession {
@@ -26,7 +26,7 @@ impl AuthSession {
     }
 }
 
-fn now_unix() -> u64 {
+pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -270,6 +270,12 @@ fn ensure_fresh_session(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CloudSnapshot {
+    pub entries: Option<Vec<WatchedEntry>>,
+    pub updated_at: u64,
+}
+
 #[derive(Deserialize)]
 struct FirestoreDoc {
     fields: Option<FirestoreFields>,
@@ -278,12 +284,19 @@ struct FirestoreDoc {
 #[derive(Deserialize)]
 struct FirestoreFields {
     watched_json: Option<FirestoreStringVal>,
+    updated_at: Option<FirestoreIntVal>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FirestoreStringVal {
     string_value: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FirestoreIntVal {
+    integer_value: Option<String>,
 }
 
 fn firestore_doc_url(config: &FirebaseConfig, user_id: &str) -> String {
@@ -296,7 +309,7 @@ fn firestore_doc_url(config: &FirebaseConfig, user_id: &str) -> String {
 pub fn fetch_cloud_watched(
     config: &FirebaseConfig,
     session: &AuthSession,
-) -> Result<(AuthSession, Option<Vec<WatchedEntry>>), String> {
+) -> Result<(AuthSession, CloudSnapshot), String> {
     if !config.is_configured() {
         return Err("Firebase не настроен.".to_string());
     }
@@ -323,7 +336,13 @@ pub fn fetch_cloud_watched(
     }
 
     if status == 404 {
-        return Ok((active, None));
+        return Ok((
+            active,
+            CloudSnapshot {
+                entries: None,
+                updated_at: 0,
+            },
+        ));
     }
     if status >= 400 {
         return Err(translate_firebase_error(&body));
@@ -331,24 +350,49 @@ pub fn fetch_cloud_watched(
 
     let doc: FirestoreDoc = serde_json::from_str(&body)
         .map_err(|e| format!("Ошибка разбора документа Firestore: {e}"))?;
-    let Some(raw_json) = doc
-        .fields
-        .and_then(|f| f.watched_json)
-        .and_then(|v| v.string_value)
-    else {
-        return Ok((active, None));
+    let Some(fields) = doc.fields else {
+        return Ok((
+            active,
+            CloudSnapshot {
+                entries: None,
+                updated_at: 0,
+            },
+        ));
+    };
+
+    let updated_at = fields
+        .updated_at
+        .and_then(|v| v.integer_value)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let Some(raw_json) = fields.watched_json.and_then(|v| v.string_value) else {
+        return Ok((
+            active,
+            CloudSnapshot {
+                entries: None,
+                updated_at,
+            },
+        ));
     };
 
     let entries = serde_json::from_str::<Vec<WatchedEntry>>(&raw_json)
         .map_err(|e| format!("Ошибка разбора облачного списка: {e}"))?;
-    Ok((active, Some(entries)))
+    Ok((
+        active,
+        CloudSnapshot {
+            entries: Some(entries),
+            updated_at,
+        },
+    ))
 }
 
 pub fn push_cloud_watched(
     config: &FirebaseConfig,
     session: &AuthSession,
     entries: &[WatchedEntry],
-) -> Result<AuthSession, String> {
+    updated_at: u64,
+) -> Result<(AuthSession, u64), String> {
     if !config.is_configured() {
         return Err("Firebase не настроен.".to_string());
     }
@@ -357,12 +401,13 @@ pub fn push_cloud_watched(
         "{}?updateMask.fieldPaths=watched_json&updateMask.fieldPaths=updated_at",
         firestore_doc_url(config, &active.user_id)
     );
+    let ts = if updated_at > 0 { updated_at } else { now_unix() };
     let watched_json = serde_json::to_string(entries)
         .map_err(|e| format!("Ошибка сериализации списка: {e}"))?;
     let payload = json!({
         "fields": {
             "watched_json": { "stringValue": watched_json },
-            "updated_at": { "integerValue": now_unix().to_string() }
+            "updated_at": { "integerValue": ts.to_string() }
         }
     });
 
@@ -392,5 +437,5 @@ pub fn push_cloud_watched(
         return Err(translate_firebase_error(&body));
     }
 
-    Ok(active)
+    Ok((active, ts))
 }

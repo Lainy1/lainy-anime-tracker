@@ -6,6 +6,25 @@ import org.json.JSONObject
 const val BASE_URL = "https://aniliberty.top"
 const val SHIKIMORI_BASE_URL = "https://shikimori.one"
 
+const val STATUS_WATCHING = "watching"
+const val STATUS_PLANNED = "planned"
+const val STATUS_WATCHED = "watched"
+const val STATUS_DROPPED = "dropped"
+
+fun normalizeStatus(raw: String?): String = when (raw?.trim()?.lowercase()) {
+    STATUS_WATCHING -> STATUS_WATCHING
+    STATUS_PLANNED -> STATUS_PLANNED
+    STATUS_DROPPED -> STATUS_DROPPED
+    else -> STATUS_WATCHED
+}
+
+fun statusLabel(status: String): String = when (normalizeStatus(status)) {
+    STATUS_WATCHING -> "Смотрю"
+    STATUS_PLANNED -> "В планах"
+    STATUS_DROPPED -> "Брошено"
+    else -> "Просмотрено"
+}
+
 enum class AnimeSource(val jsonValue: String, val badge: String) {
     AniLiberty("AniLiberty", "AniLiberty"),
     Shikimori("Shikimori", "Shikimori");
@@ -41,7 +60,7 @@ data class AnimeRelease(
     fun effectiveShikimoriId(): Long? =
         shikimoriId?.takeIf { it > 0L } ?: if (source == AnimeSource.Shikimori && id > 0L) id else null
 
-    fun toWatchedEntry(): WatchedEntry = WatchedEntry(
+    fun toWatchedEntry(status: String = STATUS_WATCHED): WatchedEntry = WatchedEntry(
         id = id,
         source = source,
         title = displayTitle(),
@@ -54,7 +73,9 @@ data class AnimeRelease(
         posterUrl = posterUrl,
         thumbUrl = thumbUrl,
         shikimoriId = effectiveShikimoriId(),
-        genres = genres
+        genres = genres,
+        status = normalizeStatus(status),
+        totalEpisodes = episodesTotal ?: 0
     )
 }
 
@@ -71,8 +92,18 @@ data class WatchedEntry(
     val posterUrl: String? = null,
     val thumbUrl: String? = null,
     val shikimoriId: Long? = null,
-    val genres: List<String> = emptyList()
+    val genres: List<String> = emptyList(),
+    val status: String = STATUS_WATCHED,
+    val currentEpisode: Int = 0,
+    val timestampSec: Int = 0,
+    val rating: Int = 0,
+    val note: String = "",
+    val totalEpisodes: Int = 0,
+    val knownReleasedEpisodes: Int = 0,
+    val hasNewEpisode: Boolean = false
 ) {
+    fun effectiveTotalEpisodes(): Int = maxOf(totalEpisodes, episodesTotal ?: 0)
+
     fun toAnimeRelease(): AnimeRelease = AnimeRelease(
         id = id,
         source = source,
@@ -80,7 +111,7 @@ data class WatchedEntry(
         englishTitle = englishTitle,
         releaseType = releaseType,
         year = year,
-        episodesTotal = episodesTotal,
+        episodesTotal = episodesTotal ?: totalEpisodes.takeIf { it > 0 },
         ageRating = ageRating,
         description = description,
         posterUrl = normalizeCachedPosterUrl(posterUrl, source),
@@ -96,7 +127,7 @@ data class WatchedEntry(
         put("english_title", englishTitle ?: JSONObject.NULL)
         put("year", year ?: JSONObject.NULL)
         put("release_type", releaseType ?: JSONObject.NULL)
-        put("episodes_total", episodesTotal ?: JSONObject.NULL)
+        put("episodes_total", episodesTotal ?: totalEpisodes.takeIf { it > 0 } ?: JSONObject.NULL)
         put("age_rating", ageRating ?: JSONObject.NULL)
         put("description", description ?: JSONObject.NULL)
         put("poster_url", posterUrl ?: JSONObject.NULL)
@@ -105,6 +136,14 @@ data class WatchedEntry(
         if (genres.isNotEmpty()) {
             put("genres", JSONArray(genres))
         }
+        put("status", normalizeStatus(status))
+        put("current_episode", currentEpisode)
+        put("timestamp_sec", timestampSec)
+        put("rating", if (rating in 1..10) rating else JSONObject.NULL)
+        put("note", note)
+        put("total_episodes", effectiveTotalEpisodes())
+        put("known_released_episodes", knownReleasedEpisodes)
+        put("has_new_episode", hasNewEpisode)
     }
 
     companion object {
@@ -120,6 +159,14 @@ data class WatchedEntry(
             val shId = if (obj.has("shikimori_id") && !obj.isNull("shikimori_id")) {
                 obj.optLong("shikimori_id", 0L).takeIf { it > 0L }
             } else null
+            val epTotal = obj.optIntOrNull("episodes_total")
+            val totalEpField = if (obj.has("total_episodes") && !obj.isNull("total_episodes")) {
+                obj.optInt("total_episodes", 0).coerceAtLeast(0)
+            } else 0
+            val resolvedTotalEp = maxOf(totalEpField, epTotal ?: 0)
+            val rawRating = if (obj.has("rating") && !obj.isNull("rating")) {
+                obj.optInt("rating", 0).let { if (it in 1..10) it else 0 }
+            } else 0
             return WatchedEntry(
                 id = obj.optLong("id", 0L),
                 source = AnimeSource.fromJson(obj.optStringOrNull("source")),
@@ -127,13 +174,21 @@ data class WatchedEntry(
                 englishTitle = obj.optStringOrNull("english_title"),
                 year = obj.optIntOrNull("year"),
                 releaseType = obj.optStringOrNull("release_type"),
-                episodesTotal = obj.optIntOrNull("episodes_total"),
+                episodesTotal = epTotal ?: resolvedTotalEp.takeIf { it > 0 },
                 ageRating = obj.optStringOrNull("age_rating"),
                 description = obj.optStringOrNull("description"),
                 posterUrl = obj.optStringOrNull("poster_url"),
                 thumbUrl = obj.optStringOrNull("thumb_url"),
                 shikimoriId = shId,
-                genres = genresList
+                genres = genresList,
+                status = normalizeStatus(obj.optStringOrNull("status")),
+                currentEpisode = obj.optInt("current_episode", 0).coerceAtLeast(0),
+                timestampSec = obj.optInt("timestamp_sec", 0).coerceAtLeast(0),
+                rating = rawRating,
+                note = obj.optStringOrNull("note") ?: "",
+                totalEpisodes = resolvedTotalEp,
+                knownReleasedEpisodes = obj.optInt("known_released_episodes", 0).coerceAtLeast(0),
+                hasNewEpisode = obj.optBoolean("has_new_episode", false)
             )
         }
 

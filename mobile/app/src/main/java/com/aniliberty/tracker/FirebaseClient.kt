@@ -18,7 +18,12 @@ data class AuthSession(
     fun isExpiringSoon(): Boolean = nowUnix() + 60 >= expiresAtUnix
 }
 
-private fun nowUnix(): Long = System.currentTimeMillis() / 1000L
+fun nowUnix(): Long = System.currentTimeMillis() / 1000L
+
+data class CloudSnapshot(
+    val entries: MutableList<WatchedEntry>?,
+    val updatedAt: Long
+)
 
 sealed class ApiResult<out T> {
     data class Ok<T>(val value: T) : ApiResult<T>()
@@ -32,7 +37,7 @@ object FirebaseClient {
     private const val KEY_ID_TOKEN = "id_token"
     private const val KEY_REFRESH_TOKEN = "refresh_token"
     private const val KEY_EXPIRES_AT = "expires_at_unix"
-    private const val USER_AGENT = "aniliberty-tracker/1.0"
+    private const val USER_AGENT = "LainyAnimeTracker/1.3.0"
 
     fun loadSession(context: Context): AuthSession? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -228,7 +233,7 @@ object FirebaseClient {
         return "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents/users/$userId"
     }
 
-    fun fetchCloudWatched(session: AuthSession): ApiResult<Pair<AuthSession, MutableList<WatchedEntry>?>> {
+    fun fetchCloudWatched(session: AuthSession): ApiResult<Pair<AuthSession, CloudSnapshot>> {
         var active = when (val r = ensureFreshSession(session)) {
             is ApiResult.Ok -> r.value
             is ApiResult.Err -> return r
@@ -249,33 +254,41 @@ object FirebaseClient {
             }
         }
         val (status, body) = resp
-        if (status == 404) return ApiResult.Ok(active to null)
+        if (status == 404) return ApiResult.Ok(active to CloudSnapshot(null, 0L))
         if (status >= 400) return ApiResult.Err(translateFirebaseError(body))
 
         return try {
             val doc = JSONObject(body)
-            val rawJson = doc.optJSONObject("fields")
+            val fields = doc.optJSONObject("fields")
+            val updatedAtStr = fields?.optJSONObject("updated_at")?.optString("integerValue", "0") ?: "0"
+            val updatedAt = updatedAtStr.toLongOrNull() ?: 0L
+            val rawJson = fields
                 ?.optJSONObject("watched_json")
                 ?.optStringOrNull("stringValue")
-                ?: return ApiResult.Ok(active to null)
+                ?: return ApiResult.Ok(active to CloudSnapshot(null, updatedAt))
             val entries = WatchedEntry.listFromJsonString(rawJson)
-            ApiResult.Ok(active to entries)
+            ApiResult.Ok(active to CloudSnapshot(entries, updatedAt))
         } catch (e: Exception) {
             ApiResult.Err("Ошибка разбора облачного списка: ${e.message}")
         }
     }
 
-    fun pushCloudWatched(session: AuthSession, entries: List<WatchedEntry>): ApiResult<AuthSession> {
+    fun pushCloudWatched(
+        session: AuthSession,
+        entries: List<WatchedEntry>,
+        updatedAt: Long = nowUnix()
+    ): ApiResult<Pair<AuthSession, Long>> {
         var active = when (val r = ensureFreshSession(session)) {
             is ApiResult.Ok -> r.value
             is ApiResult.Err -> return r
         }
         val url = "${firestoreDocUrl(active.userId)}?updateMask.fieldPaths=watched_json&updateMask.fieldPaths=updated_at"
+        val ts = if (updatedAt > 0L) updatedAt else nowUnix()
         val watchedJson = WatchedEntry.listToJsonString(entries)
         val payload = JSONObject().apply {
             put("fields", JSONObject().apply {
                 put("watched_json", JSONObject().put("stringValue", watchedJson))
-                put("updated_at", JSONObject().put("integerValue", nowUnix().toString()))
+                put("updated_at", JSONObject().put("integerValue", ts.toString()))
             })
         }.toString()
 
@@ -303,7 +316,7 @@ object FirebaseClient {
         }
         val (status, body) = resp
         if (status >= 400) return ApiResult.Err(translateFirebaseError(body))
-        return ApiResult.Ok(active)
+        return ApiResult.Ok(active to ts)
     }
 
     fun deleteAccount(session: AuthSession): ApiResult<Unit> {

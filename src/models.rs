@@ -1,7 +1,61 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const BASE_URL: &str = "https://aniliberty.top";
 pub const SHIKIMORI_BASE_URL: &str = "https://shikimori.one";
+
+pub const STATUS_WATCHING: &str = "watching";
+pub const STATUS_PLANNED: &str = "planned";
+pub const STATUS_WATCHED: &str = "watched";
+pub const STATUS_DROPPED: &str = "dropped";
+
+pub fn normalize_status(status: &str) -> String {
+    match status.trim().to_lowercase().as_str() {
+        STATUS_WATCHING => STATUS_WATCHING.to_string(),
+        STATUS_PLANNED => STATUS_PLANNED.to_string(),
+        STATUS_DROPPED => STATUS_DROPPED.to_string(),
+        _ => STATUS_WATCHED.to_string(),
+    }
+}
+
+pub fn status_label(status: &str) -> &'static str {
+    match status {
+        STATUS_WATCHING => "Смотрю",
+        STATUS_PLANNED => "В планах",
+        STATUS_DROPPED => "Брошено",
+        _ => "Просмотрено",
+    }
+}
+
+fn default_status() -> String {
+    STATUS_WATCHED.to_string()
+}
+
+fn deserialize_status<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt
+        .as_deref()
+        .map(normalize_status)
+        .unwrap_or_else(default_status))
+}
+
+fn deserialize_rating<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<i64>::deserialize(deserializer)?;
+    Ok(opt.and_then(|v| if (1..=10).contains(&v) { Some(v as u8) } else { None }))
+}
+
+fn deserialize_string_default<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub enum AnimeSource {
@@ -155,26 +209,84 @@ pub fn normalize_url(path: &str) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchedEntry {
+    #[serde(default)]
     pub id: u64,
     #[serde(default)]
     pub source: AnimeSource,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub english_title: Option<String>,
+    #[serde(default)]
     pub year: Option<u32>,
+    #[serde(default)]
     pub release_type: Option<String>,
+    #[serde(default)]
     pub episodes_total: Option<u32>,
+    #[serde(default)]
     pub age_rating: Option<String>,
+    #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
     pub poster_url: Option<String>,
+    #[serde(default)]
     pub thumb_url: Option<String>,
     #[serde(default)]
     pub shikimori_id: Option<u64>,
     #[serde(default)]
     pub genres: Vec<String>,
+    #[serde(default = "default_status", deserialize_with = "deserialize_status")]
+    pub status: String,
+    #[serde(default)]
+    pub current_episode: u32,
+    #[serde(default)]
+    pub timestamp_sec: u32,
+    #[serde(default, deserialize_with = "deserialize_rating")]
+    pub rating: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_string_default")]
+    pub note: String,
+    #[serde(default)]
+    pub total_episodes: u32,
+    #[serde(default)]
+    pub known_released_episodes: u32,
+    #[serde(default)]
+    pub has_new_episode: bool,
 }
 
-impl From<&AnimeRelease> for WatchedEntry {
-    fn from(r: &AnimeRelease) -> Self {
+impl Default for WatchedEntry {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            source: AnimeSource::AniLiberty,
+            title: String::new(),
+            english_title: None,
+            year: None,
+            release_type: None,
+            episodes_total: None,
+            age_rating: None,
+            description: None,
+            poster_url: None,
+            thumb_url: None,
+            shikimori_id: None,
+            genres: Vec::new(),
+            status: default_status(),
+            current_episode: 0,
+            timestamp_sec: 0,
+            rating: None,
+            note: String::new(),
+            total_episodes: 0,
+            known_released_episodes: 0,
+            has_new_episode: false,
+        }
+    }
+}
+
+impl WatchedEntry {
+    pub fn effective_total_episodes(&self) -> u32 {
+        self.total_episodes.max(self.episodes_total.unwrap_or(0))
+    }
+
+    pub fn from_release_with_status(r: &AnimeRelease, status: &str) -> Self {
         Self {
             id: r.id,
             source: r.source,
@@ -189,7 +301,16 @@ impl From<&AnimeRelease> for WatchedEntry {
             thumb_url: r.poster_thumb_url(),
             shikimori_id: r.effective_shikimori_id(),
             genres: r.genres.clone(),
+            status: normalize_status(status),
+            total_episodes: r.episodes_total.unwrap_or(0),
+            ..Default::default()
         }
+    }
+}
+
+impl From<&AnimeRelease> for WatchedEntry {
+    fn from(r: &AnimeRelease) -> Self {
+        Self::from_release_with_status(r, STATUS_WATCHED)
     }
 }
 
@@ -216,7 +337,9 @@ impl From<&WatchedEntry> for AnimeRelease {
                 description: Some(t.clone()),
             }),
             year: w.year,
-            episodes_total: w.episodes_total,
+            episodes_total: w
+                .episodes_total
+                .or_else(|| (w.total_episodes > 0).then_some(w.total_episodes)),
             age_rating: w.age_rating.as_ref().map(|l| AgeRating {
                 label: Some(l.clone()),
             }),
@@ -267,6 +390,8 @@ pub struct ShikimoriAnime {
     pub aired_on: Option<String>,
     #[serde(default)]
     pub episodes: Option<u32>,
+    #[serde(default)]
+    pub episodes_aired: Option<u32>,
 }
 
 pub fn normalize_shikimori_url(path: &str) -> String {
