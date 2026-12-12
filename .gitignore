@@ -5,3 +5,8 @@
 *.pdb
 .DS_Store
 Thumbs.db
+# Android build outputs
+mobile/.gradle/
+mobile/app/build/
+mobile/build/
+mobile/local.properties
