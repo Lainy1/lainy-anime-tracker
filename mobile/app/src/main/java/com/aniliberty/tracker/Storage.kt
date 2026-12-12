@@ -9,8 +9,27 @@ import java.util.TimeZone
 
 object Storage {
     private const val WATCHED_CACHE_FILE = "watched_cache.json"
+    private const val SYNC_PREFS = "aniliberty_sync"
+    private const val KEY_LOCAL_UPDATED_AT = "local_updated_at"
+    private const val KEY_LAST_SYNCED_AT = "last_synced_at"
 
     private fun cacheFile(context: Context): File = File(context.filesDir, WATCHED_CACHE_FILE)
+
+    fun loadLocalUpdatedAt(context: Context): Long {
+        return context.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE)
+            .getLong(KEY_LOCAL_UPDATED_AT, 0L)
+    }
+
+    fun saveSyncMeta(context: Context, localUpdatedAt: Long, lastSyncedAt: Long) {
+        context.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE).edit()
+            .putLong(KEY_LOCAL_UPDATED_AT, localUpdatedAt)
+            .putLong(KEY_LAST_SYNCED_AT, lastSyncedAt)
+            .apply()
+    }
+
+    fun clearSyncMeta(context: Context) {
+        context.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+    }
 
     fun loadWatched(context: Context): MutableList<WatchedEntry> {
         val file = cacheFile(context)
@@ -42,26 +61,39 @@ object Storage {
     }
 
     fun buildExportTxt(entries: List<WatchedEntry>): String {
-        val groups = FranchiseGrouping.groupWatched(entries)
         val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm 'UTC'", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
         }
         val dateStr = sdf.format(Date())
 
         val sb = StringBuilder()
-        sb.append("Список просмотренных аниме (Lainy Anime Tracker)\r\n")
+        sb.append("Список аниме (Lainy Anime Tracker)\r\n")
         sb.append("Дата выгрузки: ").append(dateStr).append("\r\n")
-        sb.append("Всего категорий: ").append(groups.size).append(" (тайтлов: ").append(entries.size).append(")\r\n\r\n")
+        sb.append("Всего тайтлов: ").append(entries.size).append("\r\n\r\n")
 
-        for ((idx, group) in groups.withIndex()) {
-            if (group.items.size == 1) {
-                sb.append(idx + 1).append(". ").append(group.items[0].second.title).append("\r\n")
-            } else {
-                sb.append(idx + 1).append(". ").append(group.title).append(" (").append(group.items.size).append(")\r\n")
-                for ((_, entry) in group.items) {
-                    sb.append("   • ").append(entry.title).append("\r\n")
+        val sections = listOf(
+            STATUS_WATCHING to "[Смотрю]",
+            STATUS_PLANNED to "[В планах]",
+            STATUS_WATCHED to "[Просмотрено]",
+            STATUS_DROPPED to "[Брошено]"
+        )
+
+        for ((statusKey, header) in sections) {
+            val sectionEntries = entries.filter { normalizeStatus(it.status) == statusKey }
+            if (sectionEntries.isEmpty()) continue
+            val groups = FranchiseGrouping.groupWatched(sectionEntries)
+            sb.append(header).append("\r\n")
+            for ((idx, group) in groups.withIndex()) {
+                if (group.items.size == 1) {
+                    sb.append(idx + 1).append(". ").append(group.items[0].second.title).append("\r\n")
+                } else {
+                    sb.append(idx + 1).append(". ").append(group.title).append(" (").append(group.items.size).append(")\r\n")
+                    for ((_, entry) in group.items) {
+                        sb.append("   • ").append(entry.title).append("\r\n")
+                    }
                 }
             }
+            sb.append("\r\n")
         }
         return sb.toString()
     }
@@ -73,6 +105,7 @@ object Storage {
         }
         val lower = trimmed.lowercase()
         return lower.startsWith("список просмотренн")
+            || lower.startsWith("список аниме")
             || lower == "дата"
             || lower.startsWith("дата ")
             || lower.startsWith("дата:")
@@ -81,6 +114,14 @@ object Storage {
             || lower.startsWith("всего тайтлов")
             || lower.startsWith("всего аниме")
             || lower.startsWith("экспортировано")
+    }
+
+    private fun parseStatusSectionTag(trimmed: String): String? = when (trimmed.trim().lowercase()) {
+        "[смотрю]" -> STATUS_WATCHING
+        "[в планах]" -> STATUS_PLANNED
+        "[просмотрено]" -> STATUS_WATCHED
+        "[брошено]" -> STATUS_DROPPED
+        else -> null
     }
 
     private fun cleanTitlePrefixes(line: String): String {
@@ -130,7 +171,7 @@ object Storage {
         return inner.isNotEmpty() && inner.all { it in '0'..'9' }
     }
 
-    fun parseWatchedTxt(content: String): List<String> {
+    fun parseWatchedTxtWithStatus(content: String): List<Pair<String, String>> {
         val cleanContent = if (content.startsWith('\uFEFF')) content.substring(1) else content
         val meaningful = ArrayList<Pair<Int, String>>()
 
@@ -142,34 +183,46 @@ object Storage {
             }
         }
 
-        val titles = ArrayList<String>()
+        var currentStatus = STATUS_WATCHED
+        val items = ArrayList<Pair<String, String>>()
         for (i in meaningful.indices) {
             val (indent, trimmed) = meaningful[i]
+            val tagStatus = parseStatusSectionTag(trimmed)
+            if (tagStatus != null) {
+                currentStatus = tagStatus
+                continue
+            }
             val cleaned = cleanTitlePrefixes(trimmed)
             if (cleaned.isEmpty()) continue
 
-            val hasIndentedChildren = i + 1 < meaningful.size && meaningful[i + 1].first > indent
+            val hasIndentedChildren = i + 1 < meaningful.size &&
+                parseStatusSectionTag(meaningful[i + 1].second) == null &&
+                meaningful[i + 1].first > indent
             if (endsWithCountParens(cleaned) && hasIndentedChildren) {
                 continue
             }
-            titles.add(cleaned)
+            items.add(cleaned to currentStatus)
         }
-        return titles
+        return items
     }
 
+    fun parseWatchedTxt(content: String): List<String> =
+        parseWatchedTxtWithStatus(content).map { it.first }
+
     fun importWatchedTxt(content: String, existing: MutableList<WatchedEntry>): Int {
-        val parsedTitles = parseWatchedTxt(content)
+        val parsedItems = parseWatchedTxtWithStatus(content)
         val seen = existing.map { normalizeTitleKey(it.title) }.toHashSet()
         var added = 0
 
-        for (title in parsedTitles) {
+        for ((title, status) in parsedItems) {
             val key = normalizeTitleKey(title)
             if (key.isEmpty() || !seen.add(key)) continue
             existing.add(
                 WatchedEntry(
                     id = 0L,
                     source = AnimeSource.AniLiberty,
-                    title = title
+                    title = title,
+                    status = status
                 )
             )
             added++

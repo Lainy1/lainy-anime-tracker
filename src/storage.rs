@@ -3,11 +3,46 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::models::{AnimeSource, WatchedEntry};
+use serde::{Deserialize, Serialize};
+
+use crate::models::{
+    normalize_status, status_label, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED,
+    STATUS_WATCHING,
+};
 
 const WATCHED_CACHE_JSON: &str = "watched_cache.json";
+const SYNC_META_JSON: &str = "sync_meta.json";
 const LEGACY_TXT: &str = "watched_anime.txt";
 const LEGACY_META_JSON: &str = "watched_anime_meta.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncMeta {
+    #[serde(default)]
+    pub local_updated_at: u64,
+    #[serde(default)]
+    pub last_synced_at: u64,
+}
+
+fn sync_meta_path() -> PathBuf {
+    data_dir().join(SYNC_META_JSON)
+}
+
+pub fn load_sync_meta() -> SyncMeta {
+    fs::read_to_string(sync_meta_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<SyncMeta>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_sync_meta(meta: &SyncMeta) {
+    if let Ok(json) = serde_json::to_string_pretty(meta) {
+        let _ = fs::write(sync_meta_path(), json.as_bytes());
+    }
+}
+
+pub fn clear_sync_meta() {
+    let _ = fs::remove_file(sync_meta_path());
+}
 
 /// Returns `%APPDATA%\Lainy Anime Tracker` (creating it if needed) so no technical files clutter the Desktop.
 /// On first run, if the new directory does not exist yet and `%APPDATA%\aniliberty` exists,
@@ -114,19 +149,8 @@ pub fn load_watched() -> Vec<WatchedEntry> {
             result.push(meta.clone());
         } else {
             result.push(WatchedEntry {
-                id: 0,
-                source: AnimeSource::AniLiberty,
                 title,
-                english_title: None,
-                year: None,
-                release_type: None,
-                episodes_total: None,
-                age_rating: None,
-                description: None,
-                poster_url: None,
-                thumb_url: None,
-                shikimori_id: None,
-                genres: Vec::new(),
+                ..Default::default()
             });
         }
     }
@@ -176,30 +200,45 @@ fn format_utc_datetime() -> String {
 }
 
 pub fn export_watched_txt(path: &Path, entries: &[WatchedEntry]) -> Result<(), String> {
-    let groups = group_watched(entries);
     let mut out = String::new();
-    out.push_str("Список просмотренных аниме (Lainy Anime Tracker)\r\n");
+    out.push_str("Список аниме (Lainy Anime Tracker)\r\n");
     out.push_str(&format!("Дата выгрузки: {}\r\n", format_utc_datetime()));
-    out.push_str(&format!(
-        "Всего категорий: {} (тайтлов: {})\r\n\r\n",
-        groups.len(),
-        entries.len()
-    ));
+    out.push_str(&format!("Всего тайтлов: {}\r\n\r\n", entries.len()));
 
-    for (idx, group) in groups.iter().enumerate() {
-        if group.items.len() == 1 {
-            out.push_str(&format!("{}. {}\r\n", idx + 1, group.items[0].1.title));
-        } else {
-            out.push_str(&format!(
-                "{}. {} ({})\r\n",
-                idx + 1,
-                group.title,
-                group.items.len()
-            ));
-            for (_, entry) in &group.items {
-                out.push_str(&format!("   • {}\r\n", entry.title));
+    let sections = [
+        (STATUS_WATCHING, "[Смотрю]"),
+        (STATUS_PLANNED, "[В планах]"),
+        (STATUS_WATCHED, "[Просмотрено]"),
+        (STATUS_DROPPED, "[Брошено]"),
+    ];
+
+    for (status_key, header) in sections {
+        let section_entries: Vec<WatchedEntry> = entries
+            .iter()
+            .filter(|e| normalize_status(&e.status) == status_key)
+            .cloned()
+            .collect();
+        if section_entries.is_empty() {
+            continue;
+        }
+        let groups = group_watched(&section_entries);
+        out.push_str(&format!("{header}\r\n"));
+        for (idx, group) in groups.iter().enumerate() {
+            if group.items.len() == 1 {
+                out.push_str(&format!("{}. {}\r\n", idx + 1, group.items[0].1.title));
+            } else {
+                out.push_str(&format!(
+                    "{}. {} ({})\r\n",
+                    idx + 1,
+                    group.title,
+                    group.items.len()
+                ));
+                for (_, entry) in &group.items {
+                    out.push_str(&format!("   • {}\r\n", entry.title));
+                }
             }
         }
+        out.push_str("\r\n");
     }
 
     fs::write(path, out.as_bytes()).map_err(|e| format!("Не удалось записать файл: {e}"))
@@ -225,6 +264,7 @@ fn is_service_or_separator_line(trimmed: &str) -> bool {
     }
     let lower = trimmed.to_lowercase();
     lower.starts_with("список просмотренн")
+        || lower.starts_with("список аниме")
         || lower == "дата"
         || lower.starts_with("дата ")
         || lower.starts_with("дата:")
@@ -233,6 +273,16 @@ fn is_service_or_separator_line(trimmed: &str) -> bool {
         || lower.starts_with("всего тайтлов")
         || lower.starts_with("всего аниме")
         || lower.starts_with("экспортировано")
+}
+
+fn parse_status_section_tag(trimmed: &str) -> Option<&'static str> {
+    match trimmed.trim().to_lowercase().as_str() {
+        "[смотрю]" => Some(STATUS_WATCHING),
+        "[в планах]" => Some(STATUS_PLANNED),
+        "[просмотрено]" => Some(STATUS_WATCHED),
+        "[брошено]" => Some(STATUS_DROPPED),
+        _ => None,
+    }
 }
 
 fn clean_title_prefixes(line: &str) -> String {
@@ -285,7 +335,7 @@ fn ends_with_count_parens(title: &str) -> bool {
     false
 }
 
-pub fn parse_watched_txt(content: &str) -> Vec<String> {
+pub fn parse_watched_txt_with_status(content: &str) -> Vec<(String, String)> {
     let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let meaningful: Vec<(usize, &str)> = content
         .lines()
@@ -300,27 +350,41 @@ pub fn parse_watched_txt(content: &str) -> Vec<String> {
         })
         .collect();
 
-    let mut titles = Vec::new();
+    let mut current_status = STATUS_WATCHED;
+    let mut items = Vec::new();
     for (i, &(indent, trimmed)) in meaningful.iter().enumerate() {
+        if let Some(tag_status) = parse_status_section_tag(trimmed) {
+            current_status = tag_status;
+            continue;
+        }
         let cleaned = clean_title_prefixes(trimmed);
         if cleaned.is_empty() {
             continue;
         }
         let has_indented_children = meaningful
             .get(i + 1)
-            .is_some_and(|&(next_indent, _)| next_indent > indent);
+            .is_some_and(|&(next_indent, next_trimmed)| {
+                parse_status_section_tag(next_trimmed).is_none() && next_indent > indent
+            });
         if ends_with_count_parens(&cleaned) && has_indented_children {
             continue;
         }
-        titles.push(cleaned);
+        items.push((cleaned, current_status.to_string()));
     }
-    titles
+    items
+}
+
+pub fn parse_watched_txt(content: &str) -> Vec<String> {
+    parse_watched_txt_with_status(content)
+        .into_iter()
+        .map(|(title, _)| title)
+        .collect()
 }
 
 pub fn import_watched_txt(path: &Path, existing: &mut Vec<WatchedEntry>) -> Result<usize, String> {
     let content =
         fs::read_to_string(path).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
-    let parsed_titles = parse_watched_txt(&content);
+    let parsed_items = parse_watched_txt_with_status(&content);
 
     let mut seen: HashSet<String> = existing
         .iter()
@@ -328,25 +392,15 @@ pub fn import_watched_txt(path: &Path, existing: &mut Vec<WatchedEntry>) -> Resu
         .collect();
 
     let mut added = 0usize;
-    for title in parsed_titles {
+    for (title, status) in parsed_items {
         let key = normalize_title_key(&title);
         if key.is_empty() || !seen.insert(key) {
             continue;
         }
         existing.push(WatchedEntry {
-            id: 0,
-            source: AnimeSource::AniLiberty,
             title,
-            english_title: None,
-            year: None,
-            release_type: None,
-            episodes_total: None,
-            age_rating: None,
-            description: None,
-            poster_url: None,
-            thumb_url: None,
-            shikimori_id: None,
-            genres: Vec::new(),
+            status,
+            ..Default::default()
         });
         added += 1;
     }
@@ -642,19 +696,19 @@ fn is_season_or_media_suffix(inner: &str) -> bool {
     is_number_or_roman(trimmed) || is_ordinal_or_number(trimmed)
 }
 
-pub fn group_watched(entries: &[WatchedEntry]) -> Vec<WatchedGroup> {
+pub fn group_watched_indexed(entries: &[(usize, WatchedEntry)]) -> Vec<WatchedGroup> {
     // First pass: collect canonical base keys from all entries
     let extracted: Vec<String> = entries
         .iter()
-        .map(|e| extract_franchise_name(&e.title))
+        .map(|(_, e)| extract_franchise_name(&e.title))
         .collect();
     let known_keys: HashSet<String> = extracted.iter().map(|b| b.to_lowercase()).collect();
 
     let mut groups: Vec<WatchedGroup> = Vec::new();
     let mut index_by_key: HashMap<String, usize> = HashMap::new();
 
-    for (idx, entry) in entries.iter().enumerate() {
-        let mut base = extracted[idx].clone();
+    for (pos, (orig_idx, entry)) in entries.iter().enumerate() {
+        let mut base = extracted[pos].clone();
         let mut key = base.to_lowercase();
 
         // Check if stripping a subtitle + trailing season number matches an existing category
@@ -668,13 +722,13 @@ pub fn group_watched(entries: &[WatchedEntry]) -> Vec<WatchedGroup> {
         }
 
         if let Some(&g_idx) = index_by_key.get(&key) {
-            groups[g_idx].items.push((idx, entry.clone()));
+            groups[g_idx].items.push((*orig_idx, entry.clone()));
         } else {
             index_by_key.insert(key.clone(), groups.len());
             groups.push(WatchedGroup {
                 key,
                 title: base,
-                items: vec![(idx, entry.clone())],
+                items: vec![(*orig_idx, entry.clone())],
             });
         }
     }
@@ -682,10 +736,17 @@ pub fn group_watched(entries: &[WatchedEntry]) -> Vec<WatchedGroup> {
     groups
 }
 
+pub fn group_watched(entries: &[WatchedEntry]) -> Vec<WatchedGroup> {
+    let indexed: Vec<(usize, WatchedEntry)> = entries.iter().cloned().enumerate().collect();
+    group_watched_indexed(&indexed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{extract_franchise_name, group_watched, parse_numbered_line};
-    use crate::models::{AnimeSource, WatchedEntry};
+    use crate::models::{
+        WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
+    };
 
     #[test]
     fn parses_numbered_and_plain_lines() {
@@ -765,19 +826,8 @@ mod tests {
     #[test]
     fn groups_subtitles_under_existing_category() {
         let mk = |title: &str| WatchedEntry {
-            id: 0,
-            source: AnimeSource::AniLiberty,
             title: title.to_string(),
-            english_title: None,
-            year: None,
-            release_type: None,
-            episodes_total: None,
-            age_rating: None,
-            description: None,
-            poster_url: None,
-            thumb_url: None,
-            shikimori_id: None,
-            genres: Vec::new(),
+            ..Default::default()
         };
         let entries = vec![
             mk("Аля иногда кокетничает со мной по-русски"),
@@ -825,18 +875,8 @@ mod tests {
     fn imports_with_case_and_whitespace_dedup() {
         let mut existing = vec![WatchedEntry {
             id: 1,
-            source: AnimeSource::AniLiberty,
             title: "Стальной алхимик".to_string(),
-            english_title: None,
-            year: None,
-            release_type: None,
-            episodes_total: None,
-            age_rating: None,
-            description: None,
-            poster_url: None,
-            thumb_url: None,
-            shikimori_id: None,
-            genres: Vec::new(),
+            ..Default::default()
         }];
 
         let temp_path = std::env::temp_dir().join("aniliberty_test_import.txt");
@@ -852,5 +892,83 @@ mod tests {
         assert_eq!(added, 1);
         assert_eq!(existing.len(), 2);
         assert_eq!(existing[1].title, "Звёздное дитя");
+        assert_eq!(existing[1].status, STATUS_WATCHED);
+    }
+
+    #[test]
+    fn deserializes_legacy_watched_json_safely() {
+        let legacy_json = r#"[
+            {
+                "id": 42,
+                "source": "AniLiberty",
+                "title": "Стальной алхимик",
+                "english_title": null,
+                "year": 2009,
+                "release_type": "ТВ",
+                "episodes_total": 64,
+                "age_rating": null,
+                "description": null,
+                "poster_url": null,
+                "thumb_url": null
+            },
+            {
+                "id": 99,
+                "title": "Берсерк",
+                "rating": 0,
+                "note": null,
+                "status": null
+            }
+        ]"#;
+        let entries: Vec<WatchedEntry> = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].status, STATUS_WATCHED);
+        assert_eq!(entries[0].current_episode, 0);
+        assert_eq!(entries[0].timestamp_sec, 0);
+        assert_eq!(entries[0].rating, None);
+        assert_eq!(entries[0].note, "");
+        assert_eq!(entries[0].effective_total_episodes(), 64);
+        assert!(!entries[0].has_new_episode);
+
+        assert_eq!(entries[1].status, STATUS_WATCHED);
+        assert_eq!(entries[1].rating, None);
+        assert_eq!(entries[1].note, "");
+    }
+
+    #[test]
+    fn exports_and_imports_status_sections_roundtrip() {
+        let entries = vec![
+            WatchedEntry {
+                title: "Поднятие уровня в одиночку".to_string(),
+                status: STATUS_WATCHING.to_string(),
+                ..Default::default()
+            },
+            WatchedEntry {
+                title: "Провожающая в последний путь Фрирен".to_string(),
+                status: STATUS_PLANNED.to_string(),
+                ..Default::default()
+            },
+            WatchedEntry {
+                title: "Стальной алхимик".to_string(),
+                status: STATUS_WATCHED.to_string(),
+                ..Default::default()
+            },
+            WatchedEntry {
+                title: "Некий дропнутый тайтл".to_string(),
+                status: STATUS_DROPPED.to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let temp_path = std::env::temp_dir().join("aniliberty_test_status_export.txt");
+        super::export_watched_txt(&temp_path, &entries).unwrap();
+        let mut imported = Vec::new();
+        let added = super::import_watched_txt(&temp_path, &mut imported).unwrap();
+        let _ = std::fs::remove_file(&temp_path);
+
+        assert_eq!(added, 4);
+        assert_eq!(imported[0].status, STATUS_WATCHING);
+        assert_eq!(imported[1].status, STATUS_PLANNED);
+        assert_eq!(imported[2].status, STATUS_WATCHED);
+        assert_eq!(imported[3].status, STATUS_DROPPED);
     }
 }
