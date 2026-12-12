@@ -1,5 +1,6 @@
 const GITHUB_OWNER = "Lainy1";
 const GITHUB_REPO = "lainy-anime-tracker";
+const DEFAULT_VERSION = "v1.1.0";
 
 function detectRepo() {
   const host = window.location.hostname || "";
@@ -40,6 +41,7 @@ async function loadLatestRelease() {
   if (footerIssues) footerIssues.href = `${repoUrl}/issues`;
   if (btnWin) btnWin.href = fallbackReleaseUrl;
   if (btnAndroid) btnAndroid.href = fallbackReleaseUrl;
+  if (versionBadge) versionBadge.textContent = `✦ Актуальная версия: ${DEFAULT_VERSION}`;
 
   try {
     const resp = await fetch(`https://api.github.com/repos/${owner}/${repo}/releases/latest`, {

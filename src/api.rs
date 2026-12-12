@@ -6,9 +6,33 @@ use std::time::Duration;
 use eframe::egui::ColorImage;
 use serde::Deserialize;
 
-use crate::models::{AnimeRelease, AnimeSource, ShikimoriAnime, BASE_URL, SHIKIMORI_BASE_URL};
+use crate::models::{
+    normalize_shikimori_url, AnimeEpisode, AnimeRelease, AnimeSource, ShikimoriAnime,
+    ShikimoriImage, BASE_URL, SHIKIMORI_BASE_URL,
+};
 
-const USER_AGENT: &str = "aniliberty-tracker/1.0";
+const USER_AGENT: &str = "LainyAnimeTracker/1.1.0";
+
+#[derive(Debug, Clone)]
+pub struct FetchedMetadata {
+    pub shikimori_id: Option<u64>,
+    pub poster_url: Option<String>,
+    pub thumb_url: Option<String>,
+    pub description: Option<String>,
+    pub episodes_total: Option<u32>,
+    pub year: Option<u32>,
+    pub genres: Vec<String>,
+    pub release_type: Option<String>,
+    pub age_rating: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ShikimoriGenre {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    russian: Option<String>,
+}
 
 #[derive(Deserialize)]
 struct ShikimoriDetail {
@@ -16,10 +40,29 @@ struct ShikimoriDetail {
     description: Option<String>,
     #[serde(default)]
     description_html: Option<String>,
+    #[serde(default)]
+    image: Option<ShikimoriImage>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    aired_on: Option<String>,
+    #[serde(default)]
+    episodes: Option<u32>,
+    #[serde(default)]
+    episodes_aired: Option<u32>,
+    #[serde(default)]
+    genres: Vec<ShikimoriGenre>,
+}
+
+#[derive(Deserialize)]
+struct AniLibertyReleaseDetail {
+    #[serde(default)]
+    episodes: Vec<AnimeEpisode>,
 }
 
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
+        .redirects(5)
         .timeout_connect(Duration::from_secs(6))
         .timeout_read(Duration::from_secs(12))
         .user_agent(USER_AGENT)
@@ -152,11 +195,35 @@ pub fn search_releases(query: &str) -> Result<Vec<AnimeRelease>, String> {
     }
 }
 
-pub fn fetch_shikimori_description(id: u64) -> Result<Option<String>, String> {
+fn find_shikimori_id_by_query(query: &str) -> Option<u64> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let encoded = percent_encode(trimmed);
+    let url = format!("{SHIKIMORI_BASE_URL}/api/animes?search={encoded}&limit=1");
+    let body = get_json_text(&url).ok()?;
+    let items = serde_json::from_str::<Vec<ShikimoriAnime>>(&body).ok()?;
+    items.into_iter().next().map(|s| s.id).filter(|&id| id > 0)
+}
+
+fn map_shikimori_kind_label(kind: &str) -> &str {
+    match kind {
+        "tv" => "ТВ",
+        "movie" => "Фильм",
+        "ova" => "OVA",
+        "ona" => "ONA",
+        "special" | "tv_special" => "Спешл",
+        "music" => "Клип",
+        _ => kind,
+    }
+}
+
+pub fn fetch_shikimori_details(id: u64) -> Result<FetchedMetadata, String> {
     let url = format!("{SHIKIMORI_BASE_URL}/api/animes/{id}");
     let body = get_json_text(&url)?;
     let detail = serde_json::from_str::<ShikimoriDetail>(&body)
-        .map_err(|e| format!("Ошибка разбора описания Shikimori: {e}"))?;
+        .map_err(|e| format!("Ошибка разбора деталей Shikimori: {e}"))?;
 
     let raw = detail
         .description
@@ -168,8 +235,153 @@ pub fn fetch_shikimori_description(id: u64) -> Result<Option<String>, String> {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
         });
+    let description = raw.map(clean_markup).filter(|s| !s.trim().is_empty());
 
-    Ok(raw.map(clean_markup).filter(|s| !s.trim().is_empty()))
+    let (poster_url, thumb_url) = if let Some(img) = detail.image {
+        let poster = img
+            .original
+            .as_deref()
+            .or(img.preview.as_deref())
+            .map(normalize_shikimori_url);
+        let thumb = img
+            .preview
+            .as_deref()
+            .or(img.x96.as_deref())
+            .or(img.original.as_deref())
+            .map(normalize_shikimori_url);
+        (poster, thumb)
+    } else {
+        (None, None)
+    };
+
+    let year = detail
+        .aired_on
+        .as_deref()
+        .and_then(|d| d.get(0..4))
+        .and_then(|y| y.parse::<u32>().ok());
+    let episodes_total = detail
+        .episodes
+        .filter(|&e| e > 0)
+        .or_else(|| detail.episodes_aired.filter(|&e| e > 0));
+    let release_type = detail
+        .kind
+        .as_deref()
+        .map(map_shikimori_kind_label)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string);
+    let genres = detail
+        .genres
+        .into_iter()
+        .filter_map(|g| {
+            g.russian
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| g.name.filter(|s| !s.trim().is_empty()))
+        })
+        .collect();
+
+    Ok(FetchedMetadata {
+        shikimori_id: Some(id),
+        poster_url,
+        thumb_url,
+        description,
+        episodes_total,
+        year,
+        genres,
+        release_type,
+        age_rating: None,
+    })
+}
+
+pub fn fetch_anime_metadata(
+    title: &str,
+    english_title: Option<&str>,
+    source: AnimeSource,
+    id: u64,
+    existing_shikimori_id: Option<u64>,
+) -> Result<FetchedMetadata, String> {
+    let target_sh_id = existing_shikimori_id
+        .or_else(|| {
+            if source == AnimeSource::Shikimori && id > 0 {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .or_else(|| find_shikimori_id_by_query(title))
+        .or_else(|| english_title.and_then(find_shikimori_id_by_query));
+
+    if let Some(sh_id) = target_sh_id {
+        if let Ok(meta) = fetch_shikimori_details(sh_id) {
+            return Ok(meta);
+        }
+    }
+
+    let trimmed = title.trim();
+    if !trimmed.is_empty() {
+        let encoded = percent_encode(trimmed);
+        if let Ok(items) = search_aniliberty(&encoded) {
+            if let Some(first) = items.into_iter().next() {
+                return Ok(FetchedMetadata {
+                    shikimori_id: None,
+                    poster_url: first.poster_full_url(),
+                    thumb_url: first.poster_thumb_url(),
+                    description: first
+                        .description
+                        .as_deref()
+                        .map(clean_markup)
+                        .filter(|s| !s.trim().is_empty()),
+                    episodes_total: first.episodes_total,
+                    year: first.year,
+                    genres: first.genres,
+                    release_type: first.release_type.and_then(|t| t.description.or(t.value)),
+                    age_rating: first.age_rating.and_then(|a| a.label),
+                });
+            }
+        }
+    }
+
+    Err("Метаданные не найдены".to_string())
+}
+
+pub fn fetch_aniliberty_episodes(
+    title: &str,
+    english_title: Option<&str>,
+    source: AnimeSource,
+    id: u64,
+) -> Result<Vec<AnimeEpisode>, String> {
+    let al_id = if source == AnimeSource::AniLiberty && id > 0 {
+        id
+    } else {
+        let mut found = None;
+        for q in [Some(title), english_title].into_iter().flatten() {
+            let trimmed = q.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(items) = search_aniliberty(&percent_encode(trimmed)) {
+                if let Some(first) = items.into_iter().find(|r| r.id > 0) {
+                    found = Some(first.id);
+                    break;
+                }
+            }
+        }
+        found.ok_or_else(|| "Релиз не найден на AniLiberty".to_string())?
+    };
+
+    let url = format!("{BASE_URL}/api/v1/anime/releases/{al_id}");
+    let body = get_json_text(&url)?;
+    let detail = serde_json::from_str::<AniLibertyReleaseDetail>(&body)
+        .map_err(|e| format!("Ошибка разбора серий AniLiberty: {e}"))?;
+    let playable: Vec<AnimeEpisode> = detail
+        .episodes
+        .into_iter()
+        .filter(|ep| ep.hls_1080.is_some() || ep.hls_720.is_some() || ep.hls_480.is_some())
+        .collect();
+    if playable.is_empty() {
+        Err("У релиза AniLiberty нет доступных HLS-потоков".to_string())
+    } else {
+        Ok(playable)
+    }
 }
 
 /// Strips Shikimori BBCode (`[character=1]...[/character]`, `[b]...[/b]`) and HTML tags (`<br>`, `<a ...>`).
@@ -222,8 +434,11 @@ pub fn clean_markup(input: &str) -> String {
 }
 
 pub fn download_image(url: &str) -> Result<ColorImage, String> {
+    let normalized = url
+        .replace("https://shikimori.io/", &format!("{SHIKIMORI_BASE_URL}/"))
+        .replace("http://shikimori.io/", &format!("{SHIKIMORI_BASE_URL}/"));
     let resp = agent()
-        .get(url)
+        .get(&normalized)
         .call()
         .map_err(|e| format!("Ошибка загрузки постера: {e}"))?;
 

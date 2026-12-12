@@ -18,13 +18,22 @@ use eframe::egui::{
     TextureHandle, TextureOptions, Vec2,
 };
 
+use api::FetchedMetadata;
 use firebase::AuthSession;
 use firebase_config::FirebaseConfig;
-use models::{AnimeRelease, AnimeSource, WatchedEntry};
+use models::{AnimeEpisode, AnimeRelease, AnimeSource, WatchedEntry};
+
+const APP_VERSION: &str = "v1.1.0";
 
 enum Screen {
     Home,
     Detail(AnimeRelease),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlayerTab {
+    Kodik,
+    AniLiberty,
 }
 
 enum ImageState<'a> {
@@ -35,7 +44,8 @@ enum ImageState<'a> {
 
 type SearchMsg = (u64, Result<Vec<AnimeRelease>, String>);
 type ImageMsg = (String, Result<ColorImage, String>);
-type DetailMsg = (u64, Result<Option<String>, String>);
+type DetailMsg = (String, Result<FetchedMetadata, String>);
+type EpisodesMsg = (String, Result<Vec<AnimeEpisode>, String>);
 
 enum FirebaseMsg {
     AuthSuccess {
@@ -87,14 +97,29 @@ struct AniLibertyApp {
     image_rx: Receiver<ImageMsg>,
     detail_tx: Sender<DetailMsg>,
     detail_rx: Receiver<DetailMsg>,
+    episodes_tx: Sender<EpisodesMsg>,
+    episodes_rx: Receiver<EpisodesMsg>,
 
-    // In-memory texture & Shikimori detail cache
+    // In-memory texture & metadata cache
     app_logo: Option<TextureHandle>,
     textures: HashMap<String, TextureHandle>,
     loading_images: HashSet<String>,
     failed_images: HashSet<String>,
-    loading_details: HashSet<u64>,
-    shikimori_descriptions: HashMap<u64, Option<String>>,
+    loading_details: HashSet<String>,
+    fetched_metadata: HashMap<String, Option<FetchedMetadata>>,
+
+    // Inline player (WebView2 via wry)
+    player_webview: Option<wry::WebView>,
+    player_webview_failed: bool,
+    player_tab: PlayerTab,
+    player_loaded_url: Option<String>,
+    al_loaded_stream_key: Option<String>,
+    al_episodes_key: Option<String>,
+    al_episodes: Vec<AnimeEpisode>,
+    al_episodes_loading: bool,
+    al_episodes_error: Option<String>,
+    al_selected_ep: usize,
+    al_selected_quality: u16,
 }
 
 impl AniLibertyApp {
@@ -105,6 +130,7 @@ impl AniLibertyApp {
         let (search_tx, search_rx) = mpsc::channel();
         let (image_tx, image_rx) = mpsc::channel();
         let (detail_tx, detail_rx) = mpsc::channel();
+        let (episodes_tx, episodes_rx) = mpsc::channel();
         let (firebase_tx, firebase_rx) = mpsc::channel();
 
         let firebase_cfg = FirebaseConfig::load(&storage::data_dir());
@@ -140,12 +166,25 @@ impl AniLibertyApp {
             image_rx,
             detail_tx,
             detail_rx,
+            episodes_tx,
+            episodes_rx,
             app_logo,
             textures: HashMap::new(),
             loading_images: HashSet::new(),
             failed_images: HashSet::new(),
             loading_details: HashSet::new(),
-            shikimori_descriptions: HashMap::new(),
+            fetched_metadata: HashMap::new(),
+            player_webview: None,
+            player_webview_failed: false,
+            player_tab: PlayerTab::Kodik,
+            player_loaded_url: None,
+            al_loaded_stream_key: None,
+            al_episodes_key: None,
+            al_episodes: Vec::new(),
+            al_episodes_loading: false,
+            al_episodes_error: None,
+            al_selected_ep: 0,
+            al_selected_quality: 1080,
         };
 
         if app.session.is_some() && app.firebase_cfg.is_configured() {
@@ -185,26 +224,48 @@ impl AniLibertyApp {
             }
         }
 
-        while let Ok((id, res)) = self.detail_rx.try_recv() {
-            self.loading_details.remove(&id);
-            let desc_opt = res.unwrap_or(None);
-            self.shikimori_descriptions.insert(id, desc_opt.clone());
-            if let Screen::Detail(ref mut r) = self.screen {
-                if r.source == AnimeSource::Shikimori && r.id == id {
-                    r.description = desc_opt.clone();
+        while let Ok((key, res)) = self.detail_rx.try_recv() {
+            self.loading_details.remove(&key);
+            let meta_opt = res.ok();
+            self.fetched_metadata.insert(key.clone(), meta_opt.clone());
+
+            if let Some(meta) = meta_opt {
+                if let Screen::Detail(ref mut r) = self.screen {
+                    let r_key = detail_cache_key(r);
+                    if r_key == key {
+                        apply_metadata_to_release(r, &meta);
+                    }
                 }
-            }
-            if let Some(desc) = desc_opt {
                 let mut updated = false;
                 for w in &mut self.watched {
-                    if w.source == AnimeSource::Shikimori && w.id == id && w.description.is_none()
-                    {
-                        w.description = Some(desc.clone());
+                    let w_key = storage::normalize_title_key(&w.title);
+                    let matches = w_key == key
+                        || (w.id > 0
+                            && (key == format!("sh:{}", w.id) || key == format!("al:{}", w.id)));
+                    if matches && apply_metadata_to_watched(w, &meta) {
                         updated = true;
                     }
                 }
                 if updated {
                     self.persist_watched(ctx);
+                }
+            }
+        }
+
+        while let Ok((key, res)) = self.episodes_rx.try_recv() {
+            if self.al_episodes_key.as_deref() == Some(key.as_str()) {
+                self.al_episodes_loading = false;
+                match res {
+                    Ok(eps) => {
+                        self.al_episodes = eps;
+                        self.al_episodes_error = None;
+                        self.al_selected_ep = 0;
+                        self.al_loaded_stream_key = None;
+                    }
+                    Err(err) => {
+                        self.al_episodes.clear();
+                        self.al_episodes_error = Some(err);
+                    }
                 }
             }
         }
@@ -343,21 +404,74 @@ impl AniLibertyApp {
         ImageState::Loading
     }
 
-    fn ensure_shikimori_description(&mut self, ctx: &egui::Context, id: u64) -> Option<Option<String>> {
-        if let Some(cached) = self.shikimori_descriptions.get(&id) {
-            return Some(cached.clone());
+    fn ensure_metadata(&mut self, ctx: &egui::Context, release: &AnimeRelease) -> bool {
+        let key = detail_cache_key(release);
+        if self.fetched_metadata.contains_key(&key) {
+            return false;
         }
-        if !self.loading_details.contains(&id) {
-            self.loading_details.insert(id);
+        if !self.loading_details.contains(&key) {
+            self.loading_details.insert(key.clone());
             let tx = self.detail_tx.clone();
             let ctx_clone = ctx.clone();
+            let title = release.display_title().to_string();
+            let eng = release.name.english.clone();
+            let source = release.source;
+            let id = release.id;
+            let sh_id = release.effective_shikimori_id();
             thread::spawn(move || {
-                let res = api::fetch_shikimori_description(id);
-                let _ = tx.send((id, res));
+                let res = api::fetch_anime_metadata(&title, eng.as_deref(), source, id, sh_id);
+                let _ = tx.send((key, res));
                 ctx_clone.request_repaint();
             });
         }
-        None
+        true
+    }
+
+    fn ensure_al_episodes(&mut self, ctx: &egui::Context, release: &AnimeRelease) {
+        let key = detail_cache_key(release);
+        if self.al_episodes_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.al_episodes_key = Some(key.clone());
+        self.al_episodes.clear();
+        self.al_episodes_error = None;
+        self.al_episodes_loading = true;
+        self.al_selected_ep = 0;
+        self.al_loaded_stream_key = None;
+
+        let tx = self.episodes_tx.clone();
+        let ctx_clone = ctx.clone();
+        let title = release.display_title().to_string();
+        let eng = release.name.english.clone();
+        let source = release.source;
+        let id = release.id;
+        thread::spawn(move || {
+            let res = api::fetch_aniliberty_episodes(&title, eng.as_deref(), source, id);
+            let _ = tx.send((key, res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn open_detail(&mut self, release: AnimeRelease) {
+        self.player_tab = PlayerTab::Kodik;
+        self.player_loaded_url = None;
+        self.al_loaded_stream_key = None;
+        self.al_episodes_key = None;
+        self.al_episodes.clear();
+        self.al_episodes_error = None;
+        self.al_episodes_loading = false;
+        self.al_selected_ep = 0;
+        self.screen = Screen::Detail(release);
+    }
+
+    fn close_detail(&mut self) {
+        if let Some(wv) = &self.player_webview {
+            let _ = wv.set_visible(false);
+            let _ = wv.load_url("about:blank");
+        }
+        self.player_loaded_url = None;
+        self.al_loaded_stream_key = None;
+        self.screen = Screen::Home;
     }
 
     fn is_watched(&self, release: &AnimeRelease) -> bool {
@@ -608,6 +722,11 @@ impl AniLibertyApp {
                 RichText::new("✦")
                     .size(16.0)
                     .color(Color32::from_rgb(0, 229, 255)),
+            );
+            ui.label(
+                RichText::new(APP_VERSION)
+                    .size(12.0)
+                    .color(Color32::from_rgb(125, 140, 170)),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 egui::Frame::none()
@@ -901,7 +1020,7 @@ impl AniLibertyApp {
             }
         }
         if let Some(release) = open_release {
-            self.screen = Screen::Detail(release);
+            self.open_detail(release);
         }
     }
 
@@ -1057,11 +1176,16 @@ impl AniLibertyApp {
             });
 
         if let Some(release) = clicked_release {
-            self.screen = Screen::Detail(release);
+            self.open_detail(release);
         }
     }
 
-    fn render_detail(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, release: AnimeRelease) {
+    fn render_detail(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        release: AnimeRelease,
+    ) -> Option<(egui::Rect, PlayerContent)> {
         let mut go_back = false;
         ui.horizontal(|ui| {
             let back_clicked = ui
@@ -1082,9 +1206,30 @@ impl AniLibertyApp {
             if back_clicked {
                 go_back = true;
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(APP_VERSION)
+                        .size(12.0)
+                        .color(Color32::from_rgb(125, 140, 170)),
+                );
+            });
         });
 
-        ui.add_space(14.0);
+        ui.add_space(10.0);
+
+        let needs_poster = release.poster_full_url().is_none();
+        let needs_desc = release
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none();
+        let needs_sh_id = release.effective_shikimori_id().is_none();
+        let is_loading_meta = if needs_poster || needs_desc || needs_sh_id {
+            self.ensure_metadata(ctx, &release)
+        } else {
+            false
+        };
 
         let poster_url = release.poster_full_url();
         let watched = self.is_watched(&release);
@@ -1092,7 +1237,7 @@ impl AniLibertyApp {
 
         ui.horizontal_top(|ui| {
             // Left: Poster
-            let poster_size = Vec2::new(230.0, 325.0);
+            let poster_size = Vec2::new(180.0, 255.0);
             egui::Frame::none()
                 .fill(Color32::from_rgb(24, 28, 37))
                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 72)))
@@ -1134,6 +1279,14 @@ impl AniLibertyApp {
                                 );
                             }
                         }
+                    } else if is_loading_meta {
+                        ui.allocate_ui_with_layout(
+                            poster_size,
+                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                            |ui| {
+                                ui.spinner();
+                            },
+                        );
                     } else {
                         ui.allocate_ui_with_layout(
                             poster_size,
@@ -1149,13 +1302,13 @@ impl AniLibertyApp {
                     }
                 });
 
-            ui.add_space(18.0);
+            ui.add_space(16.0);
 
             // Right: Info & Action
             ui.vertical(|ui| {
                 ui.label(
                     RichText::new(release.display_title())
-                        .size(22.0)
+                        .size(20.0)
                         .strong()
                         .color(Color32::from_rgb(242, 245, 250)),
                 );
@@ -1165,13 +1318,13 @@ impl AniLibertyApp {
                         ui.add_space(2.0);
                         ui.label(
                             RichText::new(eng)
-                                .size(14.5)
+                                .size(13.5)
                                 .color(Color32::from_rgb(155, 165, 184)),
                         );
                     }
                 }
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
                 // Metadata badges
                 ui.horizontal_wrapped(|ui| {
@@ -1189,7 +1342,16 @@ impl AniLibertyApp {
                     }
                 });
 
-                ui.add_space(14.0);
+                if !release.genres.is_empty() {
+                    ui.add_space(5.0);
+                    ui.label(
+                        RichText::new(format!("Жанры: {}", release.genres.join(", ")))
+                            .size(12.5)
+                            .color(Color32::from_rgb(140, 160, 196)),
+                    );
+                }
+
+                ui.add_space(10.0);
 
                 // Primary watched button
                 let (btn_text, btn_fill, text_color) = if watched {
@@ -1208,11 +1370,11 @@ impl AniLibertyApp {
 
                 let btn = ui
                     .scope(|ui| {
-                        ui.spacing_mut().button_padding = Vec2::new(20.0, 10.0);
+                        ui.spacing_mut().button_padding = Vec2::new(16.0, 8.0);
                         ui.add(
                             egui::Button::new(
                                 RichText::new(btn_text)
-                                    .size(14.5)
+                                    .size(14.0)
                                     .strong()
                                     .color(text_color),
                             )
@@ -1230,36 +1392,22 @@ impl AniLibertyApp {
                     toggle_clicked = true;
                 }
 
-                ui.add_space(14.0);
-                ui.separator();
                 ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
 
-                let mut is_loading_desc = false;
-                let mut resolved_desc = release.description.clone();
-                if resolved_desc
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_none()
-                    && release.source == AnimeSource::Shikimori
-                {
-                    match self.ensure_shikimori_description(ctx, release.id) {
-                        Some(cached) => resolved_desc = cached,
-                        None => is_loading_desc = true,
-                    }
-                }
-
-                if is_loading_desc {
+                if is_loading_meta && needs_desc {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(
-                            RichText::new("Загрузка описания с Shikimori...")
+                            RichText::new("Загрузка описания и постера...")
                                 .size(13.5)
                                 .color(Color32::from_rgb(160, 170, 188)),
                         );
                     });
                 } else {
-                    let desc = resolved_desc
+                    let desc = release
+                        .description
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
@@ -1267,11 +1415,12 @@ impl AniLibertyApp {
 
                     egui::ScrollArea::vertical()
                         .id_salt("detail_desc_scroll")
+                        .max_height(130.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(desc)
-                                    .size(14.0)
+                                    .size(13.5)
                                     .color(Color32::from_rgb(205, 212, 224)),
                             );
                         });
@@ -1279,12 +1428,247 @@ impl AniLibertyApp {
             });
         });
 
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        // --- ONLINE PLAYER SECTION ---
+        let mut player_target: Option<(egui::Rect, PlayerContent)> = None;
+        let sh_id = release.effective_shikimori_id();
+        let kodik_url = sh_id.map(|id| format!("https://kodik.cc/find-player?shikimoriID={id}"));
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("▶ Онлайн-плеер")
+                    .size(15.5)
+                    .strong()
+                    .color(Color32::from_rgb(240, 245, 255)),
+            );
+            ui.add_space(8.0);
+
+            let kodik_active = self.player_tab == PlayerTab::Kodik;
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Kodik (все озвучки)")
+                            .size(12.5)
+                            .color(if kodik_active {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(180, 195, 220)
+                            }),
+                    )
+                    .fill(if kodik_active {
+                        Color32::from_rgb(66, 118, 218)
+                    } else {
+                        Color32::from_rgb(28, 34, 48)
+                    })
+                    .rounding(Rounding::same(6.0)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.player_tab = PlayerTab::Kodik;
+            }
+
+            let al_active = self.player_tab == PlayerTab::AniLiberty;
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("AniLiberty (HLS)")
+                            .size(12.5)
+                            .color(if al_active {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(180, 195, 220)
+                            }),
+                    )
+                    .fill(if al_active {
+                        Color32::from_rgb(66, 118, 218)
+                    } else {
+                        Color32::from_rgb(28, 34, 48)
+                    })
+                    .rounding(Rounding::same(6.0)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.player_tab = PlayerTab::AniLiberty;
+                self.ensure_al_episodes(ctx, &release);
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(url) = kodik_url.as_deref() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Открыть плеер в браузере")
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(220, 230, 250)),
+                            )
+                            .fill(Color32::from_rgb(28, 34, 48))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(54, 68, 102)))
+                            .rounding(Rounding::same(6.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        open_in_browser(url);
+                    }
+                }
+            });
+        });
+
+        if self.player_tab == PlayerTab::AniLiberty {
+            self.ensure_al_episodes(ctx, &release);
+            if !self.al_episodes.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Серия:").size(12.5).color(Color32::GRAY));
+                    let ep_count = self.al_episodes.len();
+                    let sel = self.al_selected_ep.min(ep_count - 1);
+                    let cur_label = self.al_episodes[sel]
+                        .ordinal
+                        .map(|o| format!("Серия {}", o))
+                        .unwrap_or_else(|| format!("Серия {}", sel + 1));
+                    egui::ComboBox::from_id_salt("al_ep_combo")
+                        .selected_text(cur_label)
+                        .show_ui(ui, |ui| {
+                            for (idx, ep) in self.al_episodes.iter().enumerate() {
+                                let label = ep
+                                    .ordinal
+                                    .map(|o| format!("Серия {}", o))
+                                    .unwrap_or_else(|| format!("Серия {}", idx + 1));
+                                if ui.selectable_label(idx == sel, label).clicked() {
+                                    self.al_selected_ep = idx;
+                                }
+                            }
+                        });
+
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Качество:").size(12.5).color(Color32::GRAY));
+                    for q in [1080u16, 720, 480] {
+                        let active = self.al_selected_quality == q;
+                        if ui
+                            .selectable_label(active, format!("{q}p"))
+                            .clicked()
+                        {
+                            self.al_selected_quality = q;
+                        }
+                    }
+                });
+            }
+        }
+
+        ui.add_space(6.0);
+
+        let player_height = ui.available_height().max(260.0);
+        let player_size = Vec2::new(ui.available_width().max(200.0), player_height);
+        let frame_resp = egui::Frame::none()
+            .fill(Color32::from_rgb(8, 10, 15))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 68)))
+            .rounding(Rounding::same(8.0))
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    player_size,
+                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                    |ui| {
+                        match self.player_tab {
+                            PlayerTab::Kodik => {
+                                if self.player_webview_failed {
+                                    ui.label(
+                                        RichText::new("WebView2 недоступен. Нажмите «Открыть плеер в браузере».")
+                                            .color(Color32::from_rgb(230, 160, 120))
+                                            .size(13.5),
+                                    );
+                                } else if let Some(url) = kodik_url {
+                                    player_target = Some((ui.max_rect(), PlayerContent::Url(url)));
+                                } else if is_loading_meta {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new("Поиск плеера по Shikimori ID...")
+                                                .color(Color32::GRAY)
+                                                .size(13.5),
+                                        );
+                                    });
+                                } else {
+                                    ui.label(
+                                        RichText::new("Плеер Kodik не найден (отсутствует shikimori_id).")
+                                            .color(Color32::GRAY)
+                                            .size(13.5),
+                                    );
+                                }
+                            }
+                            PlayerTab::AniLiberty => {
+                                if self.al_episodes_loading {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new("Загрузка серий AniLiberty...")
+                                                .color(Color32::GRAY)
+                                                .size(13.5),
+                                        );
+                                    });
+                                } else if let Some(err) = &self.al_episodes_error {
+                                    ui.label(
+                                        RichText::new(err)
+                                            .color(Color32::from_rgb(200, 150, 140))
+                                            .size(13.5),
+                                    );
+                                } else if let Some(ep) =
+                                    self.al_episodes.get(self.al_selected_ep)
+                                {
+                                    let stream_url = match self.al_selected_quality {
+                                        1080 => ep
+                                            .hls_1080
+                                            .as_deref()
+                                            .or(ep.hls_720.as_deref())
+                                            .or(ep.hls_480.as_deref()),
+                                        720 => ep
+                                            .hls_720
+                                            .as_deref()
+                                            .or(ep.hls_1080.as_deref())
+                                            .or(ep.hls_480.as_deref()),
+                                        _ => ep
+                                            .hls_480
+                                            .as_deref()
+                                            .or(ep.hls_720.as_deref())
+                                            .or(ep.hls_1080.as_deref()),
+                                    };
+                                    if let Some(hls) = stream_url {
+                                        player_target = Some((
+                                            ui.max_rect(),
+                                            PlayerContent::HlsStream(hls.to_string()),
+                                        ));
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Нет HLS-потока для выбранной серии.")
+                                                .color(Color32::GRAY),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
+            });
+
+        if let Some((_, content)) = &mut player_target {
+            let rect = frame_resp.response.rect.shrink(2.0);
+            let content_cloned = content.clone();
+            player_target = Some((rect, content_cloned));
+        }
+
         if toggle_clicked {
             self.toggle_watched(ctx, &release);
         }
         if go_back {
-            self.screen = Screen::Home;
+            self.close_detail();
+            return None;
         }
+
+        player_target
     }
 }
 
@@ -1422,9 +1806,11 @@ impl AniLibertyApp {
 }
 
 impl eframe::App for AniLibertyApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_background(ctx);
         self.render_auth_modal(ctx);
+
+        let mut player_target: Option<(egui::Rect, PlayerContent)> = None;
 
         egui::CentralPanel::default()
             .frame(
@@ -1436,10 +1822,230 @@ impl eframe::App for AniLibertyApp {
                 Screen::Home => self.render_home(ctx, ui),
                 Screen::Detail(release) => {
                     let cloned = release.clone();
-                    self.render_detail(ctx, ui, cloned);
+                    player_target = self.render_detail(ctx, ui, cloned);
                 }
             });
+
+        self.sync_player_webview(ctx, frame, player_target);
     }
+}
+
+#[derive(Clone)]
+enum PlayerContent {
+    Url(String),
+    HlsStream(String),
+}
+
+impl AniLibertyApp {
+    fn sync_player_webview(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        target: Option<(egui::Rect, PlayerContent)>,
+    ) {
+        if self.show_auth_window || target.is_none() {
+            if let Some(wv) = &self.player_webview {
+                let _ = wv.set_visible(false);
+            }
+            return;
+        }
+
+        let Some((rect, content)) = target else {
+            return;
+        };
+
+        if self.player_webview.is_none() && !self.player_webview_failed {
+            match wry::WebViewBuilder::new()
+                .with_visible(false)
+                .with_background_color((8, 10, 15, 255))
+                .build_as_child(frame)
+            {
+                Ok(wv) => self.player_webview = Some(wv),
+                Err(_) => {
+                    self.player_webview_failed = true;
+                    return;
+                }
+            }
+        }
+
+        let Some(wv) = &self.player_webview else {
+            return;
+        };
+
+        let ppp = ctx.pixels_per_point();
+        let _ = wv.set_bounds(wry::Rect {
+            position: wry::dpi::PhysicalPosition::new(
+                (rect.min.x * ppp).round() as i32,
+                (rect.min.y * ppp).round() as i32,
+            )
+            .into(),
+            size: wry::dpi::PhysicalSize::new(
+                (rect.width() * ppp).round().max(1.0) as u32,
+                (rect.height() * ppp).round().max(1.0) as u32,
+            )
+            .into(),
+        });
+
+        match content {
+            PlayerContent::Url(url) => {
+                if self.player_loaded_url.as_deref() != Some(url.as_str()) {
+                    let _ = wv.load_url(&url);
+                    self.player_loaded_url = Some(url);
+                    self.al_loaded_stream_key = None;
+                }
+            }
+            PlayerContent::HlsStream(hls) => {
+                if self.al_loaded_stream_key.as_deref() != Some(hls.as_str()) {
+                    let html = build_hls_player_html(&hls);
+                    let _ = wv.load_html(&html);
+                    self.al_loaded_stream_key = Some(hls);
+                    self.player_loaded_url = None;
+                }
+            }
+        }
+
+        let _ = wv.set_visible(true);
+    }
+}
+
+fn detail_cache_key(release: &AnimeRelease) -> String {
+    if release.id > 0 {
+        match release.source {
+            AnimeSource::Shikimori => format!("sh:{}", release.id),
+            AnimeSource::AniLiberty => format!("al:{}", release.id),
+        }
+    } else {
+        storage::normalize_title_key(release.display_title())
+    }
+}
+
+fn apply_metadata_to_release(r: &mut AnimeRelease, meta: &FetchedMetadata) {
+    if r.poster_full_url().is_none() && (meta.poster_url.is_some() || meta.thumb_url.is_some()) {
+        r.poster = Some(models::Poster {
+            src: meta.poster_url.clone(),
+            preview: meta.poster_url.clone(),
+            thumbnail: meta.thumb_url.clone(),
+        });
+    }
+    if r.description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        r.description = meta.description.clone();
+    }
+    if r.shikimori_id.is_none() {
+        r.shikimori_id = meta.shikimori_id;
+    }
+    if r.episodes_total.is_none() {
+        r.episodes_total = meta.episodes_total;
+    }
+    if r.year.is_none() {
+        r.year = meta.year;
+    }
+    if r.release_type.is_none() {
+        if let Some(t) = &meta.release_type {
+            r.release_type = Some(models::ReleaseType {
+                value: Some(t.clone()),
+                description: Some(t.clone()),
+            });
+        }
+    }
+    if r.age_rating.is_none() {
+        if let Some(a) = &meta.age_rating {
+            r.age_rating = Some(models::AgeRating {
+                label: Some(a.clone()),
+            });
+        }
+    }
+    if r.genres.is_empty() && !meta.genres.is_empty() {
+        r.genres = meta.genres.clone();
+    }
+}
+
+fn apply_metadata_to_watched(w: &mut WatchedEntry, meta: &FetchedMetadata) -> bool {
+    let mut changed = false;
+    if w.poster_url.is_none() && meta.poster_url.is_some() {
+        w.poster_url = meta.poster_url.clone();
+        changed = true;
+    }
+    if w.thumb_url.is_none() && meta.thumb_url.is_some() {
+        w.thumb_url = meta.thumb_url.clone();
+        changed = true;
+    }
+    if w.description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+        && meta.description.is_some()
+    {
+        w.description = meta.description.clone();
+        changed = true;
+    }
+    if w.shikimori_id.is_none() && meta.shikimori_id.is_some() {
+        w.shikimori_id = meta.shikimori_id;
+        changed = true;
+    }
+    if w.episodes_total.is_none() && meta.episodes_total.is_some() {
+        w.episodes_total = meta.episodes_total;
+        changed = true;
+    }
+    if w.year.is_none() && meta.year.is_some() {
+        w.year = meta.year;
+        changed = true;
+    }
+    if w.release_type.is_none() && meta.release_type.is_some() {
+        w.release_type = meta.release_type.clone();
+        changed = true;
+    }
+    if w.age_rating.is_none() && meta.age_rating.is_some() {
+        w.age_rating = meta.age_rating.clone();
+        changed = true;
+    }
+    if w.genres.is_empty() && !meta.genres.is_empty() {
+        w.genres = meta.genres.clone();
+        changed = true;
+    }
+    changed
+}
+
+fn open_in_browser(url: &str) {
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+}
+
+fn build_hls_player_html(hls_url: &str) -> String {
+    let escaped = hls_url.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        r#"<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: #080a0f; overflow: hidden; display: flex; align-items: center; justify-content: center; }}
+  video {{ width: 100%; height: 100%; outline: none; background: #000; }}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
+</head>
+<body>
+<video id="v" controls autoplay playsinline></video>
+<script>
+  const src = "{escaped}";
+  const video = document.getElementById('v');
+  if (window.Hls && Hls.isSupported()) {{
+    const hls = new Hls();
+    hls.loadSource(src);
+    hls.attachMedia(video);
+  }} else if (video.canPlayType('application/vnd.apple.mpegurl')) {{
+    video.src = src;
+  }}
+</script>
+</body>
+</html>"#
+    )
 }
 
 fn render_watched_row(

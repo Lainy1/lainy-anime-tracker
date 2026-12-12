@@ -125,6 +125,8 @@ pub fn load_watched() -> Vec<WatchedEntry> {
                 description: None,
                 poster_url: None,
                 thumb_url: None,
+                shikimori_id: None,
+                genres: Vec::new(),
             });
         }
     }
@@ -343,6 +345,8 @@ pub fn import_watched_txt(path: &Path, existing: &mut Vec<WatchedEntry>) -> Resu
             description: None,
             poster_url: None,
             thumb_url: None,
+            shikimori_id: None,
+            genres: Vec::new(),
         });
         added += 1;
     }
@@ -772,6 +776,8 @@ mod tests {
             description: None,
             poster_url: None,
             thumb_url: None,
+            shikimori_id: None,
+            genres: Vec::new(),
         };
         let entries = vec![
             mk("Аля иногда кокетничает со мной по-русски"),
@@ -829,6 +835,8 @@ mod tests {
             description: None,
             poster_url: None,
             thumb_url: None,
+            shikimori_id: None,
+            genres: Vec::new(),
         }];
 
         let temp_path = std::env::temp_dir().join("aniliberty_test_import.txt");

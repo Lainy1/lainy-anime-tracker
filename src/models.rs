@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const BASE_URL: &str = "https://aniliberty.top";
-pub const SHIKIMORI_BASE_URL: &str = "https://shikimori.io";
+pub const SHIKIMORI_BASE_URL: &str = "https://shikimori.one";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub enum AnimeSource {
@@ -63,6 +63,24 @@ pub struct AnimeRelease {
     pub description: Option<String>,
     #[serde(default)]
     pub poster: Option<Poster>,
+    #[serde(default)]
+    pub shikimori_id: Option<u64>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct AnimeEpisode {
+    #[serde(default)]
+    pub ordinal: Option<f32>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub hls_480: Option<String>,
+    #[serde(default)]
+    pub hls_720: Option<String>,
+    #[serde(default)]
+    pub hls_1080: Option<String>,
 }
 
 impl AnimeRelease {
@@ -86,6 +104,16 @@ impl AnimeRelease {
             .filter(|s| !s.trim().is_empty())
     }
 
+    pub fn effective_shikimori_id(&self) -> Option<u64> {
+        self.shikimori_id.or_else(|| {
+            if self.source == AnimeSource::Shikimori && self.id > 0 {
+                Some(self.id)
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn poster_full_url(&self) -> Option<String> {
         let p = self.poster.as_ref()?;
         let path = p
@@ -93,7 +121,7 @@ impl AnimeRelease {
             .as_deref()
             .or(p.src.as_deref())
             .or(p.thumbnail.as_deref())?;
-        Some(normalize_url(path))
+        Some(normalize_for_source(path, self.source))
     }
 
     pub fn poster_thumb_url(&self) -> Option<String> {
@@ -103,7 +131,15 @@ impl AnimeRelease {
             .as_deref()
             .or(p.preview.as_deref())
             .or(p.src.as_deref())?;
-        Some(normalize_url(path))
+        Some(normalize_for_source(path, self.source))
+    }
+}
+
+pub fn normalize_for_source(path: &str, source: AnimeSource) -> String {
+    if source == AnimeSource::Shikimori || path.contains("shikimori") {
+        normalize_shikimori_url(path)
+    } else {
+        normalize_url(path)
     }
 }
 
@@ -131,6 +167,10 @@ pub struct WatchedEntry {
     pub description: Option<String>,
     pub poster_url: Option<String>,
     pub thumb_url: Option<String>,
+    #[serde(default)]
+    pub shikimori_id: Option<u64>,
+    #[serde(default)]
+    pub genres: Vec<String>,
 }
 
 impl From<&AnimeRelease> for WatchedEntry {
@@ -147,12 +187,22 @@ impl From<&AnimeRelease> for WatchedEntry {
             description: r.description.clone(),
             poster_url: r.poster_full_url(),
             thumb_url: r.poster_thumb_url(),
+            shikimori_id: r.effective_shikimori_id(),
+            genres: r.genres.clone(),
         }
     }
 }
 
 impl From<&WatchedEntry> for AnimeRelease {
     fn from(w: &WatchedEntry) -> Self {
+        let norm_poster = w
+            .poster_url
+            .as_deref()
+            .map(|p| normalize_for_source(p, w.source));
+        let norm_thumb = w
+            .thumb_url
+            .as_deref()
+            .map(|p| normalize_for_source(p, w.source));
         Self {
             id: w.id,
             source: w.source,
@@ -171,15 +221,23 @@ impl From<&WatchedEntry> for AnimeRelease {
                 label: Some(l.clone()),
             }),
             description: w.description.clone(),
-            poster: if w.poster_url.is_some() || w.thumb_url.is_some() {
+            poster: if norm_poster.is_some() || norm_thumb.is_some() {
                 Some(Poster {
-                    src: w.poster_url.clone(),
-                    preview: w.poster_url.clone(),
-                    thumbnail: w.thumb_url.clone(),
+                    src: norm_poster.clone(),
+                    preview: norm_poster,
+                    thumbnail: norm_thumb,
                 })
             } else {
                 None
             },
+            shikimori_id: w.shikimori_id.or_else(|| {
+                if w.source == AnimeSource::Shikimori && w.id > 0 {
+                    Some(w.id)
+                } else {
+                    None
+                }
+            }),
+            genres: w.genres.clone(),
         }
     }
 }
@@ -211,13 +269,16 @@ pub struct ShikimoriAnime {
     pub episodes: Option<u32>,
 }
 
-fn normalize_shikimori_url(path: &str) -> String {
-    if path.starts_with("http://") || path.starts_with("https://") {
-        path.to_string()
-    } else if path.starts_with('/') {
-        format!("{SHIKIMORI_BASE_URL}{path}")
+pub fn normalize_shikimori_url(path: &str) -> String {
+    let fixed = path
+        .replace("https://shikimori.io/", &format!("{SHIKIMORI_BASE_URL}/"))
+        .replace("http://shikimori.io/", &format!("{SHIKIMORI_BASE_URL}/"));
+    if fixed.starts_with("http://") || fixed.starts_with("https://") {
+        fixed
+    } else if fixed.starts_with('/') {
+        format!("{SHIKIMORI_BASE_URL}{fixed}")
     } else {
-        format!("{SHIKIMORI_BASE_URL}/{path}")
+        format!("{SHIKIMORI_BASE_URL}/{fixed}")
     }
 }
 
@@ -291,6 +352,8 @@ impl From<ShikimoriAnime> for AnimeRelease {
             age_rating: None,
             description: None,
             poster,
+            shikimori_id: Some(s.id).filter(|&id| id > 0),
+            genres: Vec::new(),
         }
     }
 }
