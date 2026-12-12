@@ -14,7 +14,7 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 object ImageLoader {
-    private const val USER_AGENT = "LainyAnimeTracker/1.1.0"
+    private const val USER_AGENT = "LainyAnimeTracker/1.2.0"
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pool = Executors.newFixedThreadPool(3)
 

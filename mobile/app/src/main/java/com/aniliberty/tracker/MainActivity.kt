@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -22,6 +23,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -88,10 +91,33 @@ class MainActivity : Activity() {
     private lateinit var playerStatusText: TextView
     private lateinit var playerFullscreenBtn: TextView
     private lateinit var playerOpenBrowserBtn: TextView
-    private var isPlayerExpanded = false
-    private var currentPlayerUrl: String? = null
+    private lateinit var tabKodikBtn: TextView
+    private lateinit var tabAniLibertyBtn: TextView
+    private lateinit var alControlsContainer: LinearLayout
+    private lateinit var q1080Btn: TextView
+    private lateinit var q720Btn: TextView
+    private lateinit var q480Btn: TextView
+    private lateinit var alEpisodesRow: LinearLayout
+
+    private enum class PlayerTab { Kodik, AniLiberty }
+
+    private var currentDetailToken = 0L
+    private var playerTab = PlayerTab.Kodik
+    private var isMetaFetching = false
+    private var kodikProbing = false
+    private var resolvedKodikUrl: String? = null
+    private var kodikError: String? = null
+    private var alEpisodesLoading = false
+    private var alEpisodes: List<AnimeEpisode> = emptyList()
+    private var alEpisodesError: String? = null
+    private var alSelectedEp = 0
+    private var alSelectedQuality = 1080
+    private var loadedWebContentKey: String? = null
+    private var currentBrowserUrl: String? = null
     private var customVideoView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var isNativeFullscreen = false
+    private var nativeFullscreenOverlay: FrameLayout? = null
 
     private val searchResults = ArrayList<AnimeRelease>()
     private val flatRows = ArrayList<WatchedRow>()
@@ -126,10 +152,15 @@ class MainActivity : Activity() {
     }
 
     override fun onBackPressed() {
-        if (detailView.visibility == View.VISIBLE) {
-            closeDetail()
-        } else {
-            super.onBackPressed()
+        handleBackPress()
+    }
+
+    private fun handleBackPress() {
+        when {
+            customVideoView != null -> hideCustomVideoView()
+            isNativeFullscreen -> exitNativePlayerFullscreen()
+            detailView.visibility == View.VISIBLE -> closeDetail()
+            else -> @Suppress("DEPRECATION") super.onBackPressed()
         }
     }
 
@@ -184,6 +215,10 @@ class MainActivity : Activity() {
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0B0D13"))
             setOnApplyWindowInsetsListener { v, insets ->
+                if (customVideoView != null || isNativeFullscreen) {
+                    v.setPadding(0, 0, 0, 0)
+                    return@setOnApplyWindowInsetsListener insets
+                }
                 val (left, top, right, bottom) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
                     intArrayOf(sys.left, sys.top, sys.right, sys.bottom)
@@ -551,10 +586,10 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         playerFullscreenBtn = makeChipButton("На весь экран", "#1B2234", "#00E5FF") {
-            togglePlayerExpanded()
+            if (isNativeFullscreen) exitNativePlayerFullscreen() else enterNativePlayerFullscreen()
         }
         playerOpenBrowserBtn = makeChipButton("В браузере", "#1B2234", "#DCE6FA") {
-            val url = currentPlayerUrl ?: return@makeChipButton
+            val url = currentBrowserUrl ?: return@makeChipButton
             try {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
             } catch (_: Exception) {
@@ -566,6 +601,80 @@ class MainActivity : Activity() {
         playerHeaderRow.addView(playerOpenBrowserBtn)
         container.addView(playerHeaderRow)
 
+        // Source switcher: Kodik vs AniLiberty (HLS)
+        val sourceScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        val sourceRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        tabKodikBtn = makeChipButton("Kodik (все озвучки)", "#1B2234", "#DCE6FA") {
+            selectPlayerTab(PlayerTab.Kodik)
+        }
+        tabAniLibertyBtn = makeChipButton("AniLiberty (HLS)", "#1B2234", "#DCE6FA") {
+            selectPlayerTab(PlayerTab.AniLiberty)
+        }
+        sourceRow.addView(tabKodikBtn, marginEndParams(dp(8)))
+        sourceRow.addView(tabAniLibertyBtn)
+        sourceScroll.addView(sourceRow)
+        container.addView(sourceScroll)
+
+        // AniLiberty HLS quality & episode controls
+        alControlsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        val qualityRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        qualityRow.addView(TextView(this).apply {
+            text = "Качество:"
+            textSize = 12f
+            setTextColor(Color.parseColor("#8CA0C4"))
+            layoutParams = marginEndParams(dp(8))
+        })
+        q1080Btn = makeChipButton("1080p", "#1A202E", "#A5B2C8") {
+            alSelectedQuality = 1080
+            updatePlayerUi()
+        }
+        q720Btn = makeChipButton("720p", "#1A202E", "#A5B2C8") {
+            alSelectedQuality = 720
+            updatePlayerUi()
+        }
+        q480Btn = makeChipButton("480p", "#1A202E", "#A5B2C8") {
+            alSelectedQuality = 480
+            updatePlayerUi()
+        }
+        qualityRow.addView(q1080Btn, marginEndParams(dp(6)))
+        qualityRow.addView(q720Btn, marginEndParams(dp(6)))
+        qualityRow.addView(q480Btn)
+        alControlsContainer.addView(qualityRow)
+
+        val episodesScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        alEpisodesRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        episodesScroll.addView(alEpisodesRow)
+        alControlsContainer.addView(episodesScroll)
+        container.addView(alControlsContainer)
+
         playerStatusText = TextView(this).apply {
             textSize = 12.5f
             setTextColor(Color.parseColor("#8CA0C4"))
@@ -573,11 +682,13 @@ class MainActivity : Activity() {
         }
         container.addView(playerStatusText)
 
+        val playerWidthPx = (resources.displayMetrics.widthPixels - dp(28)).coerceAtLeast(dp(240))
+        val playerHeightPx = (playerWidthPx * 9 / 16).coerceAtLeast(dp(210))
         playerContainer = FrameLayout(this).apply {
             background = roundedBg(Color.parseColor("#080A0F"), 8, Color.parseColor("#2A3244"))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(230)
+                playerHeightPx
             ).apply { topMargin = dp(6) }
         }
 
@@ -623,42 +734,11 @@ class MainActivity : Activity() {
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
                     )
-
-                    // Set landscape orientation and hide system UI
-                    requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        window.insetsController?.let { controller ->
-                            controller.hide(WindowInsets.Type.systemBars())
-                            controller.systemBarsBehavior =
-                                android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                        }
-                    } else {
-                        @Suppress("DEPRECATION")
-                        window.decorView.systemUiVisibility = (
-                            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                                or View.SYSTEM_UI_FLAG_FULLSCREEN
-                                or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                                or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                                or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                                or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                            )
-                    }
+                    applyFullscreenSystemUi(true)
                 }
 
                 override fun onHideCustomView() {
-                    customVideoView?.let { rootContainer.removeView(it) }
-                    customVideoView = null
-                    customViewCallback?.onCustomViewHidden()
-                    customViewCallback = null
-
-                    // Restore portrait and show system UI
-                    requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        window.insetsController?.show(WindowInsets.Type.systemBars())
-                    } else {
-                        @Suppress("DEPRECATION")
-                        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
-                    }
+                    hideCustomVideoView()
                 }
             }
             setOnTouchListener { v, event ->
@@ -675,17 +755,116 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun togglePlayerExpanded() {
-        isPlayerExpanded = !isPlayerExpanded
-        val targetHeight = if (isPlayerExpanded) {
-            (resources.displayMetrics.heightPixels * 0.68f).toInt().coerceAtLeast(dp(360))
+    private fun applyFullscreenSystemUi(fullscreen: Boolean) {
+        if (fullscreen) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            rootContainer.setPadding(0, 0, 0, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.let { controller ->
+                    controller.hide(WindowInsets.Type.systemBars())
+                    controller.systemBarsBehavior =
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        or View.SYSTEM_UI_FLAG_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    )
+            }
         } else {
-            dp(230)
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.show(WindowInsets.Type.systemBars())
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+            }
+            rootContainer.requestApplyInsets()
         }
-        val lp = playerContainer.layoutParams as LinearLayout.LayoutParams
-        lp.height = targetHeight
-        playerContainer.layoutParams = lp
-        playerFullscreenBtn.text = if (isPlayerExpanded) "Свернуть" else "На весь экран"
+    }
+
+    private fun hideCustomVideoView() {
+        customVideoView?.let { rootContainer.removeView(it) }
+        customVideoView = null
+        val cb = customViewCallback
+        customViewCallback = null
+        cb?.onCustomViewHidden()
+        if (!isNativeFullscreen) {
+            applyFullscreenSystemUi(false)
+        }
+    }
+
+    private fun enterNativePlayerFullscreen() {
+        if (isNativeFullscreen) return
+        (detailWebView.parent as? ViewGroup)?.removeView(detailWebView)
+
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        overlay.addView(
+            detailWebView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        val exitBtn = TextView(this).apply {
+            text = "✕ Свернуть"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#00E5FF"))
+            background = roundedBg(Color.parseColor("#CC161B2A"), 6, Color.parseColor("#00E5FF"))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setOnClickListener { exitNativePlayerFullscreen() }
+        }
+        val exitLp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END
+        ).apply {
+            topMargin = dp(12)
+            marginEnd = dp(16)
+        }
+        overlay.addView(exitBtn, exitLp)
+
+        rootContainer.addView(
+            overlay,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        nativeFullscreenOverlay = overlay
+        isNativeFullscreen = true
+        applyFullscreenSystemUi(true)
+    }
+
+    private fun exitNativePlayerFullscreen() {
+        if (!isNativeFullscreen) return
+        isNativeFullscreen = false
+        nativeFullscreenOverlay?.let { overlay ->
+            overlay.removeView(detailWebView)
+            rootContainer.removeView(overlay)
+        }
+        nativeFullscreenOverlay = null
+        if (detailWebView.parent == null) {
+            playerContainer.addView(
+                detailWebView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        if (customVideoView == null) {
+            applyFullscreenSystemUi(false)
+        }
     }
 
     private fun setupSearchWatcher() {
@@ -741,11 +920,13 @@ class MainActivity : Activity() {
     }
 
     private fun openDetail(release: AnimeRelease) {
+        val token = ++currentDetailToken
         currentDetail = release
         homeView.visibility = View.GONE
         detailView.visibility = View.VISIBLE
+        detailView.scrollTo(0, 0)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backCallback == null) {
-            val cb = OnBackInvokedCallback { closeDetail() }
+            val cb = OnBackInvokedCallback { handleBackPress() }
             backCallback = cb
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 OnBackInvokedDispatcher.PRIORITY_DEFAULT,
@@ -761,19 +942,33 @@ class MainActivity : Activity() {
         ImageLoader.loadInto(this, release.posterUrl ?: release.thumbUrl, detailPoster, 500)
         renderDetailMeta(release)
 
-        val initialShId = release.effectiveShikimoriId()
-        if (initialShId != null) {
-            loadPlayerForShikimoriId(initialShId)
+        // Reset player state
+        playerTab = if (release.source == AnimeSource.AniLiberty && release.id > 0L) {
+            PlayerTab.AniLiberty
         } else {
-            currentPlayerUrl = null
-            playerStatusText.visibility = View.VISIBLE
-            playerStatusText.text = "Поиск плеера (Kodik / Shikimori)..."
-            playerContainer.visibility = View.GONE
+            PlayerTab.Kodik
         }
+        kodikProbing = false
+        resolvedKodikUrl = null
+        kodikError = null
+        alEpisodesLoading = false
+        alEpisodes = emptyList()
+        alEpisodesError = null
+        alSelectedEp = 0
+        alEpisodesRow.removeAllViews()
+        loadedWebContentKey = null
+        currentBrowserUrl = null
+        detailWebView.loadUrl("about:blank")
+        detailWebView.onPause()
 
-        val needsMetaFetch = release.posterUrl.isNullOrBlank() ||
+        val initialShId = release.effectiveShikimoriId()
+        val suspectAlMeta = release.id == 0L &&
+            (release.posterUrl?.contains("aniliberty", ignoreCase = true) == true)
+        val needsMetaFetch = initialShId == null ||
+            release.posterUrl.isNullOrBlank() ||
             release.description.isNullOrBlank() ||
-            initialShId == null
+            suspectAlMeta
+        isMetaFetching = needsMetaFetch
 
         val desc = release.description?.takeIf { it.isNotBlank() }
         if (desc != null) {
@@ -782,8 +977,16 @@ class MainActivity : Activity() {
             detailDesc.text = if (needsMetaFetch) "Загрузка описания и постера..." else "Описание отсутствует."
         }
 
-        // Always trigger background fetch if shikimori_id is missing or metadata is incomplete
-        if (needsMetaFetch || initialShId == null) {
+        // Always load AniLiberty HLS episodes in background for switcher & automatic fallback
+        startAniLibertyEpisodesFetch(token, release)
+
+        if (initialShId != null) {
+            startKodikProbe(token, initialShId)
+        } else {
+            updatePlayerUi()
+        }
+
+        if (needsMetaFetch) {
             val targetTitleKey = Storage.normalizeTitleKey(release.displayTitle())
             val targetId = release.id
             val targetSource = release.source
@@ -793,73 +996,46 @@ class MainActivity : Activity() {
                     englishTitle = release.englishTitle,
                     source = targetSource,
                     id = targetId,
-                    existingShikimoriId = initialShId
+                    existingShikimoriId = initialShId,
+                    checkStaleAniLiberty = suspectAlMeta
                 )
                 mainHandler.post {
-                    val active = currentDetail
-                    val stillSame = active != null && (
-                        (targetId > 0L && active.id == targetId && active.source == targetSource) ||
-                            Storage.normalizeTitleKey(active.displayTitle()) == targetTitleKey
-                        )
-                    if (stillSame && active != null) {
-                        if (meta != null) {
-                            val updatedRelease = active.copy(
-                                posterUrl = active.posterUrl?.takeIf { it.isNotBlank() } ?: meta.posterUrl,
-                                thumbUrl = active.thumbUrl?.takeIf { it.isNotBlank() } ?: meta.thumbUrl,
-                                description = active.description?.takeIf { it.isNotBlank() } ?: meta.description,
-                                shikimoriId = active.shikimoriId ?: meta.shikimoriId,
-                                episodesTotal = active.episodesTotal ?: meta.episodesTotal,
-                                year = active.year ?: meta.year,
-                                releaseType = active.releaseType ?: meta.releaseType,
-                                ageRating = active.ageRating ?: meta.ageRating,
-                                genres = if (active.genres.isNotEmpty()) active.genres else meta.genres
-                            )
-                            currentDetail = updatedRelease
-                            if (active.posterUrl.isNullOrBlank() && !updatedRelease.posterUrl.isNullOrBlank()) {
-                                ImageLoader.loadInto(this, updatedRelease.posterUrl, detailPoster, 500)
-                            }
-                            renderDetailMeta(updatedRelease)
-                            detailDesc.text = updatedRelease.description?.takeIf { it.isNotBlank() }
-                                ?: "Описание отсутствует."
-                            val shId = updatedRelease.effectiveShikimoriId()
-                            if (shId != null && currentPlayerUrl == null) {
-                                loadPlayerForShikimoriId(shId)
-                            } else if (shId == null) {
-                                playerStatusText.visibility = View.VISIBLE
-                                playerStatusText.text = "Плеер не найден (отсутствует shikimori_id)"
-                                playerContainer.visibility = View.GONE
-                            }
-                        } else {
-                            if (active.description.isNullOrBlank()) {
-                                detailDesc.text = "Описание отсутствует."
-                            }
-                            if (active.effectiveShikimoriId() == null) {
-                                playerStatusText.visibility = View.VISIBLE
-                                playerStatusText.text = "Плеер не найден (отсутствует shikimori_id)"
-                                playerContainer.visibility = View.GONE
-                            }
-                        }
-                    }
-
                     if (meta != null) {
                         var cacheUpdated = false
+                        val replaceFromShikimori = meta.fromShikimori && meta.replaceExistingMeta
                         for (i in watched.indices) {
                             val w = watched[i]
                             val match = (targetId > 0L && w.id == targetId && w.source == targetSource) ||
                                 Storage.normalizeTitleKey(w.title) == targetTitleKey
                             if (match) {
-                                val nextPoster = w.posterUrl?.takeIf { it.isNotBlank() } ?: meta.posterUrl
-                                val nextThumb = w.thumbUrl?.takeIf { it.isNotBlank() } ?: meta.thumbUrl
-                                val nextDesc = w.description?.takeIf { it.isNotBlank() } ?: meta.description
-                                val nextShId = w.shikimoriId ?: meta.shikimoriId
+                                val shouldReplaceEntryAl = replaceFromShikimori &&
+                                    w.id == 0L &&
+                                    (w.posterUrl?.contains("aniliberty", ignoreCase = true) == true)
+                                val nextPoster = if (shouldReplaceEntryAl) {
+                                    meta.posterUrl ?: w.posterUrl
+                                } else {
+                                    w.posterUrl?.takeIf { it.isNotBlank() } ?: meta.posterUrl
+                                }
+                                val nextThumb = if (shouldReplaceEntryAl) {
+                                    meta.thumbUrl ?: w.thumbUrl
+                                } else {
+                                    w.thumbUrl?.takeIf { it.isNotBlank() } ?: meta.thumbUrl
+                                }
+                                val nextDesc = if (shouldReplaceEntryAl) {
+                                    meta.description ?: w.description
+                                } else {
+                                    w.description?.takeIf { it.isNotBlank() } ?: meta.description
+                                }
+                                val nextShId = w.shikimoriId?.takeIf { it > 0L } ?: meta.shikimoriId
                                 val nextEp = w.episodesTotal ?: meta.episodesTotal
                                 val nextYear = w.year ?: meta.year
                                 val nextType = w.releaseType ?: meta.releaseType
                                 val nextAge = w.ageRating ?: meta.ageRating
                                 val nextGenres = if (w.genres.isNotEmpty()) w.genres else meta.genres
-                                if (nextPoster != w.posterUrl || nextDesc != w.description ||
-                                    nextShId != w.shikimoriId || nextEp != w.episodesTotal ||
-                                    nextYear != w.year || nextGenres != w.genres
+                                if (nextPoster != w.posterUrl || nextThumb != w.thumbUrl ||
+                                    nextDesc != w.description || nextShId != w.shikimoriId ||
+                                    nextEp != w.episodesTotal || nextYear != w.year ||
+                                    nextType != w.releaseType || nextGenres != w.genres
                                 ) {
                                     watched[i] = w.copy(
                                         posterUrl = nextPoster,
@@ -879,6 +1055,69 @@ class MainActivity : Activity() {
                         if (cacheUpdated) {
                             persistAndSync()
                         }
+                    }
+
+                    if (token != currentDetailToken) return@post
+                    isMetaFetching = false
+
+                    val active = currentDetail ?: return@post
+                    if (meta != null) {
+                        val replaceAl = meta.fromShikimori && meta.replaceExistingMeta
+                        val updatedRelease = active.copy(
+                            posterUrl = if (replaceAl) {
+                                meta.posterUrl ?: active.posterUrl
+                            } else {
+                                active.posterUrl?.takeIf { it.isNotBlank() } ?: meta.posterUrl
+                            },
+                            thumbUrl = if (replaceAl) {
+                                meta.thumbUrl ?: active.thumbUrl
+                            } else {
+                                active.thumbUrl?.takeIf { it.isNotBlank() } ?: meta.thumbUrl
+                            },
+                            description = if (replaceAl) {
+                                meta.description ?: active.description
+                            } else {
+                                active.description?.takeIf { it.isNotBlank() } ?: meta.description
+                            },
+                            shikimoriId = active.shikimoriId?.takeIf { it > 0L } ?: meta.shikimoriId,
+                            episodesTotal = active.episodesTotal ?: meta.episodesTotal,
+                            year = active.year ?: meta.year,
+                            releaseType = active.releaseType ?: meta.releaseType,
+                            ageRating = active.ageRating ?: meta.ageRating,
+                            genres = if (active.genres.isNotEmpty()) active.genres else meta.genres
+                        )
+                        currentDetail = updatedRelease
+                        if (updatedRelease.posterUrl != active.posterUrl && !updatedRelease.posterUrl.isNullOrBlank()) {
+                            ImageLoader.loadInto(this, updatedRelease.posterUrl, detailPoster, 500)
+                        }
+                        renderDetailMeta(updatedRelease)
+                        detailDesc.text = updatedRelease.description?.takeIf { it.isNotBlank() }
+                            ?: "Описание отсутствует."
+
+                        val shId = updatedRelease.effectiveShikimoriId()
+                        if (shId != null) {
+                            if (!kodikProbing && resolvedKodikUrl == null && kodikError == null) {
+                                startKodikProbe(token, shId)
+                            } else {
+                                updatePlayerUi()
+                            }
+                        } else {
+                            if (playerTab == PlayerTab.Kodik && alEpisodes.isNotEmpty()) {
+                                playerTab = PlayerTab.AniLiberty
+                            }
+                            updatePlayerUi()
+                        }
+                    } else {
+                        if (active.description.isNullOrBlank()) {
+                            detailDesc.text = "Описание отсутствует."
+                        }
+                        if (active.effectiveShikimoriId() == null &&
+                            playerTab == PlayerTab.Kodik &&
+                            alEpisodes.isNotEmpty()
+                        ) {
+                            playerTab = PlayerTab.AniLiberty
+                        }
+                        updatePlayerUi()
                     }
                 }
             }
@@ -903,13 +1142,303 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun loadPlayerForShikimoriId(shikimoriId: Long) {
-        val url = "https://kodik.cc/find-player?shikimoriID=$shikimoriId"
-        currentPlayerUrl = url
-        playerStatusText.visibility = View.GONE
-        playerContainer.visibility = View.VISIBLE
-        detailWebView.onResume()
-        detailWebView.loadUrl(url)
+    private fun selectPlayerTab(tab: PlayerTab) {
+        if (playerTab == tab) return
+        playerTab = tab
+        if (tab == PlayerTab.Kodik) {
+            val shId = currentDetail?.effectiveShikimoriId()
+            if (shId != null && !kodikProbing && resolvedKodikUrl == null) {
+                startKodikProbe(currentDetailToken, shId)
+                return
+            }
+        }
+        updatePlayerUi()
+    }
+
+    private fun startKodikProbe(token: Long, shikimoriId: Long) {
+        kodikProbing = true
+        kodikError = null
+        resolvedKodikUrl = null
+        updatePlayerUi()
+
+        bgPool.execute {
+            val res = AnimeApi.probeKodikPlayerUrl(shikimoriId)
+            mainHandler.post {
+                if (token != currentDetailToken) return@post
+                kodikProbing = false
+                when (res) {
+                    is ApiResult.Ok -> {
+                        resolvedKodikUrl = res.value
+                        kodikError = null
+                    }
+                    is ApiResult.Err -> {
+                        resolvedKodikUrl = null
+                        kodikError = res.message
+                        if (playerTab == PlayerTab.Kodik && alEpisodes.isNotEmpty()) {
+                            playerTab = PlayerTab.AniLiberty
+                        }
+                    }
+                }
+                updatePlayerUi()
+            }
+        }
+    }
+
+    private fun startAniLibertyEpisodesFetch(token: Long, release: AnimeRelease) {
+        alEpisodesLoading = true
+        alEpisodesError = null
+        alEpisodes = emptyList()
+        alSelectedEp = 0
+        updatePlayerUi()
+
+        val title = release.displayTitle()
+        val eng = release.englishTitle
+        val source = release.source
+        val id = release.id
+        bgPool.execute {
+            val res = AnimeApi.fetchAniLibertyEpisodes(title, eng, source, id)
+            mainHandler.post {
+                if (token != currentDetailToken) return@post
+                alEpisodesLoading = false
+                when (res) {
+                    is ApiResult.Ok -> {
+                        alEpisodes = res.value
+                        alEpisodesError = null
+                        alSelectedEp = 0
+                        rebuildEpisodeButtons()
+                        val noShId = currentDetail?.effectiveShikimoriId() == null && !isMetaFetching
+                        if (playerTab == PlayerTab.Kodik && alEpisodes.isNotEmpty() && (kodikError != null || noShId)) {
+                            playerTab = PlayerTab.AniLiberty
+                        }
+                    }
+                    is ApiResult.Err -> {
+                        alEpisodes = emptyList()
+                        alEpisodesError = res.message
+                    }
+                }
+                updatePlayerUi()
+            }
+        }
+    }
+
+    private fun rebuildEpisodeButtons() {
+        alEpisodesRow.removeAllViews()
+        for ((idx, ep) in alEpisodes.withIndex()) {
+            val label = ep.ordinal?.let { o ->
+                val rounded = Math.round(o)
+                if (Math.abs(o - rounded) < 0.01) rounded.toString() else o.toString()
+            } ?: (idx + 1).toString()
+
+            val btn = TextView(this).apply {
+                text = label
+                textSize = 12.5f
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                minWidth = dp(34)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setOnClickListener {
+                    if (alSelectedEp != idx) {
+                        alSelectedEp = idx
+                        updatePlayerUi()
+                    }
+                }
+            }
+            alEpisodesRow.addView(btn, marginEndParams(dp(6)))
+        }
+        updateEpisodeButtonsSelection()
+    }
+
+    private fun updateEpisodeButtonsSelection() {
+        for (i in 0 until alEpisodesRow.childCount) {
+            val btn = alEpisodesRow.getChildAt(i) as? TextView ?: continue
+            val active = i == alSelectedEp
+            btn.background = if (active) {
+                roundedBg(Color.parseColor("#5C56E0"), 6, Color.parseColor("#00E5FF"))
+            } else {
+                roundedBg(Color.parseColor("#1A202E"), 6, Color.parseColor("#2E384E"))
+            }
+            btn.setTextColor(if (active) Color.WHITE else Color.parseColor("#C3CEE2"))
+        }
+    }
+
+    private fun styleTabAndQualityButtons() {
+        val kodikActive = playerTab == PlayerTab.Kodik
+        tabKodikBtn.background = if (kodikActive) {
+            roundedBg(Color.parseColor("#142C3A"), 6, Color.parseColor("#00E5FF"))
+        } else {
+            roundedBg(Color.parseColor("#1A202E"), 6, Color.parseColor("#2E384E"))
+        }
+        tabKodikBtn.setTextColor(if (kodikActive) Color.parseColor("#A0F8FF") else Color.parseColor("#A5B2C8"))
+
+        tabAniLibertyBtn.background = if (!kodikActive) {
+            roundedBg(Color.parseColor("#3A1230"), 6, Color.parseColor("#FF6EC7"))
+        } else {
+            roundedBg(Color.parseColor("#1A202E"), 6, Color.parseColor("#2E384E"))
+        }
+        tabAniLibertyBtn.setTextColor(if (!kodikActive) Color.parseColor("#FFC7EA") else Color.parseColor("#A5B2C8"))
+
+        val qButtons = listOf(1080 to q1080Btn, 720 to q720Btn, 480 to q480Btn)
+        for ((q, btn) in qButtons) {
+            val active = alSelectedQuality == q
+            btn.background = if (active) {
+                roundedBg(Color.parseColor("#4276DA"), 5, Color.parseColor("#6D9DFF"))
+            } else {
+                roundedBg(Color.parseColor("#1A202E"), 5, Color.parseColor("#2E384E"))
+            }
+            btn.setTextColor(if (active) Color.WHITE else Color.parseColor("#A5B2C8"))
+        }
+    }
+
+    private fun updatePlayerUi() {
+        styleTabAndQualityButtons()
+        updateEpisodeButtonsSelection()
+
+        when (playerTab) {
+            PlayerTab.Kodik -> {
+                alControlsContainer.visibility = View.GONE
+                val shId = currentDetail?.effectiveShikimoriId()
+                if (shId == null) {
+                    currentBrowserUrl = null
+                    playerContainer.visibility = View.GONE
+                    playerStatusText.visibility = View.VISIBLE
+                    playerStatusText.text = if (isMetaFetching || alEpisodesLoading) {
+                        "Поиск плеера (Kodik / Shikimori)..."
+                    } else {
+                        "Плеер не найден (отсутствует shikimori_id)"
+                    }
+                } else {
+                    currentBrowserUrl = resolvedKodikUrl ?: "https://kodik.info/find-player?shikimoriID=$shId"
+                    if (kodikProbing) {
+                        playerContainer.visibility = View.GONE
+                        playerStatusText.visibility = View.VISIBLE
+                        playerStatusText.text = "Подключение к плееру Kodik..."
+                    } else if (resolvedKodikUrl != null) {
+                        val url = resolvedKodikUrl!!
+                        playerStatusText.visibility = View.GONE
+                        playerContainer.visibility = View.VISIBLE
+                        val key = "kodik:$url"
+                        if (loadedWebContentKey != key) {
+                            loadedWebContentKey = key
+                            detailWebView.onResume()
+                            detailWebView.loadUrl(url, mapOf("Referer" to "https://shikimori.one/"))
+                        }
+                    } else if (kodikError != null) {
+                        playerContainer.visibility = View.GONE
+                        playerStatusText.visibility = View.VISIBLE
+                        playerStatusText.text = if (alEpisodes.isNotEmpty()) {
+                            "$kodikError — переключитесь на AniLiberty (HLS) или откройте в браузере"
+                        } else {
+                            kodikError
+                        }
+                    } else {
+                        playerContainer.visibility = View.GONE
+                        playerStatusText.visibility = View.VISIBLE
+                        playerStatusText.text = "Подготовка плеера Kodik..."
+                    }
+                }
+            }
+            PlayerTab.AniLiberty -> {
+                val fallbackKodikUrl = resolvedKodikUrl ?: currentDetail?.effectiveShikimoriId()?.let {
+                    "https://kodik.info/find-player?shikimoriID=$it"
+                }
+                if (alEpisodesLoading) {
+                    alControlsContainer.visibility = View.GONE
+                    currentBrowserUrl = fallbackKodikUrl
+                    playerContainer.visibility = View.GONE
+                    playerStatusText.visibility = View.VISIBLE
+                    playerStatusText.text = "Загрузка серий AniLiberty..."
+                } else if (alEpisodesError != null) {
+                    alControlsContainer.visibility = View.GONE
+                    currentBrowserUrl = fallbackKodikUrl
+                    playerContainer.visibility = View.GONE
+                    playerStatusText.visibility = View.VISIBLE
+                    playerStatusText.text = alEpisodesError
+                } else if (alEpisodes.isNotEmpty()) {
+                    alControlsContainer.visibility = View.VISIBLE
+                    val idx = alSelectedEp.coerceIn(0, alEpisodes.size - 1)
+                    alSelectedEp = idx
+                    updateEpisodeButtonsSelection()
+                    val ep = alEpisodes[idx]
+                    val hlsUrl = when (alSelectedQuality) {
+                        1080 -> ep.hls1080 ?: ep.hls720 ?: ep.hls480
+                        720 -> ep.hls720 ?: ep.hls1080 ?: ep.hls480
+                        else -> ep.hls480 ?: ep.hls720 ?: ep.hls1080
+                    }
+                    if (!hlsUrl.isNullOrBlank()) {
+                        currentBrowserUrl = hlsUrl
+                        playerStatusText.visibility = View.GONE
+                        playerContainer.visibility = View.VISIBLE
+                        val key = "hls:$hlsUrl"
+                        if (loadedWebContentKey != key) {
+                            loadedWebContentKey = key
+                            detailWebView.onResume()
+                            detailWebView.loadDataWithBaseURL(
+                                "https://aniliberty.top/",
+                                buildHlsPlayerHtml(hlsUrl),
+                                "text/html",
+                                "UTF-8",
+                                null
+                            )
+                        }
+                    } else {
+                        currentBrowserUrl = fallbackKodikUrl
+                        playerContainer.visibility = View.GONE
+                        playerStatusText.visibility = View.VISIBLE
+                        playerStatusText.text = "Нет HLS-потока для выбранной серии"
+                    }
+                } else {
+                    alControlsContainer.visibility = View.GONE
+                    currentBrowserUrl = fallbackKodikUrl
+                    playerContainer.visibility = View.GONE
+                    playerStatusText.visibility = View.VISIBLE
+                    playerStatusText.text = "Серии AniLiberty не найдены"
+                }
+            }
+        }
+
+        playerOpenBrowserBtn.visibility = if (currentBrowserUrl != null) View.VISIBLE else View.GONE
+        playerFullscreenBtn.visibility = if (playerContainer.visibility == View.VISIBLE) View.VISIBLE else View.GONE
+    }
+
+    private fun buildHlsPlayerHtml(hlsUrl: String): String {
+        val escaped = hlsUrl
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "")
+            .replace("\r", "")
+        return """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #080A0F; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+  video { width: 100%; height: 100%; outline: none; background: #000; object-fit: contain; }
+</style>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+</head>
+<body>
+<video id="v" controls autoplay playsinline></video>
+<script>
+  const src = "$escaped";
+  const video = document.getElementById('v');
+  if (window.Hls && Hls.isSupported()) {
+    const hls = new Hls();
+    hls.loadSource(src);
+    hls.attachMedia(video);
+  } else {
+    video.src = src;
+  }
+  video.addEventListener('dblclick', () => {
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {});
+    } else {
+      (video.requestFullscreen || video.webkitRequestFullscreen)?.call(video)?.catch?.(() => {});
+    }
+  });
+</script>
+</body>
+</html>"""
     }
 
     private fun updateDetailActionButton() {
@@ -950,16 +1479,18 @@ class MainActivity : Activity() {
     }
 
     private fun closeDetail() {
-        customVideoView?.let { rootContainer.removeView(it) }
-        customVideoView = null
-        customViewCallback?.onCustomViewHidden()
-        customViewCallback = null
-        if (isPlayerExpanded) {
-            togglePlayerExpanded()
+        currentDetailToken++
+        if (customVideoView != null) {
+            hideCustomVideoView()
         }
+        if (isNativeFullscreen) {
+            exitNativePlayerFullscreen()
+        }
+        applyFullscreenSystemUi(false)
         detailWebView.loadUrl("about:blank")
         detailWebView.onPause()
-        currentPlayerUrl = null
+        loadedWebContentKey = null
+        currentBrowserUrl = null
         detailView.visibility = View.GONE
         homeView.visibility = View.VISIBLE
         currentDetail = null

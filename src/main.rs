@@ -115,6 +115,7 @@ struct AniLibertyApp {
     player_webview: Option<wry::WebView>,
     player_webview_failed: bool,
     is_player_fullscreen: bool,
+    last_webview_bounds: Option<(i32, i32, u32, u32)>,
     ipc_tx: Sender<String>,
     ipc_rx: Receiver<String>,
     player_tab: PlayerTab,
@@ -189,6 +190,7 @@ impl AniLibertyApp {
             player_webview: None,
             player_webview_failed: false,
             is_player_fullscreen: false,
+            last_webview_bounds: None,
             ipc_tx,
             ipc_rx,
             player_tab: PlayerTab::Kodik,
@@ -308,13 +310,16 @@ impl AniLibertyApp {
         }
 
         while let Ok(msg) = self.ipc_rx.try_recv() {
-            if msg == "toggle_fullscreen" {
-                self.is_player_fullscreen = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-            } else if msg == "exit_fullscreen" {
-                self.is_player_fullscreen = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            match msg.as_str() {
+                "enter_fullscreen" => self.set_player_fullscreen(ctx, true),
+                "exit_fullscreen" => self.set_player_fullscreen(ctx, false),
+                "toggle_fullscreen" => self.set_player_fullscreen(ctx, !self.is_player_fullscreen),
+                _ => {}
             }
+        }
+
+        if self.is_player_fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.set_player_fullscreen(ctx, false);
         }
 
         if let Some((_, until)) = &self.toast {
@@ -513,8 +518,26 @@ impl AniLibertyApp {
         });
     }
 
+    fn set_player_fullscreen(&mut self, ctx: &egui::Context, enabled: bool) {
+        if self.is_player_fullscreen != enabled {
+            self.is_player_fullscreen = enabled;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enabled));
+            self.last_webview_bounds = None;
+            ctx.request_repaint();
+        }
+        if let Some(wv) = &self.player_webview {
+            let flag = if enabled { "true" } else { "false" };
+            let _ = wv.evaluate_script(&format!("window.__lainyWinFullscreen = {flag};"));
+            if !enabled {
+                let _ = wv.evaluate_script(
+                    "if (document.fullscreenElement || document.webkitFullscreenElement) { (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {}); }",
+                );
+            }
+        }
+    }
+
     fn open_detail(&mut self, release: AnimeRelease) {
-        self.player_tab = if release.source == AnimeSource::AniLiberty {
+        self.player_tab = if release.source == AnimeSource::AniLiberty && release.id > 0 {
             PlayerTab::AniLiberty
         } else {
             PlayerTab::Kodik
@@ -527,14 +550,19 @@ impl AniLibertyApp {
         self.al_episodes_error = None;
         self.al_episodes_loading = false;
         self.al_selected_ep = 0;
+        self.last_webview_bounds = None;
         self.screen = Screen::Detail(release);
     }
 
-    fn close_detail(&mut self) {
+    fn close_detail(&mut self, ctx: &egui::Context) {
+        if self.is_player_fullscreen {
+            self.set_player_fullscreen(ctx, false);
+        }
         if let Some(wv) = &self.player_webview {
             let _ = wv.set_visible(false);
             let _ = wv.load_url("about:blank");
         }
+        self.last_webview_bounds = None;
         self.player_loaded_url = None;
         self.al_loaded_stream_key = None;
         self.screen = Screen::Home;
@@ -1312,6 +1340,7 @@ impl AniLibertyApp {
             None => None,
         };
 
+        let mut toggle_fullscreen_clicked = false;
         let total_avail_h = ui.available_height().max(420.0);
         let left_w = 260.0_f32;
 
@@ -1439,7 +1468,7 @@ impl AniLibertyApp {
                         );
                     }
 
-                    // 3. Version v1.1.0 pinned at the bottom-left corner
+                    // 3. Version v1.2.0 pinned at the bottom-left corner
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                         ui.label(
                             RichText::new(APP_VERSION)
@@ -1654,6 +1683,36 @@ impl AniLibertyApp {
                                 {
                                     open_in_browser(url);
                                 }
+                                ui.add_space(6.0);
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(if self.is_player_fullscreen {
+                                            "🗗"
+                                        } else {
+                                            "⛶"
+                                        })
+                                        .size(12.5)
+                                        .color(Color32::from_rgb(0, 229, 255)),
+                                    )
+                                    .fill(Color32::from_rgb(24, 34, 48))
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        Color32::from_rgb(44, 86, 112),
+                                    ))
+                                    .rounding(Rounding::same(6.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(if self.is_player_fullscreen {
+                                    "Свернуть плеер (Esc)"
+                                } else {
+                                    "На весь экран"
+                                })
+                                .clicked()
+                            {
+                                toggle_fullscreen_clicked = true;
                             }
                         });
                     });
@@ -1719,11 +1778,11 @@ impl AniLibertyApp {
 
                     ui.add_space(6.0);
 
-                    // Video player area: 16:9 aspect ratio, stretched to full width and limited by available height
-                    let player_w = ui.available_width().max(240.0);
-                    let player_h_by_width = (player_w * 9.0 / 16.0).round();
-                    let player_h = player_h_by_width.min(ui.available_height().max(180.0));
-                    let player_size = Vec2::new(player_w, player_h);
+                    // Video player area: 16:9 aspect ratio, full available width, limited by available height
+                    let player_width = ui.available_width().max(200.0);
+                    let avail_h = ui.available_height().max(120.0);
+                    let player_height = (player_width * 9.0 / 16.0).round().min(avail_h);
+                    let player_size = Vec2::new(player_width, player_height);
 
                     let frame_resp = egui::Frame::none()
                         .fill(Color32::from_rgb(8, 10, 15))
@@ -1883,7 +1942,7 @@ impl AniLibertyApp {
                         });
 
                     if let Some((_, content)) = &mut player_target {
-                        let rect = frame_resp.response.rect.shrink(2.0);
+                        let rect = frame_resp.response.rect.shrink(1.0);
                         let content_cloned = content.clone();
                         player_target = Some((rect, content_cloned));
                     }
@@ -1891,11 +1950,14 @@ impl AniLibertyApp {
             );
         });
 
+        if toggle_fullscreen_clicked {
+            self.set_player_fullscreen(ctx, !self.is_player_fullscreen);
+        }
         if toggle_clicked {
             self.toggle_watched(ctx, &release);
         }
         if go_back {
-            self.close_detail();
+            self.close_detail(ctx);
             return None;
         }
 
@@ -2067,6 +2129,29 @@ enum PlayerContent {
     HlsStream(String),
 }
 
+const SUBFRAME_FULLSCREEN_INIT_JS: &str = r#"(function() {
+  if (window.__lainyFsInit || window.top === window) return;
+  window.__lainyFsInit = true;
+  function notifyFs() {
+    var isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    try {
+      window.top.postMessage({ __lainyFs: isFs ? 'enter_fullscreen' : 'exit_fullscreen' }, '*');
+    } catch (_) {}
+  }
+  document.addEventListener('fullscreenchange', notifyFs, true);
+  document.addEventListener('webkitfullscreenchange', notifyFs, true);
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape') {
+      if (document.fullscreenElement || document.webkitFullscreenElement) {
+        (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(function() {});
+      }
+      try {
+        window.top.postMessage({ __lainyFs: 'exit_fullscreen' }, '*');
+      } catch (_) {}
+    }
+  }, true);
+})();"#;
+
 impl AniLibertyApp {
     fn sync_player_webview(
         &mut self,
@@ -2079,6 +2164,7 @@ impl AniLibertyApp {
             if let Some(wv) = &self.player_webview {
                 let _ = wv.set_visible(false);
             }
+            self.last_webview_bounds = None;
             return;
         }
 
@@ -2087,9 +2173,16 @@ impl AniLibertyApp {
         };
 
         if self.player_webview.is_none() && !self.player_webview_failed {
+            let ipc_tx = self.ipc_tx.clone();
+            let ctx_ipc = ctx.clone();
             match wry::WebViewBuilder::new()
                 .with_visible(false)
                 .with_background_color((8, 10, 15, 255))
+                .with_initialization_script_for_main_only(SUBFRAME_FULLSCREEN_INIT_JS, false)
+                .with_ipc_handler(move |req| {
+                    let _ = ipc_tx.send(req.into_body());
+                    ctx_ipc.request_repaint();
+                })
                 .build_as_child(frame)
             {
                 Ok(wv) => self.player_webview = Some(wv),
@@ -2106,25 +2199,26 @@ impl AniLibertyApp {
 
         let ppp = ctx.pixels_per_point();
 
-        // Use full screen rect if in fullscreen mode, otherwise use player rect
+        // Use 100% of window rect if in fullscreen mode, otherwise use player rect
         let display_rect = if self.is_player_fullscreen {
             ctx.screen_rect()
         } else {
             rect
         };
 
-        let _ = wv.set_bounds(wry::Rect {
-            position: wry::dpi::PhysicalPosition::new(
-                (display_rect.min.x * ppp).round() as i32,
-                (display_rect.min.y * ppp).round() as i32,
-            )
-            .into(),
-            size: wry::dpi::PhysicalSize::new(
-                (display_rect.width() * ppp).round().max(1.0) as u32,
-                (display_rect.height() * ppp).round().max(1.0) as u32,
-            )
-            .into(),
-        });
+        let bounds_tuple = (
+            (display_rect.min.x * ppp).round() as i32,
+            (display_rect.min.y * ppp).round() as i32,
+            (display_rect.width() * ppp).round().max(1.0) as u32,
+            (display_rect.height() * ppp).round().max(1.0) as u32,
+        );
+        if self.last_webview_bounds != Some(bounds_tuple) {
+            let _ = wv.set_bounds(wry::Rect {
+                position: wry::dpi::PhysicalPosition::new(bounds_tuple.0, bounds_tuple.1).into(),
+                size: wry::dpi::PhysicalSize::new(bounds_tuple.2, bounds_tuple.3).into(),
+            });
+            self.last_webview_bounds = Some(bounds_tuple);
+        }
 
         match content {
             PlayerContent::KodikEmbed(url) => {
@@ -2176,7 +2270,7 @@ fn apply_metadata_to_release(r: &mut AnimeRelease, meta: &FetchedMetadata) {
     {
         r.description = meta.description.clone();
     }
-    if r.shikimori_id.is_none() {
+    if r.shikimori_id.filter(|&id| id > 0).is_none() {
         r.shikimori_id = meta.shikimori_id;
     }
     if r.episodes_total.is_none() {
@@ -2225,7 +2319,7 @@ fn apply_metadata_to_watched(w: &mut WatchedEntry, meta: &FetchedMetadata) -> bo
         w.description = meta.description.clone();
         changed = true;
     }
-    if w.shikimori_id.is_none() && meta.shikimori_id.is_some() {
+    if w.shikimori_id.filter(|&id| id > 0).is_none() && meta.shikimori_id.is_some() {
         w.shikimori_id = meta.shikimori_id;
         changed = true;
     }
@@ -2276,19 +2370,26 @@ fn build_kodik_iframe_html(kodik_url: &str) -> String {
 <body>
 <iframe id="player" src="{escaped}" allowfullscreen allow="autoplay; fullscreen; encrypted-media" referrerpolicy="origin"></iframe>
 <script>
-  document.getElementById('player').addEventListener('fullscreenchange', () => {{
-    if (document.fullscreenElement) {{
-      window.ipc?.postMessage('toggle_fullscreen');
-    }} else {{
-      window.ipc?.postMessage('exit_fullscreen');
+  window.__lainyWinFullscreen = false;
+  function sendFsState() {{
+    const isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    window.ipc?.postMessage(isFs ? 'enter_fullscreen' : 'exit_fullscreen');
+  }}
+  document.addEventListener('fullscreenchange', sendFsState, true);
+  document.addEventListener('webkitfullscreenchange', sendFsState, true);
+  window.addEventListener('message', (e) => {{
+    if (e.data && typeof e.data.__lainyFs === 'string') {{
+      window.ipc?.postMessage(e.data.__lainyFs);
     }}
   }});
   document.addEventListener('keydown', (e) => {{
-    if (e.key === 'Escape' && document.fullscreenElement) {{
-      document.exitFullscreen?.().catch(() => {{}});
+    if (e.key === 'Escape') {{
+      if (document.fullscreenElement || document.webkitFullscreenElement) {{
+        (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {{}});
+      }}
       window.ipc?.postMessage('exit_fullscreen');
     }}
-  }});
+  }}, true);
 </script>
 </body>
 </html>"#
@@ -2303,17 +2404,30 @@ fn build_hls_player_html(hls_url: &str) -> String {
 <head>
 <meta charset="utf-8" />
 <style>
-  html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: #080a0f; overflow: hidden; display: flex; align-items: center; justify-content: center; }}
-  video {{ width: 100%; height: 100%; outline: none; background: #000; }}
+  html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: #080a0f; overflow: hidden; }}
+  .wrap {{ position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; background: #000; }}
+  video {{ width: 100%; height: 100%; outline: none; background: #000; object-fit: contain; }}
   video::-webkit-media-controls-fullscreen-button {{ display: block; }}
+  #fsBtn {{
+    position: absolute; top: 10px; right: 12px; z-index: 20;
+    background: rgba(16, 20, 30, 0.72); color: #00e5ff; border: 1px solid rgba(0, 229, 255, 0.45);
+    border-radius: 6px; padding: 4px 9px; font-size: 14px; cursor: pointer;
+    opacity: 0; transition: opacity 0.18s ease;
+  }}
+  .wrap:hover #fsBtn {{ opacity: 0.92; }}
 </style>
 <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
 </head>
 <body>
-<video id="v" controls autoplay playsinline></video>
+<div class="wrap">
+  <video id="v" controls autoplay playsinline></video>
+  <button id="fsBtn" type="button" title="Полный экран">⛶</button>
+</div>
 <script>
+  window.__lainyWinFullscreen = false;
   const src = "{escaped}";
   const video = document.getElementById('v');
+  const fsBtn = document.getElementById('fsBtn');
   if (window.Hls && Hls.isSupported()) {{
     const hls = new Hls();
     hls.loadSource(src);
@@ -2322,26 +2436,49 @@ fn build_hls_player_html(hls_url: &str) -> String {
     video.src = src;
   }}
 
-  video.addEventListener('fullscreenchange', () => {{
-    if (document.fullscreenElement) {{
-      window.ipc?.postMessage('toggle_fullscreen');
-    }} else {{
+  function handleDomFsChange() {{
+    const isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    window.ipc?.postMessage(isFs ? 'enter_fullscreen' : 'exit_fullscreen');
+  }}
+  document.addEventListener('fullscreenchange', handleDomFsChange, true);
+  document.addEventListener('webkitfullscreenchange', handleDomFsChange, true);
+
+  fsBtn.addEventListener('click', (e) => {{
+    e.stopPropagation();
+    if (document.fullscreenElement || document.webkitFullscreenElement) {{
+      (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {{}});
       window.ipc?.postMessage('exit_fullscreen');
+    }} else {{
+      window.ipc?.postMessage('toggle_fullscreen');
     }}
   }});
 
   video.addEventListener('dblclick', () => {{
-    if (!document.fullscreenElement) {{
-      video.requestFullscreen?.().catch(() => {{}});
+    if (document.fullscreenElement || document.webkitFullscreenElement) {{
+      (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {{}});
+      window.ipc?.postMessage('exit_fullscreen');
+    }} else if (window.__lainyWinFullscreen) {{
+      window.ipc?.postMessage('exit_fullscreen');
+    }} else {{
+      const req = video.requestFullscreen || video.webkitRequestFullscreen;
+      if (req) {{
+        Promise.resolve(req.call(video)).catch(() => {{
+          window.ipc?.postMessage('toggle_fullscreen');
+        }});
+      }} else {{
+        window.ipc?.postMessage('toggle_fullscreen');
+      }}
     }}
   }});
 
   document.addEventListener('keydown', (e) => {{
-    if (e.key === 'Escape' && document.fullscreenElement) {{
-      document.exitFullscreen?.().catch(() => {{}});
+    if (e.key === 'Escape') {{
+      if (document.fullscreenElement || document.webkitFullscreenElement) {{
+        (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {{}});
+      }}
       window.ipc?.postMessage('exit_fullscreen');
     }}
-  }});
+  }}, true);
 </script>
 </body>
 </html>"#
