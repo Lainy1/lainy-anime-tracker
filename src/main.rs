@@ -23,7 +23,7 @@ use firebase::AuthSession;
 use firebase_config::FirebaseConfig;
 use models::{AnimeEpisode, AnimeRelease, AnimeSource, WatchedEntry};
 
-const APP_VERSION: &str = "v1.1.0";
+const APP_VERSION: &str = "v1.2.0";
 
 enum Screen {
     Home,
@@ -114,6 +114,9 @@ struct AniLibertyApp {
     // Inline player (WebView2 via wry)
     player_webview: Option<wry::WebView>,
     player_webview_failed: bool,
+    is_player_fullscreen: bool,
+    ipc_tx: Sender<String>,
+    ipc_rx: Receiver<String>,
     player_tab: PlayerTab,
     player_loaded_url: Option<String>,
     kodik_probing_id: Option<u64>,
@@ -137,6 +140,7 @@ impl AniLibertyApp {
         let (detail_tx, detail_rx) = mpsc::channel();
         let (episodes_tx, episodes_rx) = mpsc::channel();
         let (kodik_tx, kodik_rx) = mpsc::channel();
+        let (ipc_tx, ipc_rx) = mpsc::channel();
         let (firebase_tx, firebase_rx) = mpsc::channel();
 
         let firebase_cfg = FirebaseConfig::load(&storage::data_dir());
@@ -184,6 +188,9 @@ impl AniLibertyApp {
             fetched_metadata: HashMap::new(),
             player_webview: None,
             player_webview_failed: false,
+            is_player_fullscreen: false,
+            ipc_tx,
+            ipc_rx,
             player_tab: PlayerTab::Kodik,
             player_loaded_url: None,
             kodik_probing_id: None,
@@ -297,6 +304,16 @@ impl AniLibertyApp {
             self.kodik_resolved_urls.insert(sh_id, res);
             if is_err && self.player_tab == PlayerTab::Kodik && !self.al_episodes.is_empty() {
                 self.player_tab = PlayerTab::AniLiberty;
+            }
+        }
+
+        while let Ok(msg) = self.ipc_rx.try_recv() {
+            if msg == "toggle_fullscreen" {
+                self.is_player_fullscreen = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            } else if msg == "exit_fullscreen" {
+                self.is_player_fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
         }
 
@@ -1287,8 +1304,13 @@ impl AniLibertyApp {
                 self.ensure_kodik_url(ctx, id);
             }
         }
-        let kodik_fallback_url =
-            sh_id.map(|id| format!("https://kodik.cc/find-player?shikimoriID={id}"));
+        let kodik_fallback_url = match sh_id {
+            Some(id) => match self.kodik_resolved_urls.get(&id) {
+                Some(Ok(u)) => Some(u.clone()),
+                _ => Some(format!("https://kodik.info/find-player?shikimoriID={id}")),
+            },
+            None => None,
+        };
 
         let total_avail_h = ui.available_height().max(420.0);
         let left_w = 260.0_f32;
@@ -1697,9 +1719,10 @@ impl AniLibertyApp {
 
                     ui.add_space(6.0);
 
-                    // Video player area: strictly 16:9 stretched to full right column width
+                    // Video player area: 16:9 aspect ratio, stretched to full width and limited by available height
                     let player_w = ui.available_width().max(240.0);
-                    let player_h = (player_w * 9.0 / 16.0).round();
+                    let player_h_by_width = (player_w * 9.0 / 16.0).round();
+                    let player_h = player_h_by_width.min(ui.available_height().max(180.0));
                     let player_size = Vec2::new(player_w, player_h);
 
                     let frame_resp = egui::Frame::none()
@@ -1737,17 +1760,29 @@ impl AniLibertyApp {
                                                     Some(Ok(url)) => {
                                                         player_target = Some((
                                                             ui.max_rect(),
-                                                            PlayerContent::Url(url.clone()),
+                                                            PlayerContent::KodikEmbed(url.clone()),
                                                         ));
                                                     }
-                                                    Some(Err(err)) => {
-                                                        ui.label(
-                                                            RichText::new(format!(
-                                                                "{err} Попробуйте вкладку AniLiberty или кнопку «В браузере»."
-                                                            ))
-                                                            .color(Color32::from_rgb(215, 165, 130))
-                                                            .size(13.0),
-                                                        );
+                                                    Some(Err(_)) => {
+                                                        ui.vertical_centered(|ui| {
+                                                            ui.label(
+                                                                RichText::new(
+                                                                    "Плеер Kodik временно недоступен в вашей сети — переключитесь на AniLiberty или откройте в браузере",
+                                                                )
+                                                                .color(Color32::from_rgb(215, 165, 130))
+                                                                .size(13.0),
+                                                            );
+                                                            if !self.al_episodes.is_empty() {
+                                                                ui.add_space(8.0);
+                                                                if ui
+                                                                    .button("Переключиться на AniLiberty")
+                                                                    .clicked()
+                                                                {
+                                                                    self.player_tab =
+                                                                        PlayerTab::AniLiberty;
+                                                                }
+                                                            }
+                                                        });
                                                     }
                                                     None => {
                                                         ui.horizontal(|ui| {
@@ -2028,7 +2063,7 @@ impl eframe::App for AniLibertyApp {
 
 #[derive(Clone)]
 enum PlayerContent {
-    Url(String),
+    KodikEmbed(String),
     HlsStream(String),
 }
 
@@ -2070,23 +2105,32 @@ impl AniLibertyApp {
         };
 
         let ppp = ctx.pixels_per_point();
+
+        // Use full screen rect if in fullscreen mode, otherwise use player rect
+        let display_rect = if self.is_player_fullscreen {
+            ctx.screen_rect()
+        } else {
+            rect
+        };
+
         let _ = wv.set_bounds(wry::Rect {
             position: wry::dpi::PhysicalPosition::new(
-                (rect.min.x * ppp).round() as i32,
-                (rect.min.y * ppp).round() as i32,
+                (display_rect.min.x * ppp).round() as i32,
+                (display_rect.min.y * ppp).round() as i32,
             )
             .into(),
             size: wry::dpi::PhysicalSize::new(
-                (rect.width() * ppp).round().max(1.0) as u32,
-                (rect.height() * ppp).round().max(1.0) as u32,
+                (display_rect.width() * ppp).round().max(1.0) as u32,
+                (display_rect.height() * ppp).round().max(1.0) as u32,
             )
             .into(),
         });
 
         match content {
-            PlayerContent::Url(url) => {
+            PlayerContent::KodikEmbed(url) => {
                 if self.player_loaded_url.as_deref() != Some(url.as_str()) {
-                    let _ = wv.load_url(&url);
+                    let html = build_kodik_iframe_html(&url);
+                    let _ = wv.load_html(&html);
                     self.player_loaded_url = Some(url);
                     self.al_loaded_stream_key = None;
                 }
@@ -2214,6 +2258,43 @@ fn open_in_browser(url: &str) {
         .spawn();
 }
 
+fn build_kodik_iframe_html(kodik_url: &str) -> String {
+    let escaped = kodik_url
+        .replace('&', "&amp;")
+        .replace('"', "&quot;");
+    format!(
+        r#"<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta name="referrer" content="origin" />
+<style>
+  html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: #080a0f; overflow: hidden; }}
+  iframe {{ width: 100%; height: 100%; border: 0; display: block; }}
+</style>
+</head>
+<body>
+<iframe id="player" src="{escaped}" allowfullscreen allow="autoplay; fullscreen; encrypted-media" referrerpolicy="origin"></iframe>
+<script>
+  document.getElementById('player').addEventListener('fullscreenchange', () => {{
+    if (document.fullscreenElement) {{
+      window.ipc?.postMessage('toggle_fullscreen');
+    }} else {{
+      window.ipc?.postMessage('exit_fullscreen');
+    }}
+  }});
+  document.addEventListener('keydown', (e) => {{
+    if (e.key === 'Escape' && document.fullscreenElement) {{
+      document.exitFullscreen?.().catch(() => {{}});
+      window.ipc?.postMessage('exit_fullscreen');
+    }}
+  }});
+</script>
+</body>
+</html>"#
+    )
+}
+
 fn build_hls_player_html(hls_url: &str) -> String {
     let escaped = hls_url.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
@@ -2224,6 +2305,7 @@ fn build_hls_player_html(hls_url: &str) -> String {
 <style>
   html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: #080a0f; overflow: hidden; display: flex; align-items: center; justify-content: center; }}
   video {{ width: 100%; height: 100%; outline: none; background: #000; }}
+  video::-webkit-media-controls-fullscreen-button {{ display: block; }}
 </style>
 <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
 </head>
@@ -2239,6 +2321,27 @@ fn build_hls_player_html(hls_url: &str) -> String {
   }} else if (video.canPlayType('application/vnd.apple.mpegurl')) {{
     video.src = src;
   }}
+
+  video.addEventListener('fullscreenchange', () => {{
+    if (document.fullscreenElement) {{
+      window.ipc?.postMessage('toggle_fullscreen');
+    }} else {{
+      window.ipc?.postMessage('exit_fullscreen');
+    }}
+  }});
+
+  video.addEventListener('dblclick', () => {{
+    if (!document.fullscreenElement) {{
+      video.requestFullscreen?.().catch(() => {{}});
+    }}
+  }});
+
+  document.addEventListener('keydown', (e) => {{
+    if (e.key === 'Escape' && document.fullscreenElement) {{
+      document.exitFullscreen?.().catch(() => {{}});
+      window.ipc?.postMessage('exit_fullscreen');
+    }}
+  }});
 </script>
 </body>
 </html>"#

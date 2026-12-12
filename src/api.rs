@@ -11,7 +11,7 @@ use crate::models::{
     ShikimoriImage, BASE_URL, SHIKIMORI_BASE_URL,
 };
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.1.0";
+const USER_AGENT: &str = "LainyAnimeTracker/1.2.0";
 
 #[derive(Debug, Clone)]
 pub struct FetchedMetadata {
@@ -442,8 +442,11 @@ pub fn probe_kodik_player_url(shikimori_id: u64) -> Result<String, String> {
         .build();
 
     let candidates = [
-        format!("https://kodik.cc/find-player?shikimoriID={shikimori_id}"),
         format!("https://kodik.info/find-player?shikimoriID={shikimori_id}"),
+        format!("https://kodik.biz/find-player?shikimoriID={shikimori_id}"),
+        format!("https://kodikplayer.com/find-player?shikimoriID={shikimori_id}"),
+        format!("https://aniqit.com/find-player?shikimoriID={shikimori_id}"),
+        format!("https://kodik.cc/find-player?shikimoriID={shikimori_id}"),
     ];
 
     for url in candidates {
@@ -452,13 +455,13 @@ pub fn probe_kodik_player_url(shikimori_id: u64) -> Result<String, String> {
             .set("Referer", "https://shikimori.one/")
             .call()
         {
-            if resp.status() < 400 {
+            if resp.status() == 200 {
                 return Ok(url);
             }
         }
     }
 
-    Err("Плеер Kodik не ответил за 3 сек.".to_string())
+    Err("Плеер Kodik временно недоступен в вашей сети".to_string())
 }
 
 pub fn download_image(url: &str) -> Result<ColorImage, String> {
