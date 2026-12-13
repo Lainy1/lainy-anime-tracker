@@ -8,16 +8,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{
     normalize_shikimori_url_with_base, AnimeEpisode, AnimeName, AnimeRelease, AnimeSource,
-    Poster, ReleaseType, ShikimoriAnime, ShikimoriImage, WatchedEntry, BASE_URL,
-    SHIKIMORI_BASE_URL, SHIKIMORI_FALLBACK_URL,
+    CalendarAnimeItem, Poster, RelatedAnime, ReleaseType, ShikimoriAnime, ShikimoriImage,
+    WatchedEntry, BASE_URL, SHIKIMORI_BASE_URL, SHIKIMORI_FALLBACK_URL, STATUS_DROPPED,
+    STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.5.0";
+const USER_AGENT: &str = "LainyAnimeTracker/1.6.0";
 const KODIK_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone)]
 pub struct FetchedMetadata {
     pub shikimori_id: Option<u64>,
+    pub title: Option<String>,
+    pub english_title: Option<String>,
     pub poster_url: Option<String>,
     pub thumb_url: Option<String>,
     pub description: Option<String>,
@@ -57,6 +60,8 @@ struct ShikimoriDetail {
     name: Option<String>,
     #[serde(default)]
     russian: Option<String>,
+    #[serde(default)]
+    english: Vec<Option<String>>,
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
@@ -129,23 +134,26 @@ fn get_json_text(url: &str) -> Result<String, String> {
 }
 
 fn get_json_text_strict_200(url: &str) -> Result<String, String> {
-    let resp = agent()
+    match agent()
         .get(url)
         .set("User-Agent", USER_AGENT)
         .set("Accept", "application/json")
         .call()
-        .map_err(|e| format!("Ошибка сети: {e}"))?;
-
-    if resp.status() != 200 {
-        return Err(format!("HTTP {}", resp.status()));
+    {
+        Ok(resp) => {
+            if resp.status() != 200 {
+                return Err(format!("HTTP {}", resp.status()));
+            }
+            let mut body = String::new();
+            resp.into_reader()
+                .take(8 * 1024 * 1024)
+                .read_to_string(&mut body)
+                .map_err(|e| format!("Ошибка чтения ответа: {e}"))?;
+            Ok(body)
+        }
+        Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
+        Err(ureq::Error::Transport(t)) => Err(format!("Ошибка сети: {t}")),
     }
-
-    let mut body = String::new();
-    resp.into_reader()
-        .take(4 * 1024 * 1024)
-        .read_to_string(&mut body)
-        .map_err(|e| format!("Ошибка чтения ответа: {e}"))?;
-    Ok(body)
 }
 
 fn get_shikimori_json(path_and_query: &str) -> Result<(String, String), String> {
@@ -342,14 +350,126 @@ pub fn normalize_title_for_match(title: &str) -> String {
         .join(" ")
 }
 
-pub fn score_title_match(query: &str, candidate: &str) -> u32 {
+const GENERIC_WORDS: &[&str] = &[
+    "волшебник",
+    "маг",
+    "мастер",
+    "герой",
+    "рыцарь",
+    "король",
+    "принц",
+    "мир",
+    "жизнь",
+    "история",
+    "легенда",
+    "хроники",
+    "школа",
+    "академия",
+    "девушка",
+    "любовь",
+    "перерождение",
+    "из",
+    "в",
+    "на",
+    "по",
+    "со",
+    "не",
+    "и",
+    "о",
+    "с",
+    "к",
+    "у",
+    "а",
+    "но",
+    "как",
+    "что",
+    "это",
+    "мой",
+    "моя",
+    "мое",
+    "мной",
+    "другой",
+    "другого",
+    "мира",
+    "the",
+    "of",
+    "in",
+    "to",
+    "a",
+    "no",
+    "wa",
+    "wo",
+    "ga",
+    "ni",
+];
+
+fn is_generic_word(w: &str) -> bool {
+    w.chars().count() <= 2 || GENERIC_WORDS.contains(&w)
+}
+
+pub fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.is_empty() {
+        return b_chars.len();
+    }
+    if b_chars.is_empty() {
+        return a_chars.len();
+    }
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, &ca) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+pub fn levenshtein_similarity(a: &str, b: &str) -> f64 {
+    let max_len = a.chars().count().max(b.chars().count());
+    if max_len == 0 {
+        return 1.0;
+    }
+    let dist = levenshtein_distance(a, b);
+    1.0 - (dist as f64 / max_len as f64)
+}
+
+fn year_bonus(expected_year: Option<u32>, candidate_year: Option<u32>) -> i32 {
+    match (expected_year, candidate_year) {
+        (Some(ey), Some(cy)) if ey > 1900 && cy > 1900 => {
+            let diff = ey.abs_diff(cy);
+            if diff == 0 {
+                80
+            } else if diff == 1 {
+                25
+            } else if diff >= 3 {
+                -60
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+pub fn score_title_match_with_year(
+    query: &str,
+    candidate: &str,
+    expected_year: Option<u32>,
+    candidate_year: Option<u32>,
+) -> u32 {
     let q = normalize_title_for_match(query);
     let c = normalize_title_for_match(candidate);
     if q.is_empty() || c.is_empty() {
         return 0;
     }
+    let y_bonus = year_bonus(expected_year, candidate_year);
     if c == q {
-        return 1000;
+        return (1000 + y_bonus).max(0) as u32;
     }
 
     let q_tokens: HashSet<&str> = q.split_whitespace().collect();
@@ -358,38 +478,107 @@ pub fn score_title_match(query: &str, candidate: &str) -> u32 {
         return 0;
     }
 
+    let common = q_tokens.intersection(&c_tokens).count();
+    let shared_meaningful = q_tokens
+        .intersection(&c_tokens)
+        .filter(|&&tok| !is_generic_word(tok))
+        .count();
+    let lev_sim = levenshtein_similarity(&q, &c);
+
     let q_chars = q.chars().count();
     let c_chars = c.chars().count();
-    if c.starts_with(&format!("{q} ")) {
-        return 850 - c_chars.saturating_sub(q_chars).min(150) as u32;
+
+    if c.starts_with(&format!("{q} ")) && (q_tokens.len() >= 2 || shared_meaningful >= 1) {
+        let base = 850i32 - c_chars.saturating_sub(q_chars).min(150) as i32;
+        return (base + y_bonus).max(0) as u32;
     }
     if q.starts_with(&format!("{c} ")) && c_tokens.len() * 2 >= q_tokens.len() {
-        return 800 - q_chars.saturating_sub(c_chars).min(150) as u32;
+        let base = 800i32 - q_chars.saturating_sub(c_chars).min(150) as i32;
+        return (base + y_bonus).max(0) as u32;
     }
 
-    let common = q_tokens.intersection(&c_tokens).count();
-    if common == 0 {
+    // Reject single generic-word false positives ("Волшебник-воин Орфен" vs "Волшебник ледяного клинка...")
+    if q_tokens.len() >= 2 && c_tokens.len() >= 2 {
+        if (common <= 1 && lev_sim < 0.72)
+            || (shared_meaningful == 0 && lev_sim < 0.75)
+        {
+            return 0;
+        }
+    } else if common == 0 && lev_sim < 0.78 {
         return 0;
     }
+
     let union = q_tokens.union(&c_tokens).count();
     let jaccard = common as f64 / union as f64;
     let coverage = common as f64 / q_tokens.len() as f64;
-    if jaccard >= 0.5 || (coverage >= 0.75 && common >= 2) {
-        300 + (jaccard * 400.0) as u32 + (coverage * 100.0) as u32
+
+    if (jaccard >= 0.45 && common >= 2)
+        || (coverage >= 0.70 && common >= 2 && shared_meaningful >= 1)
+        || (lev_sim >= 0.78 && (common >= 2 || q_tokens.len() == 1))
+    {
+        let combined = (jaccard * 0.45) + (coverage * 0.25) + (lev_sim * 0.30);
+        let base = 300 + (combined * 520.0) as i32;
+        (base + y_bonus).max(0) as u32
     } else {
         0
     }
 }
 
-fn best_score_for_candidate(query: &str, russian: Option<&str>, english: Option<&str>) -> u32 {
-    let s1 = russian.map(|r| score_title_match(query, r)).unwrap_or(0);
-    let s2 = english.map(|e| score_title_match(query, e)).unwrap_or(0);
-    s1.max(s2)
+pub fn score_title_match(query: &str, candidate: &str) -> u32 {
+    score_title_match_with_year(query, candidate, None, None)
 }
 
-fn query_shikimori_and_pick_best(search_query: &str, score_against: &str) -> Option<u64> {
+fn best_score_for_candidate_with_year(
+    query: &str,
+    russian: Option<&str>,
+    name: Option<&str>,
+    english: &[String],
+    expected_year: Option<u32>,
+    candidate_year: Option<u32>,
+) -> u32 {
+    let mut best = russian
+        .map(|r| score_title_match_with_year(query, r, expected_year, candidate_year))
+        .unwrap_or(0);
+    if let Some(n) = name {
+        best = best.max(score_title_match_with_year(
+            query,
+            n,
+            expected_year,
+            candidate_year,
+        ));
+    }
+    for e in english {
+        best = best.max(score_title_match_with_year(
+            query,
+            e,
+            expected_year,
+            candidate_year,
+        ));
+    }
+    best
+}
+
+fn extract_key_words(title: &str) -> Option<String> {
+    let norm = normalize_title_for_match(title);
+    let mut words: Vec<&str> = norm
+        .split_whitespace()
+        .filter(|w| !is_generic_word(w) && w.chars().count() >= 4)
+        .collect();
+    if words.len() < 2 {
+        return None;
+    }
+    words.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+    words.truncate(3);
+    Some(words.join(" "))
+}
+
+fn query_shikimori_and_pick_best(
+    search_query: &str,
+    score_against: &str,
+    expected_year: Option<u32>,
+) -> Option<u64> {
     let encoded = percent_encode(search_query);
-    let (body, _) = get_shikimori_json(&format!("/api/animes?search={encoded}&limit=5")).ok()?;
+    let (body, _) = get_shikimori_json(&format!("/api/animes?search={encoded}&limit=15")).ok()?;
     let items = serde_json::from_str::<Vec<ShikimoriAnime>>(&body).ok()?;
     let mut best: Option<(u64, u32)> = None;
     for s in items {
@@ -397,30 +586,53 @@ fn query_shikimori_and_pick_best(search_query: &str, score_against: &str) -> Opt
             continue;
         }
         let russian = s.russian.as_deref().map(str::trim).filter(|v| !v.is_empty());
-        let score = best_score_for_candidate(score_against, russian, Some(&s.name));
-        if score >= 450 && best.map(|(_, b)| score > b).unwrap_or(true) {
+        let cand_year = s
+            .aired_on
+            .as_deref()
+            .and_then(|d| d.get(0..4))
+            .and_then(|y| y.parse::<u32>().ok());
+        let score = best_score_for_candidate_with_year(
+            score_against,
+            russian,
+            Some(&s.name),
+            &s.english,
+            expected_year,
+            cand_year,
+        );
+        if score >= 480 && best.map(|(_, b)| score > b).unwrap_or(true) {
             best = Some((s.id, score));
         }
     }
     best.map(|(id, _)| id)
 }
 
-fn find_shikimori_id_by_query(query: &str) -> Option<u64> {
+fn find_shikimori_id_by_query(query: &str, expected_year: Option<u32>) -> Option<u64> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(id) = query_shikimori_and_pick_best(trimmed, trimmed) {
+    if let Some(id) = query_shikimori_and_pick_best(trimmed, trimmed, expected_year) {
         return Some(id);
     }
     let cleaned = normalize_title_for_match(trimmed);
     if !cleaned.is_empty() && cleaned != trimmed {
-        return query_shikimori_and_pick_best(&cleaned, trimmed);
+        if let Some(id) = query_shikimori_and_pick_best(&cleaned, trimmed, expected_year) {
+            return Some(id);
+        }
+    }
+    if let Some(kw) = extract_key_words(trimmed) {
+        if let Some(id) = query_shikimori_and_pick_best(&kw, trimmed, expected_year) {
+            return Some(id);
+        }
     }
     None
 }
 
-fn find_best_aniliberty_match(title: &str, english_title: Option<&str>) -> Option<AnimeRelease> {
+fn find_best_aniliberty_match(
+    title: &str,
+    english_title: Option<&str>,
+    expected_year: Option<u32>,
+) -> Option<AnimeRelease> {
     for q in [Some(title), english_title].into_iter().flatten() {
         let trimmed = q.trim();
         if trimmed.is_empty() {
@@ -432,10 +644,14 @@ fn find_best_aniliberty_match(title: &str, english_title: Option<&str>) -> Optio
                 if item.id == 0 {
                     continue;
                 }
-                let score = best_score_for_candidate(
+                let alt: Vec<String> = item.name.alternative.iter().cloned().collect();
+                let score = best_score_for_candidate_with_year(
                     trimmed,
                     Some(&item.name.main),
                     item.name.english.as_deref(),
+                    &alt,
+                    expected_year,
+                    item.year,
                 );
                 if score >= 500 && best.as_ref().map(|(_, b)| score > *b).unwrap_or(true) {
                     best = Some((item, score));
@@ -610,9 +826,31 @@ pub fn fetch_shikimori_details(id: u64) -> Result<FetchedMetadata, String> {
         })
         .collect();
     let (trailer_url, trailer_watch_url) = pick_best_trailer(&detail.videos);
+    let title = detail
+        .russian
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            detail
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let english_title = detail
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     Ok(FetchedMetadata {
         shikimori_id: Some(id),
+        title,
+        english_title,
         poster_url,
         thumb_url,
         description,
@@ -633,13 +871,14 @@ pub fn fetch_anime_metadata(
     source: AnimeSource,
     id: u64,
     existing_shikimori_id: Option<u64>,
+    expected_year: Option<u32>,
 ) -> Result<FetchedMetadata, String> {
     let franchise_base = crate::storage::extract_franchise_name(title);
     let franchise_alt = (!franchise_base.is_empty()
         && !franchise_base.eq_ignore_ascii_case(title.trim()))
     .then_some(franchise_base.as_str());
 
-    let target_sh_id = existing_shikimori_id
+    let mut target_sh_id = existing_shikimori_id
         .filter(|&v| v > 0)
         .or_else(|| {
             if source == AnimeSource::Shikimori && id > 0 {
@@ -648,9 +887,20 @@ pub fn fetch_anime_metadata(
                 None
             }
         })
-        .or_else(|| find_shikimori_id_by_query(title))
-        .or_else(|| english_title.and_then(find_shikimori_id_by_query))
-        .or_else(|| franchise_alt.and_then(find_shikimori_id_by_query));
+        .or_else(|| find_shikimori_id_by_query(title, expected_year))
+        .or_else(|| english_title.and_then(|q| find_shikimori_id_by_query(q, expected_year)))
+        .or_else(|| franchise_alt.and_then(|q| find_shikimori_id_by_query(q, expected_year)));
+
+    let best_al = find_best_aniliberty_match(title, english_title, expected_year);
+    if target_sh_id.is_none() {
+        if let Some(ref al) = best_al {
+            if let Some(al_sh_id) = al.effective_shikimori_id() {
+                target_sh_id = Some(al_sh_id);
+            } else if let Some(ref al_eng) = al.name.english {
+                target_sh_id = find_shikimori_id_by_query(al_eng, expected_year.or(al.year));
+            }
+        }
+    }
 
     if let Some(sh_id) = target_sh_id {
         if let Ok(meta) = fetch_shikimori_details(sh_id) {
@@ -658,9 +908,11 @@ pub fn fetch_anime_metadata(
         }
     }
 
-    if let Some(best) = find_best_aniliberty_match(title, english_title) {
+    if let Some(best) = best_al {
         return Ok(FetchedMetadata {
-            shikimori_id: None,
+            shikimori_id: best.effective_shikimori_id(),
+            title: Some(best.display_title().to_string()),
+            english_title: best.name.english.clone(),
             poster_url: best.poster_full_url(),
             thumb_url: best.poster_thumb_url(),
             description: best
@@ -691,7 +943,7 @@ pub fn fetch_aniliberty_episodes(
     let al_id = if source == AnimeSource::AniLiberty && id > 0 {
         id
     } else {
-        find_best_aniliberty_match(title, english_title)
+        find_best_aniliberty_match(title, english_title, None)
             .map(|r| r.id)
             .ok_or_else(|| "Релиз не найден на AniLiberty".to_string())?
     };
@@ -782,6 +1034,10 @@ pub fn is_kodik_blocked_html(html: &str) -> bool {
     let lower = html.to_lowercase();
     if lower.contains("error code:")
         || lower.contains("видео недоступно")
+        || lower.contains("видео запрещено к просмотру")
+        || lower.contains("запрещено к просмотру в вашей стране")
+        || lower.contains("запрещено к просмотру в данной стране")
+        || lower.contains("запрещено к просмотру")
         || lower.contains("недоступно в вашей стране")
         || lower.contains("доступ ограничен")
         || lower.contains("video not found")
@@ -794,6 +1050,9 @@ pub fn is_kodik_blocked_html(html: &str) -> bool {
         && !lower.contains("translations-box")
         && !lower.contains("serial-translations-box")
         && !lower.contains("movie-translations-box")
+        && !lower.contains("videoinfo")
+        && !lower.contains("/serial/")
+        && !lower.contains("/video/")
 }
 
 fn decode_html_entities(s: &str) -> String {
@@ -894,19 +1153,23 @@ pub fn parse_kodik_translations_html(html: &str, host_origin: &str) -> (Vec<Kodi
         }
     }
 
-    let (block_opt, default_is_movie) =
-        if let Some(b) = extract_select_block(html, "serial-translations-box") {
-            (Some(b), false)
-        } else if let Some(b) = extract_select_block(html, "movie-translations-box") {
-            (Some(b), true)
-        } else {
-            (None, false)
-        };
+    let mut blocks: Vec<(&str, bool)> = Vec::new();
+    if let Some(b) = extract_select_block(html, "serial-translations-box") {
+        blocks.push((b, false));
+    }
+    if let Some(b) = extract_select_block(html, "movie-translations-box") {
+        blocks.push((b, true));
+    }
+    if blocks.is_empty() {
+        if let Some(b) = extract_select_block(html, "translations-box") {
+            blocks.push((b, false));
+        }
+    }
 
     let mut translations = Vec::new();
     let mut seen_keys = HashSet::new();
 
-    if let Some(block) = block_opt {
+    for (block, default_is_movie) in blocks {
         let lower_block = block.to_lowercase();
         let mut idx = 0usize;
         while let Some(pos) = lower_block[idx..].find("<option") {
@@ -924,9 +1187,11 @@ pub fn parse_kodik_translations_html(html: &str, host_origin: &str) -> (Vec<Kodi
             idx = (close_opt + "</option>".len()).min(block.len());
 
             let media_id = extract_attr(tag, "data-media-id")
+                .or_else(|| extract_attr(tag, "data-id"))
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             let media_hash = extract_attr(tag, "data-media-hash")
+                .or_else(|| extract_attr(tag, "data-hash"))
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             let (Some(mid), Some(mhash)) = (media_id, media_hash) else {
@@ -985,20 +1250,41 @@ pub fn parse_kodik_translations_html(html: &str, host_origin: &str) -> (Vec<Kodi
 
 fn extract_first_iframe_src(html: &str) -> Option<String> {
     let lower = html.to_lowercase();
-    let pos = lower.find("<iframe")?;
-    let end = html[pos..].find('>')?;
-    let tag = &html[pos..pos + end + 1];
-    let src = extract_attr(tag, "src")?.trim().to_string();
-    if src.is_empty() {
-        return None;
+    let mut offset = 0usize;
+    let mut first_valid: Option<String> = None;
+    while let Some(pos) = lower[offset..].find("<iframe") {
+        let abs = offset + pos;
+        let Some(end) = html[abs..].find('>') else {
+            break;
+        };
+        let tag = &html[abs..abs + end + 1];
+        offset = abs + end + 1;
+        if let Some(raw_src) = extract_attr(tag, "src") {
+            let src = raw_src.trim();
+            let normalized = if src.starts_with("//") {
+                Some(format!("https:{src}"))
+            } else if src.starts_with("http://") || src.starts_with("https://") {
+                Some(src.to_string())
+            } else {
+                None
+            };
+            if let Some(url) = normalized {
+                let u_low = url.to_lowercase();
+                if u_low.contains("kodik")
+                    || u_low.contains("aniqit")
+                    || u_low.contains("/serial/")
+                    || u_low.contains("/video/")
+                    || u_low.contains("/seria/")
+                {
+                    return Some(url);
+                }
+                if first_valid.is_none() {
+                    first_valid = Some(url);
+                }
+            }
+        }
     }
-    if src.starts_with("//") {
-        Some(format!("https:{src}"))
-    } else if src.starts_with("http://") || src.starts_with("https://") {
-        Some(src)
-    } else {
-        None
-    }
+    first_valid
 }
 
 fn origin_from_url(url: &str) -> String {
@@ -1041,7 +1327,11 @@ pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
         format!("https://kodikplayer.com/find-player?shikimoriID={shikimori_id}"),
         format!("https://aniqit.com/find-player?shikimoriID={shikimori_id}"),
         format!("https://kodik.cc/find-player?shikimoriID={shikimori_id}"),
+        format!("https://kodik.info/find-player?shikimori_id={shikimori_id}"),
+        format!("https://kodik.biz/find-player?shikimori_id={shikimori_id}"),
     ];
+
+    let mut fallback_catalog: Option<KodikCatalog> = None;
 
     for url in candidates {
         let Ok((final_url, html)) = fetch_kodik_html(&probe_agent, &url) else {
@@ -1050,30 +1340,41 @@ pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
 
         let origin = origin_from_url(&final_url);
         let (mut translations, _) = parse_kodik_translations_html(&html, &origin);
+        if !translations.is_empty() && !is_kodik_blocked_html(&html) {
+            return Ok(KodikCatalog {
+                browser_url: url,
+                translations,
+            });
+        }
 
         if translations.is_empty() {
             if let Some(iframe_src) = extract_first_iframe_src(&html) {
                 if let Ok((iframe_final_url, iframe_html)) = fetch_kodik_html(&probe_agent, &iframe_src) {
-                    if is_kodik_blocked_html(&iframe_html) {
+                    if !is_kodik_blocked_html(&iframe_html) {
+                        let iframe_origin = origin_from_url(&iframe_final_url);
+                        let (parsed_inner, _) =
+                            parse_kodik_translations_html(&iframe_html, &iframe_origin);
+                        if !parsed_inner.is_empty() {
+                            return Ok(KodikCatalog {
+                                browser_url: url,
+                                translations: parsed_inner,
+                            });
+                        }
+                        if fallback_catalog.is_none() {
+                            fallback_catalog = Some(KodikCatalog {
+                                browser_url: url.clone(),
+                                translations: vec![KodikTranslation {
+                                    title: "Kodik (Все озвучки)".to_string(),
+                                    embed_url: iframe_final_url,
+                                    episodes_count: 0,
+                                    is_subtitles: false,
+                                    is_movie: false,
+                                    is_fallback_find_player: true,
+                                }],
+                            });
+                        }
                         continue;
                     }
-                    let iframe_origin = origin_from_url(&iframe_final_url);
-                    let (parsed_inner, _) = parse_kodik_translations_html(&iframe_html, &iframe_origin);
-                    translations = parsed_inner;
-                    if translations.is_empty() {
-                        translations.push(KodikTranslation {
-                            title: "Kodik (Все озвучки)".to_string(),
-                            embed_url: iframe_final_url,
-                            episodes_count: 0,
-                            is_subtitles: false,
-                            is_movie: false,
-                            is_fallback_find_player: true,
-                        });
-                    }
-                    return Ok(KodikCatalog {
-                        browser_url: url,
-                        translations,
-                    });
                 }
             }
         }
@@ -1082,7 +1383,7 @@ pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
             continue;
         }
 
-        if translations.is_empty() {
+        if translations.is_empty() && fallback_catalog.is_none() {
             translations.push(KodikTranslation {
                 title: "Kodik (Все озвучки)".to_string(),
                 embed_url: url.clone(),
@@ -1091,15 +1392,16 @@ pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
                 is_movie: false,
                 is_fallback_find_player: true,
             });
+            fallback_catalog = Some(KodikCatalog {
+                browser_url: url,
+                translations,
+            });
         }
-
-        return Ok(KodikCatalog {
-            browser_url: url,
-            translations,
-        });
     }
 
-    Err("Плеер Kodik недоступен в вашей сети или заблокирован в регионе".to_string())
+    fallback_catalog.ok_or_else(|| {
+        "Плеер Kodik недоступен в вашей сети или заблокирован в регионе".to_string()
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1270,10 +1572,7 @@ pub fn fetch_release_by_direct_lookup(lookup: &DirectLookup) -> Result<AnimeRele
                 }
             }
             let query = key.replace('-', " ");
-            let items = search_aniliberty(&percent_encode(&query))?;
-            items
-                .into_iter()
-                .next()
+            find_best_aniliberty_match(&query, None, None)
                 .ok_or_else(|| "Релиз по ссылке AniLiberty не найден".to_string())
         }
     }
@@ -1297,12 +1596,12 @@ pub fn fetch_released_episodes_count(entry: &WatchedEntry) -> Option<(u32, Optio
         .shikimori_id
         .filter(|&id| id > 0)
         .or_else(|| (entry.source == AnimeSource::Shikimori && entry.id > 0).then_some(entry.id))
-        .or_else(|| find_shikimori_id_by_query(&entry.title))
+        .or_else(|| find_shikimori_id_by_query(&entry.title, entry.year))
         .or_else(|| {
             entry
                 .english_title
                 .as_deref()
-                .and_then(find_shikimori_id_by_query)
+                .and_then(|q| find_shikimori_id_by_query(q, entry.year))
         })?;
 
     let (body, _) = get_shikimori_json(&format!("/api/animes/{sh_id}")).ok()?;
@@ -1409,7 +1708,23 @@ pub fn check_github_update(
     })
 }
 
-pub fn download_image(url: &str) -> Result<ColorImage, String> {
+pub fn download_image_cached(
+    url: &str,
+    shikimori_id: Option<u64>,
+    is_thumb: bool,
+    force_network: bool,
+) -> Result<ColorImage, String> {
+    let cache_path = crate::storage::cover_cache_path(url, shikimori_id, is_thumb);
+    if !force_network && cache_path.is_file() {
+        if let Ok(bytes) = std::fs::read(&cache_path) {
+            if let Ok(dyn_img) = image::load_from_memory(&bytes) {
+                let rgba = dyn_img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                return Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
+            }
+        }
+    }
+
     let mut candidates = vec![url.to_string()];
     if url.contains("shikimori.one") {
         candidates.push(
@@ -1434,6 +1749,7 @@ pub fn download_image(url: &str) -> Result<ColorImage, String> {
                 }
                 match image::load_from_memory(&bytes) {
                     Ok(dyn_img) => {
+                        let _ = std::fs::write(&cache_path, &bytes);
                         let rgba = dyn_img.to_rgba8();
                         let size = [rgba.width() as usize, rgba.height() as usize];
                         return Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
@@ -1449,6 +1765,344 @@ pub fn download_image(url: &str) -> Result<ColorImage, String> {
         }
     }
     Err(last_err)
+}
+
+pub fn download_image(url: &str) -> Result<ColorImage, String> {
+    download_image_cached(url, None, false, false)
+}
+
+#[derive(Deserialize)]
+struct ShikimoriUserRate {
+    #[serde(default)]
+    score: u32,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    episodes: u32,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    anime: Option<ShikimoriAnime>,
+}
+
+fn clean_shikimori_nickname(input: &str) -> String {
+    let trimmed = input.trim().trim_end_matches('/');
+    if let Some(pos) = trimmed.to_lowercase().find("shikimori.") {
+        let after = &trimmed[pos..];
+        if let Some(slash) = after.find('/') {
+            let tail = &after[slash + 1..];
+            let seg = tail.split(['/', '?', '#']).next().unwrap_or("").trim();
+            if !seg.is_empty() {
+                return seg.to_string();
+            }
+        }
+    }
+    trimmed.trim_start_matches('@').to_string()
+}
+
+fn map_shikimori_rate_status(status: &str) -> &'static str {
+    match status.trim().to_lowercase().as_str() {
+        "watching" | "rewatching" => STATUS_WATCHING,
+        "planned" => STATUS_PLANNED,
+        "completed" => STATUS_WATCHED,
+        "on_hold" | "dropped" => STATUS_DROPPED,
+        _ => STATUS_WATCHED,
+    }
+}
+
+pub fn fetch_shikimori_user_list(nickname: &str) -> Result<Vec<WatchedEntry>, String> {
+    let nick = clean_shikimori_nickname(nickname);
+    if nick.is_empty() {
+        return Err("Введите никнейм пользователя Shikimori".to_string());
+    }
+    let encoded = percent_encode(&nick);
+    let path = format!("/api/users/{encoded}/anime_rates?limit=5000");
+    let (body, base) = get_shikimori_json(&path).map_err(|e| {
+        if e.contains("404") {
+            "Пользователь с таким ником не найден на Shikimori".to_string()
+        } else if e.contains("403") || e.contains("422") {
+            "Список пользователя скрыт настройками приватности на Shikimori".to_string()
+        } else {
+            format!("Ошибка загрузки списка Shikimori: {e}")
+        }
+    })?;
+
+    let rates = serde_json::from_str::<Vec<ShikimoriUserRate>>(&body)
+        .map_err(|e| format!("Ошибка разбора списка Shikimori: {e}"))?;
+
+    let mut out = Vec::with_capacity(rates.len());
+    for rate in rates {
+        let Some(anime) = rate.anime else {
+            continue;
+        };
+        if anime.id == 0 {
+            continue;
+        }
+        let release = anime.into_release_with_base(&base);
+        let mapped_status = map_shikimori_rate_status(&rate.status);
+        let mut entry = WatchedEntry::from_release_with_status(&release, mapped_status);
+        entry.current_episode = rate.episodes;
+        entry.rating = if (1..=10).contains(&rate.score) {
+            Some(rate.score as u8)
+        } else {
+            None
+        };
+        if let Some(txt) = rate.text.as_deref().map(clean_markup).filter(|s| !s.is_empty()) {
+            entry.note = txt;
+        }
+        out.push(entry);
+    }
+
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct ShikimoriRelatedItem {
+    #[serde(default)]
+    relation: String,
+    #[serde(default)]
+    relation_russian: Option<String>,
+    #[serde(default)]
+    anime: Option<ShikimoriAnime>,
+}
+
+fn relation_meta(relation: &str, russian: Option<&str>) -> (String, u8) {
+    let rel_low = relation.trim().to_lowercase();
+    let order = match rel_low.as_str() {
+        "prequel" => 0,
+        "parent story" | "parent_story" => 1,
+        "sequel" => 2,
+        "full story" | "full_story" | "summary" => 3,
+        "side story" | "side_story" | "spin-off" => 4,
+        "alternative setting" | "alternative version" => 5,
+        _ => 6,
+    };
+    let label = russian
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match rel_low.as_str() {
+            "prequel" => "Приквел".to_string(),
+            "sequel" => "Сиквел".to_string(),
+            "side story" | "side_story" => "Ответвление".to_string(),
+            "spin-off" => "Спин-офф".to_string(),
+            "parent story" | "parent_story" => "Основа".to_string(),
+            "full story" | "full_story" => "Полная история".to_string(),
+            "summary" => "Рекап".to_string(),
+            "alternative setting" => "Альт. сеттинг".to_string(),
+            "alternative version" => "Альт. версия".to_string(),
+            "character" => "Персонажи".to_string(),
+            _ => "Связано".to_string(),
+        });
+    (label, order)
+}
+
+pub fn fetch_shikimori_related(shikimori_id: u64) -> Result<Vec<RelatedAnime>, String> {
+    let (body, base) = get_shikimori_json(&format!("/api/animes/{shikimori_id}/related"))?;
+    let items = serde_json::from_str::<Vec<ShikimoriRelatedItem>>(&body)
+        .map_err(|e| format!("Ошибка разбора связей Shikimori: {e}"))?;
+
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for item in items {
+        let Some(anime) = item.anime else {
+            continue;
+        };
+        if anime.id == 0 || anime.id == shikimori_id || !seen_ids.insert(anime.id) {
+            continue;
+        }
+        let (mut label, order) = relation_meta(&item.relation, item.relation_russian.as_deref());
+        let release = anime.into_release_with_base(&base);
+        if order >= 6 {
+            if let Some(t) = release.type_label() {
+                if matches!(t, "Фильм" | "OVA" | "ONA" | "Спешл") {
+                    label = t.to_string();
+                }
+            }
+        }
+        out.push(RelatedAnime {
+            relation_label: label,
+            relation_order: order,
+            release,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        a.relation_order
+            .cmp(&b.relation_order)
+            .then_with(|| a.release.year.unwrap_or(9999).cmp(&b.release.year.unwrap_or(9999)))
+            .then_with(|| a.release.id.cmp(&b.release.id))
+    });
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct ShikimoriCalendarRaw {
+    #[serde(default)]
+    next_episode: u32,
+    #[serde(default)]
+    next_episode_at: Option<String>,
+    #[serde(default)]
+    anime: Option<ShikimoriAnime>,
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+pub fn parse_iso8601_to_unix(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if t.len() < 19 {
+        return None;
+    }
+    let year: i64 = t.get(0..4)?.parse().ok()?;
+    let month: i64 = t.get(5..7)?.parse().ok()?;
+    let day: i64 = t.get(8..10)?.parse().ok()?;
+    let hour: i64 = t.get(11..13)?.parse().ok()?;
+    let min: i64 = t.get(14..16)?.parse().ok()?;
+    let sec: i64 = t.get(17..19)?.parse().ok()?;
+
+    let rest = &t[19..];
+    let mut offset_secs: i64 = 0;
+    if let Some(tz_pos) = rest.find(['Z', 'z', '+', '-']) {
+        let tz = &rest[tz_pos..];
+        if !tz.starts_with('Z') && !tz.starts_with('z') && tz.len() >= 3 {
+            let sign = if tz.starts_with('-') { -1 } else { 1 };
+            let tz_digits: String = tz[1..].chars().filter(|c| c.is_ascii_digit()).collect();
+            if tz_digits.len() >= 2 {
+                let tz_h: i64 = tz_digits[..2].parse().ok()?;
+                let tz_m: i64 = if tz_digits.len() >= 4 {
+                    tz_digits[2..4].parse().unwrap_or(0)
+                } else {
+                    0
+                };
+                offset_secs = sign * (tz_h * 3600 + tz_m * 60);
+            }
+        }
+    }
+
+    let days = days_from_civil(year, month, day);
+    Some(days * 86400 + hour * 3600 + min * 60 + sec - offset_secs)
+}
+
+#[cfg(target_os = "windows")]
+fn local_utc_offset_secs() -> i64 {
+    #[repr(C)]
+    struct SystemTimeWin {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+    #[repr(C)]
+    struct TimeZoneInfo {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: SystemTimeWin,
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: SystemTimeWin,
+        daylight_bias: i32,
+    }
+    extern "system" {
+        fn GetTimeZoneInformation(lp_tzi: *mut TimeZoneInfo) -> u32;
+    }
+    let mut tzi = unsafe { std::mem::zeroed::<TimeZoneInfo>() };
+    let state = unsafe { GetTimeZoneInformation(&mut tzi) };
+    let extra_bias = match state {
+        1 => tzi.standard_bias,
+        2 => tzi.daylight_bias,
+        _ => 0,
+    };
+    // Windows Bias is UTC - Local in minutes, so Local - UTC = -(Bias + extra_bias) * 60
+    -((tzi.bias + extra_bias) as i64) * 60
+}
+
+#[cfg(not(target_os = "windows"))]
+fn local_utc_offset_secs() -> i64 {
+    0
+}
+
+fn format_local_calendar_slot(unix_utc: i64, tz_offset_secs: i64) -> (usize, String, String) {
+    let local_secs = unix_utc + tz_offset_secs;
+    let days = local_secs.div_euclid(86400);
+    let day_secs = local_secs.rem_euclid(86400);
+    // 1970-01-01 was Thursday (index 3 in Mon=0..Sun=6)
+    let weekday = (days + 3).rem_euclid(7) as usize;
+    let hour = day_secs / 3600;
+    let minute = (day_secs % 3600) / 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let _year = y + if m <= 2 { 1 } else { 0 };
+
+    (weekday, format!("{hour:02}:{minute:02}"), format!("{d:02}.{m:02}"))
+}
+
+pub fn local_today_weekday() -> usize {
+    let now_utc = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (wd, _, _) = format_local_calendar_slot(now_utc, local_utc_offset_secs());
+    wd
+}
+
+pub fn fetch_shikimori_calendar() -> Result<Vec<CalendarAnimeItem>, String> {
+    let (body, base) = get_shikimori_json("/api/calendar")?;
+    let raw_items = serde_json::from_str::<Vec<ShikimoriCalendarRaw>>(&body)
+        .map_err(|e| format!("Ошибка разбора календаря Shikimori: {e}"))?;
+
+    let tz_offset = local_utc_offset_secs();
+    let mut out = Vec::with_capacity(raw_items.len());
+    for raw in raw_items {
+        let Some(anime) = raw.anime else {
+            continue;
+        };
+        if anime.id == 0 {
+            continue;
+        }
+        let next_at = raw.next_episode_at.unwrap_or_default();
+        let unix = parse_iso8601_to_unix(&next_at).unwrap_or(0);
+        let (weekday, time_hhmm, date_ddmm) = if unix > 0 {
+            format_local_calendar_slot(unix, tz_offset)
+        } else {
+            (0, "--:--".to_string(), "".to_string())
+        };
+        let release = anime.into_release_with_base(&base);
+        out.push(CalendarAnimeItem {
+            next_episode: raw.next_episode.max(1),
+            next_episode_at: next_at,
+            weekday,
+            time_hhmm,
+            date_ddmm,
+            sort_unix: unix,
+            release,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        a.weekday
+            .cmp(&b.weekday)
+            .then_with(|| a.sort_unix.cmp(&b.sort_unix))
+    });
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1503,6 +2157,25 @@ mod tests {
             score_title_match("Звёздное дитя", "Звёздные войны: Видения"),
             0
         );
+        // Reject generic single-word false positive
+        assert_eq!(
+            score_title_match(
+                "Волшебник ледяного клинка правит миром",
+                "Волшебник-воин Орфен"
+            ),
+            0
+        );
+        // Fuzzy match for slight Russian phrasing differences
+        assert!(
+            score_title_match(
+                "Аля иногда кокетничает со мной по-русски",
+                "Иногда Аля внезапно кокетничает по-русски"
+            ) >= 480
+        );
+        // Year bonus breaks ties
+        let exact_yr = super::score_title_match_with_year("Фрирен", "Фрирен", Some(2023), Some(2023));
+        let wrong_yr = super::score_title_match_with_year("Фрирен", "Фрирен", Some(2023), Some(2015));
+        assert!(exact_yr > wrong_yr);
     }
 
     #[test]
@@ -1582,11 +2255,21 @@ mod tests {
     fn detects_kodik_blocked_html() {
         assert!(super::is_kodik_blocked_html("<html><body>Error code: 5</body></html>"));
         assert!(super::is_kodik_blocked_html("<html><body>Видео недоступно в вашей стране</body></html>"));
+        assert!(super::is_kodik_blocked_html("<html><body>Видео запрещено к просмотру в данной стране</body></html>"));
         let valid = format!(
             "<html><body><div class=\"serial-translations-box\"><select><option data-media-id=\"1\" data-media-hash=\"a\">Test</option></select></div>{}</body></html>",
             "x".repeat(2100)
         );
         assert!(!super::is_kodik_blocked_html(&valid));
+    }
+
+    #[test]
+    fn parses_iso8601_calendar_timestamps() {
+        let unix = super::parse_iso8601_to_unix("2026-12-13T18:30:00.000+03:00").unwrap();
+        let (wd, hhmm, ddmm) = super::format_local_calendar_slot(unix, 3 * 3600);
+        assert_eq!(wd, 6); // 2026-12-13 is Sunday
+        assert_eq!(hhmm, "18:30");
+        assert_eq!(ddmm, "13.12");
     }
 
     #[test]

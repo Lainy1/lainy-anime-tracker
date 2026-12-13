@@ -245,6 +245,22 @@ data class KodikCatalog(
     val translations: List<KodikTranslation>
 )
 
+data class RelatedAnime(
+    val relationLabel: String,
+    val relationOrder: Int,
+    val release: AnimeRelease
+)
+
+data class CalendarAnimeItem(
+    val nextEpisode: Int,
+    val nextEpisodeAt: String,
+    val weekday: Int,
+    val timeHhMm: String,
+    val dateDdMm: String,
+    val sortUnix: Long,
+    val release: AnimeRelease
+)
+
 fun JSONObject.optStringOrNull(key: String): String? {
     if (!has(key) || isNull(key)) return null
     val s = optString(key, "")

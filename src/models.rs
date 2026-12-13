@@ -387,6 +387,24 @@ impl From<&WatchedEntry> for AnimeRelease {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct RelatedAnime {
+    pub relation_label: String,
+    pub relation_order: u8,
+    pub release: AnimeRelease,
+}
+
+#[derive(Debug, Clone)]
+pub struct CalendarAnimeItem {
+    pub next_episode: u32,
+    pub next_episode_at: String,
+    pub weekday: usize,
+    pub time_hhmm: String,
+    pub date_ddmm: String,
+    pub sort_unix: i64,
+    pub release: AnimeRelease,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct ShikimoriImage {
     #[serde(default)]
@@ -397,6 +415,32 @@ pub struct ShikimoriImage {
     pub x96: Option<String>,
 }
 
+fn deserialize_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        One(String),
+        Many(Vec<Option<String>>),
+        Null,
+    }
+    match Option::<StringOrVec>::deserialize(deserializer)? {
+        Some(StringOrVec::One(s)) => {
+            let t = s.trim().to_string();
+            Ok(if t.is_empty() { Vec::new() } else { vec![t] })
+        }
+        Some(StringOrVec::Many(v)) => Ok(v
+            .into_iter()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()),
+        Some(StringOrVec::Null) | None => Ok(Vec::new()),
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ShikimoriAnime {
     pub id: u64,
@@ -404,6 +448,8 @@ pub struct ShikimoriAnime {
     pub name: String,
     #[serde(default)]
     pub russian: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_string_list")]
+    pub english: Vec<String>,
     #[serde(default)]
     pub image: Option<ShikimoriImage>,
     #[serde(default)]
@@ -488,6 +534,8 @@ impl ShikimoriAnime {
                 .map(|p| normalize_shikimori_url_with_base(p, base)),
         });
 
+        let alt_english = self.english.into_iter().next();
+
         AnimeRelease {
             id: self.id,
             source: AnimeSource::Shikimori,
@@ -498,7 +546,7 @@ impl ShikimoriAnime {
                 } else {
                     Some(self.name)
                 },
-                alternative: None,
+                alternative: alt_english,
             },
             release_type: kind_label.map(|k| ReleaseType {
                 value: Some(k.clone()),

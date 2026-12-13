@@ -91,6 +91,44 @@ pub fn auth_session_path() -> PathBuf {
     data_dir().join("auth_session.json")
 }
 
+pub fn covers_cache_dir() -> PathBuf {
+    let dir = data_dir().join("covers_cache");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn fnv1a64(s: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+pub fn cover_cache_path(url: &str, shikimori_id: Option<u64>, is_thumb: bool) -> PathBuf {
+    let dir = covers_cache_dir();
+    if let Some(id) = shikimori_id.filter(|&v| v > 0) {
+        if is_thumb {
+            dir.join(format!("{id}_thumb.jpg"))
+        } else {
+            dir.join(format!("{id}.jpg"))
+        }
+    } else {
+        let suffix = if is_thumb { "_thumb" } else { "" };
+        dir.join(format!("{:016x}{suffix}.jpg", fnv1a64(url)))
+    }
+}
+
+pub fn remove_cached_cover(url: &str, shikimori_id: Option<u64>) {
+    let _ = fs::remove_file(cover_cache_path(url, None, false));
+    let _ = fs::remove_file(cover_cache_path(url, None, true));
+    if let Some(id) = shikimori_id.filter(|&v| v > 0) {
+        let _ = fs::remove_file(cover_cache_path(url, Some(id), false));
+        let _ = fs::remove_file(cover_cache_path(url, Some(id), true));
+    }
+}
+
 /// Parses a line like "1. Маг-обманщик из другого мира" -> "Маг-обманщик из другого мира".
 fn parse_numbered_line(line: &str) -> Option<String> {
     let trimmed = line.trim();
@@ -175,11 +213,7 @@ pub fn clear_watched_cache() {
     let _ = fs::remove_file(cache_path());
 }
 
-fn format_utc_datetime() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+fn civil_ymd_from_unix(secs: i64) -> (i64, i64, i64, i64, i64) {
     let days = secs.div_euclid(86400);
     let day_secs = secs.rem_euclid(86400);
     let hour = day_secs / 3600;
@@ -196,7 +230,24 @@ fn format_utc_datetime() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = mp + if mp < 10 { 3 } else { -9 };
     let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m, d, hour, minute)
+}
 
+pub fn today_ymd_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (year, m, d, _, _) = civil_ymd_from_unix(secs);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn format_utc_datetime() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (year, m, d, hour, minute) = civil_ymd_from_unix(secs);
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC")
 }
 
@@ -527,6 +578,205 @@ pub fn import_watched_txt(path: &Path, existing: &mut Vec<WatchedEntry>) -> Resu
     }
 
     Ok(added)
+}
+
+pub fn export_watched_json(path: &Path, entries: &[WatchedEntry]) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(entries)
+        .map_err(|e| format!("Ошибка сериализации JSON: {e}"))?;
+    fs::write(path, json.as_bytes()).map_err(|e| format!("Не удалось сохранить бэкап: {e}"))
+}
+
+#[derive(Deserialize)]
+struct WrappedBackup {
+    #[serde(default)]
+    entries: Option<Vec<WatchedEntry>>,
+    #[serde(default)]
+    watched: Option<Vec<WatchedEntry>>,
+}
+
+pub fn import_watched_json_str(
+    content: &str,
+    existing: &mut Vec<WatchedEntry>,
+) -> Result<(usize, usize), String> {
+    let clean = content.strip_prefix('\u{FEFF}').unwrap_or(content).trim();
+    if clean.is_empty() {
+        return Err("Файл резервной копии пуст".to_string());
+    }
+    let parsed_entries: Vec<WatchedEntry> = match serde_json::from_str::<Vec<WatchedEntry>>(clean) {
+        Ok(list) => list,
+        Err(first_err) => {
+            if let Ok(wrapped) = serde_json::from_str::<WrappedBackup>(clean) {
+                if let Some(list) = wrapped.entries.or(wrapped.watched) {
+                    list
+                } else {
+                    return Err(format!("Некорректный формат JSON: {first_err}"));
+                }
+            } else {
+                return Err(format!("Ошибка разбора JSON: {first_err}"));
+            }
+        }
+    };
+
+    let deduped = sanitize_and_dedup_watched(std::mem::take(existing));
+    *existing = deduped;
+
+    let mut by_sh_id: HashMap<u64, usize> = HashMap::new();
+    let mut by_title: HashMap<String, usize> = HashMap::new();
+    for (idx, item) in existing.iter().enumerate() {
+        if let Some(id) = item.shikimori_id.filter(|&v| v > 0) {
+            by_sh_id.entry(id).or_insert(idx);
+        }
+        let key = normalize_title_key(&item.title);
+        if !key.is_empty() {
+            by_title.entry(key).or_insert(idx);
+        }
+    }
+
+    let mut added = 0usize;
+    let mut updated = 0usize;
+
+    for mut imp in parsed_entries {
+        imp.title = imp.title.trim().to_string();
+        if imp.title.is_empty() {
+            continue;
+        }
+        imp.status = normalize_status(&imp.status);
+        let sh_id = imp.shikimori_id.filter(|&id| id > 0).or_else(|| {
+            if imp.source == crate::models::AnimeSource::Shikimori && imp.id > 0 {
+                Some(imp.id)
+            } else {
+                None
+            }
+        });
+        if imp.shikimori_id.is_none() && sh_id.is_some() {
+            imp.shikimori_id = sh_id;
+        }
+        let title_key = normalize_title_key(&imp.title);
+
+        let existing_idx = sh_id
+            .and_then(|id| by_sh_id.get(&id).copied())
+            .or_else(|| by_title.get(&title_key).copied());
+
+        if let Some(idx) = existing_idx {
+            merge_watched_entry(&mut existing[idx], imp);
+            if let Some(id) = existing[idx].shikimori_id.filter(|&v| v > 0) {
+                by_sh_id.entry(id).or_insert(idx);
+            }
+            by_title.entry(title_key).or_insert(idx);
+            updated += 1;
+        } else {
+            let idx = existing.len();
+            if let Some(id) = sh_id {
+                by_sh_id.insert(id, idx);
+            }
+            if !title_key.is_empty() {
+                by_title.insert(title_key, idx);
+            }
+            existing.push(imp);
+            added += 1;
+        }
+    }
+
+    Ok((added, updated))
+}
+
+pub fn import_watched_json(
+    path: &Path,
+    existing: &mut Vec<WatchedEntry>,
+) -> Result<(usize, usize), String> {
+    let content =
+        fs::read_to_string(path).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+    import_watched_json_str(&content, existing)
+}
+
+pub fn merge_shikimori_import(
+    imported: Vec<WatchedEntry>,
+    existing: &mut Vec<WatchedEntry>,
+) -> (usize, usize) {
+    let deduped = sanitize_and_dedup_watched(std::mem::take(existing));
+    *existing = deduped;
+
+    let mut by_sh_id: HashMap<u64, usize> = HashMap::new();
+    let mut by_title: HashMap<String, usize> = HashMap::new();
+    for (idx, item) in existing.iter().enumerate() {
+        if let Some(id) = item.shikimori_id.filter(|&v| v > 0) {
+            by_sh_id.entry(id).or_insert(idx);
+        }
+        let key = normalize_title_key(&item.title);
+        if !key.is_empty() {
+            by_title.entry(key).or_insert(idx);
+        }
+    }
+
+    let mut added = 0usize;
+    let mut updated = 0usize;
+
+    for mut imp in imported {
+        imp.title = imp.title.trim().to_string();
+        if imp.title.is_empty() {
+            continue;
+        }
+        imp.status = normalize_status(&imp.status);
+        let sh_id = imp.shikimori_id.filter(|&id| id > 0);
+        let title_key = normalize_title_key(&imp.title);
+
+        let existing_idx = sh_id
+            .and_then(|id| by_sh_id.get(&id).copied())
+            .or_else(|| by_title.get(&title_key).copied());
+
+        if let Some(idx) = existing_idx {
+            let target = &mut existing[idx];
+            target.status = imp.status.clone();
+            if imp.current_episode > target.current_episode {
+                target.current_episode = imp.current_episode;
+            }
+            if let Some(r) = imp.rating {
+                target.rating = Some(r);
+            }
+            if target.shikimori_id.filter(|&id| id > 0).is_none() && sh_id.is_some() {
+                target.shikimori_id = sh_id;
+            }
+            if target.poster_url.as_deref().unwrap_or("").trim().is_empty() && imp.poster_url.is_some() {
+                target.poster_url = imp.poster_url;
+            }
+            if target.thumb_url.as_deref().unwrap_or("").trim().is_empty() && imp.thumb_url.is_some() {
+                target.thumb_url = imp.thumb_url;
+            }
+            if target.english_title.as_deref().unwrap_or("").trim().is_empty() && imp.english_title.is_some() {
+                target.english_title = imp.english_title;
+            }
+            if target.year.is_none() && imp.year.is_some() {
+                target.year = imp.year;
+            }
+            if target.release_type.is_none() && imp.release_type.is_some() {
+                target.release_type = imp.release_type;
+            }
+            if target.episodes_total.is_none() && imp.episodes_total.is_some() {
+                target.episodes_total = imp.episodes_total;
+            }
+            target.total_episodes = target.total_episodes.max(imp.total_episodes);
+            if target.note.trim().is_empty() && !imp.note.trim().is_empty() {
+                target.note = imp.note;
+            }
+            if let Some(id) = target.shikimori_id.filter(|&v| v > 0) {
+                by_sh_id.entry(id).or_insert(idx);
+            }
+            by_title.entry(title_key).or_insert(idx);
+            updated += 1;
+        } else {
+            let idx = existing.len();
+            if let Some(id) = sh_id {
+                by_sh_id.insert(id, idx);
+            }
+            if !title_key.is_empty() {
+                by_title.insert(title_key, idx);
+            }
+            existing.push(imp);
+            added += 1;
+        }
+    }
+
+    (added, updated)
 }
 
 #[derive(Debug, Clone)]
@@ -1127,5 +1377,84 @@ mod tests {
         let json = serde_json::to_string(&cleaned[0]).unwrap();
         let back: WatchedEntry = serde_json::from_str(&json).unwrap();
         assert_eq!(back.preferred_dub, "AniLibria (1080p)");
+    }
+
+    #[test]
+    fn exports_and_imports_json_backup_without_duplicates() {
+        let entries = vec![WatchedEntry {
+            id: 54744,
+            source: crate::models::AnimeSource::Shikimori,
+            shikimori_id: Some(54744),
+            title: "Аля иногда кокетничает со мной по-русски".to_string(),
+            status: STATUS_WATCHING.to_string(),
+            current_episode: 7,
+            timestamp_sec: 412,
+            rating: Some(9),
+            note: "Отличный ромком".to_string(),
+            preferred_dub: "AniDUB".to_string(),
+            total_episodes: 12,
+            episodes_total: Some(12),
+            ..Default::default()
+        }];
+        let temp_path = std::env::temp_dir().join("lainy_test_backup.json");
+        super::export_watched_json(&temp_path, &entries).unwrap();
+        let mut target = vec![WatchedEntry {
+            title: "Аля иногда кокетничает со мной по-русски".to_string(),
+            status: STATUS_PLANNED.to_string(),
+            current_episode: 2,
+            ..Default::default()
+        }];
+        let (added, updated) = super::import_watched_json(&temp_path, &mut target).unwrap();
+        let _ = std::fs::remove_file(&temp_path);
+        assert_eq!(added, 0);
+        assert_eq!(updated, 1);
+        assert_eq!(target.len(), 1);
+        assert_eq!(target[0].current_episode, 7);
+        assert_eq!(target[0].timestamp_sec, 412);
+        assert_eq!(target[0].rating, Some(9));
+        assert_eq!(target[0].preferred_dub, "AniDUB");
+        assert_eq!(target[0].shikimori_id, Some(54744));
+    }
+
+    #[test]
+    fn merges_shikimori_import_and_generates_cover_cache_paths() {
+        let mut existing = vec![WatchedEntry {
+            title: "Фрирен".to_string(),
+            status: STATUS_WATCHING.to_string(),
+            current_episode: 10,
+            note: "Моя заметка".to_string(),
+            ..Default::default()
+        }];
+        let imported = vec![
+            WatchedEntry {
+                id: 52991,
+                source: crate::models::AnimeSource::Shikimori,
+                shikimori_id: Some(52991),
+                title: "Фрирен".to_string(),
+                status: STATUS_WATCHED.to_string(),
+                current_episode: 28,
+                rating: Some(10),
+                ..Default::default()
+            },
+            WatchedEntry {
+                id: 54744,
+                source: crate::models::AnimeSource::Shikimori,
+                shikimori_id: Some(54744),
+                title: "Аля".to_string(),
+                status: STATUS_PLANNED.to_string(),
+                ..Default::default()
+            },
+        ];
+        let (added, updated) = super::merge_shikimori_import(imported, &mut existing);
+        assert_eq!((added, updated), (1, 1));
+        assert_eq!(existing[0].status, STATUS_WATCHED);
+        assert_eq!(existing[0].current_episode, 28);
+        assert_eq!(existing[0].rating, Some(10));
+        assert_eq!(existing[0].note, "Моя заметка");
+
+        let p_id = super::cover_cache_path("https://example.com/a.jpg", Some(52991), false);
+        assert!(p_id.ends_with("52991.jpg"));
+        let p_hash = super::cover_cache_path("https://example.com/a.jpg", None, true);
+        assert!(p_hash.to_string_lossy().ends_with("_thumb.jpg"));
     }
 }

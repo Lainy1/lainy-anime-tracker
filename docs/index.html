@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
   <title>Lainy Anime Tracker — Центр просмотра и учёта аниме для Windows и Android</title>
-  <meta name="description" content="Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с единым встроенным онлайн-плеером (AniLiberty 1080p HLS и Kodik) и облачной автосинхронизацией прогресса." />
+  <meta name="description" content="Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с приоритетным плеером Kodik и автопереключением на AniLiberty (1080p HLS), импортом со Shikimori, календарём онгоингов и облачной синхронизацией." />
   <link rel="icon" type="image/png" href="assets/icon.png" />
   <link rel="stylesheet" href="style.css" />
 </head>
@@ -35,7 +35,7 @@
         <div class="hero-logo-wrap">
           <img src="assets/icon.png" alt="Логотип Lainy Anime Tracker" class="hero-logo" width="128" height="128" />
         </div>
-        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.5.0</div>
+        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.6.0</div>
         <h1>Lainy Anime Tracker</h1>
         <p class="hero-subtitle">
           Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с единым встроенным онлайн-плеером, запоминанием таймкода и автосинхронизацией прогресса
@@ -48,7 +48,7 @@
             </svg>
             <span class="btn-text">
               <strong>Скачать для Windows (.exe)</strong>
-              <small id="win-size">Windows 10 / 11 • ~4.4 МБ</small>
+              <small id="win-size">Windows 10 / 11 • ~5.2 МБ</small>
             </span>
           </a>
 
@@ -58,7 +58,7 @@
             </svg>
             <span class="btn-text">
               <strong>Скачать для Android (.apk)</strong>
-              <small id="android-size">Android 7.0+ • ~140 КБ</small>
+              <small id="android-size">Android 7.0+ • ~582 КБ</small>
             </span>
           </a>
         </div>
@@ -71,38 +71,38 @@
         <div class="features-grid">
           <article class="card">
             <div class="card-icon cyan">▶</div>
-            <h3>Единый встроенный видеоплеер</h3>
-            <p>Общий список озвучек (AniLiberty 1080p HLS и Kodik) с запоминанием выбранной озвучки для каждого тайтла, пропуском опенингов (Skip OP/ED), автопереходом серий, горячими клавишами (Space, ←/→, F, Esc, M, N), режимом «Поверх всех окон» / PiP и просмотром трейлеров.</p>
+            <h3>Приоритетный плеер Kodik + автофолбэк</h3>
+            <p>Озвучки и субтитры Kodik запускаются первыми по умолчанию с автоматическим переключением на AniLiberty (1080p HLS) при сбоях, таймауте >6 сек или региональных блокировках. Запоминание озвучки (<code>preferred_dub</code>), пропуск OP/ED, автопереход серий, горячие клавиши, «Поверх окон» / PiP и трейлеры.</p>
           </article>
 
           <article class="card">
             <div class="card-icon purple">☁</div>
-            <h3>Автосинхронизация в реальном времени</h3>
-            <p>Фоновый обмен с облаком каждые 5 минут и при правках — начните серию на ПК и продолжите с той же секунды на смартфоне.</p>
+            <h3>Автосинхронизация и офлайн-кэш постеров</h3>
+            <p>Фоновый обмен с облаком Firestore в реальном времени между ПК и смартфоном плюс локальное кэширование обложек в <code>covers_cache</code> на диск — вся библиотека мгновенно открывается даже без интернета.</p>
           </article>
 
           <article class="card">
             <div class="card-icon pink">★</div>
-            <h3>Гибкие списки, оценки и заметки</h3>
-            <p>Разделение на «Смотрю», «В планах», «Просмотрено» и «Брошено», личный рейтинг 1–10 ★, заметки к тайтлам и импорт/экспорт <code>.txt</code>.</p>
+            <h3>Импорт со Shikimori, JSON-бэкап и списки</h3>
+            <p>Импорт всей коллекции пользователя со Shikimori по нику, полный экспорт/импорт резервных копий в <code>.json</code> и <code>.txt</code> без дубликатов, статусы, личный рейтинг 1–10 ★ и заметки.</p>
           </article>
 
           <article class="card">
-            <div class="card-icon cyan">🔔</div>
-            <h3>Уведомления о новых сериях</h3>
-            <p>Автоматическая проверка выхода свежих эпизодов для онгоингов из вашего списка «Смотрю» с неоновым бейджем в карточке.</p>
+            <div class="card-icon cyan">📅</div>
+            <h3>Календарь онгоингов и уведомления</h3>
+            <p>Вкладка <code>📅 Календарь</code> с расписанием выхода серий по дням недели (Пн–Вс), закреплением ваших тайтлов из «Смотрю» с неоновой подсветкой и уведомлениями о новых эпизодах.</p>
           </article>
 
           <article class="card">
             <div class="card-icon purple">🔎</div>
-            <h3>Двойной поиск и умные франшизы</h3>
-            <p>Поиск по AniLiberty, Shikimori и прямым ссылкам/ID, постеры, описания, ручное обновление метаданных и автогруппировка сезонов.</p>
+            <h3>Умный подбор, привязка и хронология</h3>
+            <p>Нечёткое сравнение названий (Fuzzy Matching) вместо слепого выбора, ручная привязка по прямой ссылке или ID Shikimori, точный поиск Kodik по <code>shikimori_id</code> и лента хронологии франшиз (приквелы, сиквелы, фильмы, OVA) в карточке.</p>
           </article>
 
           <article class="card">
-            <div class="card-icon pink">📊</div>
-            <h3>Личная статистика и лёгкость</h3>
-            <p>Подсчёт просмотренных серий, часов и любимых жанров при минимальном потреблении ОЗУ (нативный Rust и Kotlin) + проверка обновлений.</p>
+            <div class="card-icon pink">🎲</div>
+            <h3>Фильтры, сортировка и случайный выбор</h3>
+            <p>Сортировка по дате добавления, оценке (10→1), названию (А–Я) и году, фильтр по жанрам коллекции, кнопка <code>🎲 Случайный тайтл</code> во вкладке «В планах» и личная статистика на нативном Rust и Kotlin.</p>
           </article>
         </div>
       </div>
@@ -110,18 +110,18 @@
 
     <section id="changelog" class="section">
       <div class="container">
-        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.5.0</h2>
+        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.6.0</h2>
         <div class="card changelog-card">
           <div class="changelog-head">
-            <span class="changelog-tag">v1.5.0</span>
-            <span class="changelog-sub">Восстановление поиска Shikimori, умный плеер, PiP и трейлеры</span>
+            <span class="changelog-tag">v1.6.0</span>
+            <span class="changelog-sub">Kodik по умолчанию, умный подбор, импорт Shikimori, хронология и календарь</span>
           </div>
           <ul class="changelog-list">
-            <li><strong>Глобальный поиск по Shikimori и AniLiberty:</strong> параллельные запросы к обоим API с корректным <code>User-Agent</code>, автоматическим фолбэком <code>shikimori.one</code> ↔ <code>shikimori.io</code> и объединением выдачи без потери тайтлов, отсутствующих на AniLiberty.</li>
-            <li><strong>Точный подсчёт «Всего» и категорий:</strong> автоматическая очистка дубликатов и пустых статусов при загрузке и синхронизации, точное совпадение счётчиков в шапке и вкладках с фактически отображаемым списком.</li>
-            <li><strong>Надёжный ввод заметок:</strong> исправлен ввод текста в поле заметки на Windows (прямой буфер карточки и защита от перехвата фокуса WebView2) и Android (без перезаписи во время активного набора).</li>
-            <li><strong>Запоминание озвучки, Skip OP/ED и автопереход:</strong> выбранная озвучка сохраняется в <code>preferred_dub</code> и синхронизируется между устройствами, добавлены кнопка пропуска опенинга/эндинга с тумблером «Автопропуск OP» и обратный отсчёт 5 секунд перед следующей серией.</li>
-            <li><strong>Горячие клавиши, выход по Esc, «Поверх окон» / PiP и трейлеры:</strong> управление плеером с клавиатуры (<code>Space</code>, <code>←</code>/<code>→</code>, <code>F</code>, <code>Esc</code>, <code>M</code>, <code>N</code>), гарантированный выход из полноэкранного режима по <code>Esc</code>, мини-окно «Поверх всех окон» на Windows, системный Picture-in-Picture на Android и кнопка <code>🎬 Трейлер</code> в карточках тайтлов.</li>
+            <li><strong>Приоритет Kodik и автофолбэк на AniLiberty:</strong> все озвучки и субтитры Kodik теперь идут первыми по умолчанию; при отсутствии <code>shikimori_id</code>, 0 озвучек, таймауте &gt;6 секунд или региональной блокировке плеер автоматически переключается на AniLiberty (1080p HLS) с уведомлением внутри плеера.</li>
+            <li><strong>Умный подбор метаданных, ручная привязка и Kodik по ID:</strong> алгоритм Fuzzy Matching (токены + Левенштейн + год выхода) исключает ложные совпадения постеров; кнопка <code>↻ Обновить данные</code> позволяет привязать тайтл по прямой ссылке или ID Shikimori; озвучки Kodik запрашиваются строго по <code>shikimori_id</code>.</li>
+            <li><strong>Импорт списка со Shikimori и полный JSON-бэкап:</strong> перенос коллекции пользователя со Shikimori по нику (статусы, оценки, серии, ID и постеры) и полный экспорт/импорт резервной копии библиотеки в <code>.json</code> без дубликатов.</li>
+            <li><strong>Хронология франшиз и календарь онгоингов:</strong> в карточке тайтла отображается лента связанных сезонов, приквелов, сиквелов, фильмов и OVA с переходом в 1 клик, а новая вкладка <code>📅 Календарь</code> показывает расписание онгоингов (Пн–Вс) с закреплением тайтлов из «Смотрю».</li>
+            <li><strong>Сортировка, фильтры, случайный тайтл и офлайн-кэш:</strong> сортировка и фильтр по жанрам библиотеки, кнопка <code>🎲 Случайный тайтл</code> для вкладки «В планах» и локальное дисковое кэширование постеров (<code>covers_cache</code>) для работы офлайн.</li>
           </ul>
         </div>
       </div>
