@@ -37,14 +37,22 @@ data class ReleaseUpdate(
     val downloadUrl: String
 )
 
+data class SearchReleasesResult(
+    val items: List<AnimeRelease>,
+    val warning: String? = null
+)
+
 object AnimeApi {
-    private const val USER_AGENT = "LainyAnimeTracker/1.7.11"
+    private const val USER_AGENT = "LainyAnimeTracker/1.7.12"
+    private const val SHIKIMORI_TIMEOUT_MS = 20_000
     private const val KODIK_BROWSER_UA =
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
     const val KODIK_PRIMARY_HOST = "kodikplayer.com"
     val KODIK_MIRRORS = listOf("kodikplayer.com", "kodik.biz", "kodik.cc")
     const val SHIKIMORI_TIMEOUT_MSG =
-        "Не удалось подключиться к Shikimori (таймаут соединения). Проверьте интернет или включите VPN/обход блокировок"
+        "Не удалось подключиться к Shikimori (таймаут сети / ошибка DNS на shikimori.one и shikimori.me). Проверьте интернет или включите VPN/обход блокировок"
+    const val SHIKIMORI_RATE_LIMIT_MSG =
+        "Shikimori вернул HTTP 429 Too Many Requests (превышен лимит запросов). Подождите пару секунд и повторите поиск"
     private val searchPool = Executors.newFixedThreadPool(4)
 
     private fun isConnectionOrTimeoutError(err: String): Boolean {
@@ -63,22 +71,26 @@ object AnimeApi {
             lower.contains("reset")
     }
 
-    private fun getJsonText(urlStr: String, require200: Boolean = false): ApiResult<String> {
+    private fun getJsonText(
+        urlStr: String,
+        require200: Boolean = false,
+        timeoutMs: Int = SHIKIMORI_TIMEOUT_MS
+    ): ApiResult<String> {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
                 requestMethod = "GET"
-                connectTimeout = 25000
-                readTimeout = 30000
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
                 setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Accept", "application/json")
             }
             val code = conn.responseCode
             if (require200 && code != 200) {
-                return ApiResult.Err("Ошибка HTTP $code")
+                return ApiResult.Err("HTTP $code")
             } else if (!require200 && code >= 400) {
-                return ApiResult.Err("Ошибка HTTP $code")
+                return ApiResult.Err("HTTP $code")
             }
             val text = conn.inputStream.use { s ->
                 BufferedReader(InputStreamReader(s, Charsets.UTF_8)).readText()
@@ -91,9 +103,16 @@ object AnimeApi {
         }
     }
 
-    private fun getShikimoriJson(pathAndQuery: String): ApiResult<Pair<String, String>> {
-        val primaryUrl = "$SHIKIMORI_BASE_URL$pathAndQuery"
-        val primaryRes = getJsonText(primaryUrl, require200 = true)
+    /**
+     * Единая функция HTTP-запросов к API Shikimori (поиск, детали, импорт, связи, календарь):
+     * - User-Agent: LainyAnimeTracker/1.7.12
+     * - Таймаут подключения и чтения: 20 секунд
+     * - Автоматический каскад зеркал: shikimori.one -> shikimori.me
+     */
+    fun getShikimoriJson(pathAndQuery: String): ApiResult<Pair<String, String>> {
+        val normalizedPath = if (pathAndQuery.startsWith("/")) pathAndQuery else "/$pathAndQuery"
+        val primaryUrl = "$SHIKIMORI_BASE_URL$normalizedPath"
+        val primaryRes = getJsonText(primaryUrl, require200 = true, timeoutMs = SHIKIMORI_TIMEOUT_MS)
         if (primaryRes is ApiResult.Ok) {
             return ApiResult.Ok(primaryRes.value to SHIKIMORI_BASE_URL)
         }
@@ -101,18 +120,22 @@ object AnimeApi {
         if (firstErr.contains("HTTP 404") || firstErr.contains("HTTP 403") || firstErr.contains("HTTP 422")) {
             return primaryRes
         }
-        val fallbackUrl = "$SHIKIMORI_FALLBACK_URL$pathAndQuery"
-        val fallbackRes = getJsonText(fallbackUrl, require200 = true)
+        val fallbackUrl = "$SHIKIMORI_FALLBACK_URL$normalizedPath"
+        val fallbackRes = getJsonText(fallbackUrl, require200 = true, timeoutMs = SHIKIMORI_TIMEOUT_MS)
         if (fallbackRes is ApiResult.Ok) {
             return ApiResult.Ok(fallbackRes.value to SHIKIMORI_FALLBACK_URL)
         }
         val secondErr = (fallbackRes as ApiResult.Err).message
-        return if (isConnectionOrTimeoutError(firstErr) &&
-            (isConnectionOrTimeoutError(secondErr) || !secondErr.startsWith("Ошибка HTTP "))
-        ) {
-            ApiResult.Err(SHIKIMORI_TIMEOUT_MSG)
-        } else {
-            primaryRes
+        return when {
+            firstErr.contains("HTTP 429") || secondErr.contains("HTTP 429") ->
+                ApiResult.Err(SHIKIMORI_RATE_LIMIT_MSG)
+            isConnectionOrTimeoutError(firstErr) &&
+                (isConnectionOrTimeoutError(secondErr) || !secondErr.startsWith("HTTP ")) ->
+                ApiResult.Err(SHIKIMORI_TIMEOUT_MSG)
+            firstErr.startsWith("HTTP ") ->
+                ApiResult.Err("Ошибка Shikimori: $firstErr")
+            else ->
+                ApiResult.Err("Ошибка Shikimori: $secondErr")
         }
     }
 
@@ -279,7 +302,7 @@ object AnimeApi {
         return merged
     }
 
-    fun searchReleases(query: String): ApiResult<List<AnimeRelease>> {
+    fun searchReleases(query: String): ApiResult<SearchReleasesResult> {
         val trimmed = query.trim()
         val encoded = URLEncoder.encode(trimmed, "UTF-8").replace("+", "%20")
 
@@ -299,12 +322,45 @@ object AnimeApi {
 
         return when {
             alRes is ApiResult.Ok && shRes is ApiResult.Ok ->
-                ApiResult.Ok(mergeAndRankResults(trimmed, (alRes as ApiResult.Ok).value, (shRes as ApiResult.Ok).value))
-            alRes is ApiResult.Ok ->
-                ApiResult.Ok(mergeAndRankResults(trimmed, (alRes as ApiResult.Ok).value, emptyList()))
-            shRes is ApiResult.Ok ->
-                ApiResult.Ok(mergeAndRankResults(trimmed, emptyList(), (shRes as ApiResult.Ok).value))
-            else -> ApiResult.Err((alRes as ApiResult.Err).message)
+                ApiResult.Ok(
+                    SearchReleasesResult(
+                        items = mergeAndRankResults(trimmed, (alRes as ApiResult.Ok).value, (shRes as ApiResult.Ok).value),
+                        warning = null
+                    )
+                )
+            alRes is ApiResult.Ok && shRes is ApiResult.Err -> {
+                val alItems = (alRes as ApiResult.Ok).value
+                val shErr = (shRes as ApiResult.Err).message
+                if (alItems.isEmpty()) {
+                    ApiResult.Err(shErr)
+                } else {
+                    ApiResult.Ok(
+                        SearchReleasesResult(
+                            items = mergeAndRankResults(trimmed, alItems, emptyList()),
+                            warning = "Shikimori: $shErr (показаны результаты AniLiberty)"
+                        )
+                    )
+                }
+            }
+            alRes is ApiResult.Err && shRes is ApiResult.Ok -> {
+                val shItems = (shRes as ApiResult.Ok).value
+                val alErr = (alRes as ApiResult.Err).message
+                if (shItems.isEmpty()) {
+                    ApiResult.Err("AniLiberty: $alErr")
+                } else {
+                    ApiResult.Ok(
+                        SearchReleasesResult(
+                            items = mergeAndRankResults(trimmed, emptyList(), shItems),
+                            warning = null
+                        )
+                    )
+                }
+            }
+            else -> {
+                val alErr = (alRes as ApiResult.Err).message
+                val shErr = (shRes as ApiResult.Err).message
+                ApiResult.Err("Shikimori: $shErr\nAniLiberty: $alErr")
+            }
         }
     }
 
@@ -1322,7 +1378,7 @@ object AnimeApi {
             is ApiResult.Ok -> r.value
             is ApiResult.Err -> {
                 val msg = when {
-                    r.message == SHIKIMORI_TIMEOUT_MSG -> r.message
+                    r.message == SHIKIMORI_TIMEOUT_MSG || r.message == SHIKIMORI_RATE_LIMIT_MSG -> r.message
                     r.message.contains("404") -> "Пользователь с таким ником не найден на Shikimori"
                     r.message.contains("403") || r.message.contains("422") -> "Список пользователя скрыт настройками приватности"
                     else -> "Ошибка загрузки списка Shikimori: ${r.message}"
