@@ -35,7 +35,7 @@
 curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
   -H "Content-Type: application/json" \
   -d '{
-    "url": "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp?path=/webhook/telegram",
+    "url": "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp?route=webhook",
     "allowed_updates": ["message", "pre_checkout_query"]
   }'
 ```

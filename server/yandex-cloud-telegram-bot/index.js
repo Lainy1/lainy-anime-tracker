@@ -109,33 +109,11 @@ function parseBody(event) {
 }
 
 function resolveRoute(event, body) {
-  const qs = event.queryStringParameters || {};
-  if (typeof qs.path === "string" && qs.path.trim()) {
-    return qs.path.trim();
-  }
-  if (typeof body.route === "string" && body.route.trim()) {
-    return body.route.trim();
-  }
-  const rawPath = String(event.path || event.url || "/").split("?")[0];
-  // Match known routes even if prefixed with function ID
-  const known = [
-    "/api/me",
-    "/api/create-invoice",
-    "/api/admin/subscribers",
-    "/api/admin/update-days",
-    "/api/admin/revoke",
-    "/api/admin/grant-special",
-    "/webhook/telegram",
-    "/health",
-  ];
-  for (const r of known) {
-    if (rawPath === r || rawPath.endsWith(r)) return r;
-  }
-  // Auto-detect Telegram Bot API update posted directly to function root URL
-  if (body && typeof body.update_id === "number") {
-    return "/webhook/telegram";
-  }
-  return rawPath || "/";
+  const qsRoute = (event && event.queryStringParameters && event.queryStringParameters.route) || "";
+  const clean = String(qsRoute).trim().replace(/^\/+/, "");
+  if (clean) return clean;
+  if (body && typeof body.update_id === "number") return "webhook";
+  return "";
 }
 
 function verifyTelegramInitData(initDataRaw) {
@@ -662,17 +640,17 @@ module.exports.handler = async (event, _context) => {
     const body = parseBody(event);
     const route = resolveRoute(event, body);
 
-    if (method === "GET" && (route === "/" || route === "/health")) {
+    if (method === "GET" && (route === "" || route === "health")) {
       return makeResponse(200, { ok: true, service: "lainy-yandex-cloud-telegram-bot", version: "1.7.0" }, headers);
     }
 
-    if (route === "/webhook/telegram") {
+    if (route === "webhook") {
       const [status, resBody] = await handleTelegramWebhook(body);
       return makeResponse(status, resBody, headers);
     }
 
-    // All /api/* endpoints require cryptographically verified Telegram WebApp initData
-    if (route.startsWith("/api/")) {
+    // All api/* routes require cryptographically verified Telegram WebApp initData
+    if (route.startsWith("api/")) {
       const initData =
         headers["x-telegram-init-data"] ||
         headers["X-Telegram-Init-Data"] ||
@@ -683,27 +661,27 @@ module.exports.handler = async (event, _context) => {
         return makeResponse(401, { error: "Недействительная подпись Telegram WebApp (initData). Откройте страницу через Telegram." }, headers);
       }
 
-      if (route === "/api/me") {
+      if (route === "api/me") {
         const [s, b] = await handleApiMe(auth, body);
         return makeResponse(s, b, headers);
       }
-      if (route === "/api/create-invoice") {
+      if (route === "api/create-invoice") {
         const [s, b] = await handleCreateInvoice(auth, body);
         return makeResponse(s, b, headers);
       }
-      if (route === "/api/admin/subscribers") {
+      if (route === "api/admin/subscribers") {
         const [s, b] = await handleAdminSubscribers(auth, body);
         return makeResponse(s, b, headers);
       }
-      if (route === "/api/admin/update-days") {
+      if (route === "api/admin/update-days") {
         const [s, b] = await handleAdminUpdateDays(auth, body);
         return makeResponse(s, b, headers);
       }
-      if (route === "/api/admin/revoke") {
+      if (route === "api/admin/revoke") {
         const [s, b] = await handleAdminRevoke(auth, body);
         return makeResponse(s, b, headers);
       }
-      if (route === "/api/admin/grant-special") {
+      if (route === "api/admin/grant-special") {
         const [s, b] = await handleAdminGrantSpecial(auth, body);
         return makeResponse(s, b, headers);
       }

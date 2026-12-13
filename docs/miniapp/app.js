@@ -49,7 +49,8 @@
 
   async function apiCall(route, payload = {}) {
     if (!API_BASE) throw new Error("API_BASE_URL не настроен в config.js");
-    const url = `${API_BASE}?path=${encodeURIComponent(route)}`;
+    const cleanRoute = String(route || "").replace(/^\/+/, "");
+    const url = `${API_BASE}?route=${cleanRoute}`;
     const resp = await fetch(url, {
       method: "POST",
       headers: {
@@ -59,7 +60,6 @@
       body: JSON.stringify({
         ...payload,
         initData: state.initData,
-        route,
       }),
     });
     const data = await resp.json().catch(() => ({}));
@@ -149,7 +149,7 @@
     try {
       const payload = { ...extra };
       if (state.startParam) payload.start_param = state.startParam;
-      const data = await apiCall("/api/me", payload);
+      const data = await apiCall("api/me", payload);
       renderProfile(data);
       return data;
     } catch (err) {
@@ -171,7 +171,7 @@
     btnCard.disabled = true;
 
     try {
-      const res = await apiCall("/api/create-invoice", {
+      const res = await apiCall("api/create-invoice", {
         plan: state.selectedPlan,
         method,
         uid: state.profile.uid,
@@ -224,7 +224,7 @@
     listEl.innerHTML = `<div class="muted-text">Загрузка списка...</div>`;
     try {
       const query = ($("admin-search-input").value || "").trim();
-      const res = await apiCall("/api/admin/subscribers", { query });
+      const res = await apiCall("api/admin/subscribers", { query });
       state.subscribers = Array.isArray(res.subscribers) ? res.subscribers : [];
       $("admin-count").textContent = String(state.subscribers.length);
       renderSubscribers();
@@ -283,7 +283,7 @@
     const label = sub.email || sub.uid;
     if (!window.confirm(`Отобрать подписку у ${label}?`)) return;
     try {
-      await apiCall("/api/admin/revoke", { uid: sub.uid });
+      await apiCall("api/admin/revoke", { uid: sub.uid });
       showToast(`Подписка отозвана у ${label}`, "success");
       loadSubscribers();
     } catch (err) {
@@ -348,7 +348,7 @@
       const btn = $("btn-admin-grant");
       btn.disabled = true;
       try {
-        await apiCall("/api/admin/grant-special", {
+        await apiCall("api/admin/grant-special", {
           email,
           days: state.adminGrantDays,
           permanent: state.adminGrantPermanent,
@@ -384,7 +384,7 @@
       const days = Number($("days-modal-input").value);
       if (!Number.isFinite(days) || days < 1) return;
       try {
-        await apiCall("/api/admin/update-days", {
+        await apiCall("api/admin/update-days", {
           uid: state.editingSub.uid,
           days: Math.floor(days),
         });
