@@ -368,6 +368,15 @@ class ProfileScreen(
     fun show() {
         root.visibility = View.VISIBLE
         root.scrollTo(0, 0)
+        root.animate().cancel()
+        root.alpha = 0f
+        root.translationY = dp(10).toFloat()
+        root.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(200L)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .start()
         refreshViews()
         refresh(manual = false)
     }
