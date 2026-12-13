@@ -1,4 +1,4 @@
-use serde::{Deserialize, Deserializer, Serialize};
+﻿use serde::{Deserialize, Deserializer, Serialize};
 
 pub const BASE_URL: &str = "https://aniliberty.top";
 pub const SHIKIMORI_BASE_URL: &str = "https://shikimori.one";
@@ -308,6 +308,8 @@ pub struct WatchedEntry {
     pub known_released_episodes: u32,
     #[serde(default)]
     pub has_new_episode: bool,
+    #[serde(default)]
+    pub watched_episodes: Vec<u32>,
 }
 
 impl Default for WatchedEntry {
@@ -335,6 +337,7 @@ impl Default for WatchedEntry {
             total_episodes: 0,
             known_released_episodes: 0,
             has_new_episode: false,
+            watched_episodes: Vec::new(),
         }
     }
 }

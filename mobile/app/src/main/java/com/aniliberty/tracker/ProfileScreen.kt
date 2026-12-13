@@ -1,0 +1,636 @@
+package com.aniliberty.tracker
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.util.Base64
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+
+/** Local cache of the user profile (nickname / avatar / subscription) so the UI works offline. */
+object ProfileStore {
+    private const val PREFS = "lainy_profile"
+
+    fun load(ctx: Context): UserProfile {
+        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return UserProfile(
+            nickname = p.getString("nickname", "") ?: "",
+            avatarB64 = p.getString("avatar", "") ?: "",
+            tier = p.getString("tier", "free") ?: "free",
+            expiresAt = p.getLong("expires", 0L),
+            permanent = p.getBoolean("permanent", false),
+            grantedBy = p.getString("granted_by", "") ?: ""
+        )
+    }
+
+    fun save(ctx: Context, pr: UserProfile) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("nickname", pr.nickname)
+            .putString("avatar", pr.avatarB64)
+            .putString("tier", pr.effectiveTier())
+            .putLong("expires", pr.expiresAt)
+            .putBoolean("permanent", pr.permanent)
+            .putString("granted_by", pr.grantedBy)
+            .apply()
+    }
+
+    fun clear(ctx: Context) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+    }
+
+    fun decodeAvatar(b64: String): Bitmap? {
+        if (b64.isBlank()) return null
+        return try {
+            val bytes = Base64.decode(b64, Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Reads image, center-crops and scales to 256x256, returns JPEG base64 (< ~100KB). */
+    fun encodeAvatarFromUri(ctx: Context, uri: Uri): String? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            var sample = 1
+            while (bounds.outWidth / sample > 1024 && bounds.outHeight / sample > 1024) sample *= 2
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val src = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                ?: return null
+            val side = minOf(src.width, src.height)
+            val cropped = Bitmap.createBitmap(src, (src.width - side) / 2, (src.height - side) / 2, side, side)
+            val scaled = Bitmap.createScaledBitmap(cropped, 256, 256, true)
+            var quality = 88
+            var bytes: ByteArray
+            do {
+                val bos = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, bos)
+                bytes = bos.toByteArray()
+                quality -= 12
+            } while (bytes.size > 90_000 && quality > 20)
+            try { File(ctx.filesDir, "avatar.jpg").writeBytes(bytes) } catch (_: Exception) {}
+            Base64.encodeToString(bytes, Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
+fun circleOutline(view: View) {
+    view.outlineProvider = object : ViewOutlineProvider() {
+        override fun getOutline(v: View, outline: Outline) {
+            outline.setOval(0, 0, v.width, v.height)
+        }
+    }
+    view.clipToOutline = true
+}
+
+/** Profile screen: avatar, nickname, plans, payment and admin panel. Built programmatically. */
+class ProfileScreen(
+    private val activity: Activity,
+    private val pool: ExecutorService,
+    private val getSession: () -> AuthSession?,
+    private val setSession: (AuthSession) -> Unit,
+    private val getProfile: () -> UserProfile,
+    private val onProfileChanged: (UserProfile) -> Unit,
+    private val onClose: () -> Unit,
+    private val onAccount: () -> Unit,
+    private val pickAvatar: () -> Unit
+) {
+    companion object {
+        const val TELEGRAM_BOT_USERNAME = "lainy_pay_bot"
+    }
+
+    private data class Plan(val key: String, val title: String, val price: String, val oldPrice: String?, val badge: String?, val days: Int)
+
+    private val plans = listOf(
+        Plan("1m", "1 мес", "150 ₽", null, null, 30),
+        Plan("3m", "3 мес", "450 ₽", null, null, 90),
+        Plan("6m", "6 мес", "900 ₽", null, null, 180),
+        Plan("12m", "1 год", "1 620 ₽", "1 800 ₽", "−10%", 365)
+    )
+
+    private val handler = Handler(Looper.getMainLooper())
+    val root: ScrollView
+    private val content = LinearLayout(activity)
+
+    private lateinit var avatarView: ImageView
+    private lateinit var nickEdit: EditText
+    private lateinit var emailText: TextView
+    private lateinit var tierText: TextView
+    private lateinit var expiryText: TextView
+    private lateinit var payStatus: TextView
+    private lateinit var payBtn: TextView
+    private lateinit var checkBtn: TextView
+    private lateinit var planRow: LinearLayout
+    private var adminBox: LinearLayout? = null
+    private var selectedPlan = 3
+    private var polling = false
+    private var pollDeadline = 0L
+    private var pollBaseExpiry = 0L
+    private var pollBaseTier = "free"
+    private var adminDaysIdx = 0 // 0..3 -> 30/90/180/365, 4 = permanent
+    private var adminChips = ArrayList<TextView>()
+
+    private fun dp(v: Int) = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), activity.resources.displayMetrics
+    ).toInt()
+
+    private fun rounded(fill: Int, r: Int, stroke: Int? = null, strokeDp: Int = 1) = GradientDrawable().apply {
+        setColor(fill)
+        cornerRadius = dp(r).toFloat()
+        if (stroke != null) setStroke(dp(strokeDp), stroke)
+    }
+
+    private fun gradient(r: Int) = GradientDrawable(
+        GradientDrawable.Orientation.LEFT_RIGHT,
+        intArrayOf(Color.parseColor("#38BDF8"), Color.parseColor("#A855F7"))
+    ).apply { cornerRadius = dp(r).toFloat() }
+
+    private fun toast(msg: String) = Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+
+    init {
+        root = ScrollView(activity).apply {
+            setBackgroundColor(Color.parseColor("#0B0F19"))
+            isFillViewport = true
+            visibility = View.GONE
+        }
+        content.orientation = LinearLayout.VERTICAL
+        content.setPadding(dp(14), dp(12), dp(14), dp(28))
+        root.addView(content, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        build()
+    }
+
+    private fun text(t: String, size: Float, color: String, bold: Boolean = false) = TextView(activity).apply {
+        text = t
+        textSize = size
+        setTextColor(Color.parseColor(color))
+        if (bold) setTypeface(null, Typeface.BOLD)
+    }
+
+    private fun lp(top: Int = 0, w: Int = ViewGroup.LayoutParams.MATCH_PARENT) =
+        LinearLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(top) }
+
+    private fun build() {
+        content.removeAllViews()
+
+        val topRow = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
+        topRow.addView(text("← Назад", 13f, "#D7E0F0").apply {
+            background = rounded(Color.parseColor("#161E33"), 8, Color.parseColor("#232E4A"))
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            setOnClickListener { close() }
+        })
+        topRow.addView(View(activity), LinearLayout.LayoutParams(0, 0, 1f))
+        topRow.addView(text("Аккаунт / Облако", 12.5f, "#38BDF8").apply {
+            background = rounded(Color.parseColor("#121829"), 8, Color.parseColor("#38BDF8"))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            setOnClickListener { onAccount() }
+        })
+        content.addView(topRow, lp())
+
+        content.addView(text("Профиль", 22f, "#F0F6FF", true), lp(12))
+
+        // Avatar
+        avatarView = ImageView(activity).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = rounded(Color.parseColor("#161E33"), 48, Color.parseColor("#A855F7"), 2)
+            circleOutline(this)
+            setOnClickListener { pickAvatar() }
+        }
+        content.addView(avatarView, LinearLayout.LayoutParams(dp(96), dp(96)).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = dp(14)
+        })
+        content.addView(text("Нажмите на аватар, чтобы изменить", 11f, "#7E8DA8").apply { gravity = Gravity.CENTER_HORIZONTAL }, lp(6))
+
+        // Nickname
+        nickEdit = EditText(activity).apply {
+            hint = "Никнейм"
+            setHintTextColor(Color.parseColor("#78808E"))
+            setTextColor(Color.parseColor("#F0F4FA"))
+            textSize = 15f
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT
+            filters = arrayOf(android.text.InputFilter.LengthFilter(24))
+            background = rounded(Color.parseColor("#121829"), 10, Color.parseColor("#232E4A"))
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+        }
+        val nickRow = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
+        nickRow.addView(nickEdit, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        nickRow.addView(text("Сохранить", 13f, "#0B0F19", true).apply {
+            background = gradient(10)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setOnClickListener { saveNickname() }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
+        content.addView(nickRow, lp(14))
+
+        emailText = text("", 12.5f, "#9AA5B8")
+        content.addView(emailText, lp(8))
+
+        // Subscription info card
+        val infoCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#161E33"), 12, Color.parseColor("#232E4A"))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        tierText = text("", 16f, "#F0F6FF", true)
+        expiryText = text("", 12.5f, "#B9C4D7")
+        infoCard.addView(tierText)
+        infoCard.addView(expiryText, lp(4))
+        content.addView(infoCard, lp(14))
+
+        // Plans
+        content.addView(text("Тарифы", 16f, "#F0F6FF", true), lp(18))
+        planRow = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(planRow, lp(8))
+        renderPlans()
+
+        payBtn = text("Оформить / Продлить в Telegram", 15f, "#0B0F19", true).apply {
+            gravity = Gravity.CENTER
+            background = gradient(12)
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            setOnClickListener { startPayment() }
+        }
+        content.addView(payBtn, lp(10))
+
+        checkBtn = text("Проверить статус подписки", 13.5f, "#38BDF8").apply {
+            gravity = Gravity.CENTER
+            background = rounded(Color.parseColor("#121829"), 12, Color.parseColor("#38BDF8"))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setOnClickListener { refresh(manual = true) }
+        }
+        content.addView(checkBtn, lp(8))
+        payStatus = text("", 12.5f, "#9AA5B8").apply { gravity = Gravity.CENTER_HORIZONTAL }
+        content.addView(payStatus, lp(8))
+
+        adminBox = null
+        refreshViews()
+    }
+
+    private fun renderPlans() {
+        planRow.removeAllViews()
+        var rowLayout: LinearLayout? = null
+        for ((i, p) in plans.withIndex()) {
+            if (i % 2 == 0) {
+                rowLayout = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+                planRow.addView(rowLayout, lp(if (i == 0) 0 else 8))
+            }
+            val sel = i == selectedPlan
+            val card = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                background = rounded(
+                    Color.parseColor(if (sel) "#1A2440" else "#121829"), 12,
+                    Color.parseColor(if (sel) "#A855F7" else "#232E4A"), if (sel) 2 else 1
+                )
+                setPadding(dp(8), dp(12), dp(8), dp(12))
+                setOnClickListener { selectedPlan = i; renderPlans() }
+            }
+            card.addView(text(p.title, 14f, "#B9C4D7", true).apply { gravity = Gravity.CENTER })
+            if (p.oldPrice != null) {
+                card.addView(text(p.oldPrice, 12f, "#7E8DA8").apply {
+                    paintFlags = paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
+                    gravity = Gravity.CENTER
+                }, lp(4))
+            }
+            card.addView(text(p.price, 19f, "#F0F6FF", true).apply { gravity = Gravity.CENTER }, lp(if (p.oldPrice == null) 6 else 0))
+            if (p.badge != null) {
+                card.addView(text(p.badge, 11.5f, "#FFFFFF", true).apply {
+                    background = GradientDrawable(
+                        GradientDrawable.Orientation.LEFT_RIGHT,
+                        intArrayOf(Color.parseColor("#A855F7"), Color.parseColor("#EC4899"))
+                    ).apply { cornerRadius = dp(6).toFloat() }
+                    setPadding(dp(8), dp(2), dp(8), dp(2))
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(5) })
+            }
+            val params = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (i % 2 == 0) marginEnd = dp(4) else marginStart = dp(4)
+            }
+            rowLayout!!.addView(card, params)
+        }
+    }
+
+    private fun fmtDate(sec: Long): String =
+        SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date(sec * 1000L))
+
+    /** Re-reads profile + session into the widgets. */
+    fun refreshViews() {
+        if (!::tierText.isInitialized) return
+        val s = getSession()
+        val pr = getProfile()
+        val bmp = ProfileStore.decodeAvatar(pr.avatarB64)
+        if (bmp != null) avatarView.setImageBitmap(bmp) else avatarView.setImageResource(R.drawable.ic_header_logo)
+        if (!nickEdit.hasFocus()) nickEdit.setText(pr.nickname)
+        emailText.text = if (s != null) "Почта: ${s.email}" else "Вы не вошли в аккаунт — войдите, чтобы сохранять профиль в облаке"
+        tierText.text = "Тариф: ${pr.tierLabel()}"
+        val now = nowUnix()
+        expiryText.text = when {
+            !pr.isActive(now) -> "Подписка не активна. Premium отключает рекламу перед сериями."
+            pr.permanent -> "Действует: навсегда"
+            else -> "Действует до ${fmtDate(pr.expiresAt)} • осталось дней: ${pr.daysLeft(now)}"
+        }
+        val isAdmin = s?.email?.trim()?.lowercase() == ADMIN_EMAIL
+        if (isAdmin && adminBox == null) {
+            adminBox = buildAdminPanel().also { content.addView(it, lp(20)) }
+        } else if (!isAdmin && adminBox != null) {
+            content.removeView(adminBox)
+            adminBox = null
+        }
+    }
+
+    fun show() {
+        root.visibility = View.VISIBLE
+        root.scrollTo(0, 0)
+        refreshViews()
+        refresh(manual = false)
+    }
+
+    fun close() {
+        stopPolling()
+        root.visibility = View.GONE
+        onClose()
+    }
+
+    val isShown: Boolean get() = root.visibility == View.VISIBLE
+
+    fun onResume() {
+        if (isShown) refresh(manual = false)
+    }
+
+    fun onAvatarPicked(uri: Uri) {
+        val s = getSession()
+        pool.execute {
+            val b64 = ProfileStore.encodeAvatarFromUri(activity, uri)
+            handler.post {
+                if (b64 == null) {
+                    toast("Не удалось прочитать изображение")
+                    return@post
+                }
+                val np = getProfile().copy(avatarB64 = b64)
+                onProfileChanged(np)
+                refreshViews()
+                if (s != null) {
+                    pool.execute {
+                        val res = FirebaseClient.pushProfileFields(s, mapOf("avatar" to b64, "email" to s.email.lowercase()))
+                        handler.post {
+                            when (res) {
+                                is ApiResult.Ok -> { setSession(res.value); toast("Аватар сохранён") }
+                                is ApiResult.Err -> toast("Аватар сохранён локально (${res.message})")
+                            }
+                        }
+                    }
+                } else toast("Аватар сохранён локально")
+            }
+        }
+    }
+
+    private fun saveNickname() {
+        val nick = nickEdit.text.toString().trim()
+        onProfileChanged(getProfile().copy(nickname = nick))
+        nickEdit.clearFocus()
+        val s = getSession()
+        if (s == null) { toast("Никнейм сохранён локально"); refreshViews(); return }
+        pool.execute {
+            val res = FirebaseClient.pushProfileFields(s, mapOf("nickname" to nick, "email" to s.email.lowercase()))
+            handler.post {
+                when (res) {
+                    is ApiResult.Ok -> { setSession(res.value); toast("Никнейм сохранён") }
+                    is ApiResult.Err -> toast("Сохранено локально (${res.message})")
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ payment
+
+    private fun startPayment() {
+        val s = getSession()
+        if (s == null) {
+            toast("Сначала войдите в аккаунт")
+            onAccount()
+            return
+        }
+        val plan = plans[selectedPlan].key
+        val before = getProfile()
+        val url = "https://t.me/$TELEGRAM_BOT_USERNAME?startapp=pay_${s.userId}_$plan"
+        try {
+            activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            payStatus.setTextColor(Color.parseColor("#9AA5B8"))
+            payStatus.text = "Открыт Telegram Mini App (@$TELEGRAM_BOT_USERNAME). Статус обновится автоматически."
+            pollBaseExpiry = if (before.isActive()) before.expiresAt else 0L
+            pollBaseTier = before.effectiveTier()
+            startPolling()
+        } catch (_: Exception) {
+            payStatus.setTextColor(Color.parseColor("#E17878"))
+            payStatus.text = "Не удалось открыть Telegram. Установите Telegram или откройте @$TELEGRAM_BOT_USERNAME."
+        }
+    }
+
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            if (!polling) return
+            if (System.currentTimeMillis() > pollDeadline) {
+                stopPolling()
+                payStatus.text = "Время ожидания истекло. Нажмите «Проверить оплату»."
+                return
+            }
+            refresh(manual = false)
+            handler.postDelayed(this, 5000L)
+        }
+    }
+
+    private fun startPolling() {
+        polling = true
+        pollDeadline = System.currentTimeMillis() + 10 * 60_000L
+        handler.removeCallbacks(pollRunnable)
+        handler.postDelayed(pollRunnable, 5000L)
+    }
+
+    private fun stopPolling() {
+        polling = false
+        handler.removeCallbacks(pollRunnable)
+    }
+
+    /** Fetch profile from Firestore, update caches and UI; detects completed payment while polling. */
+    fun refresh(manual: Boolean) {
+        val s = getSession() ?: run {
+            if (manual) toast("Войдите в аккаунт")
+            return
+        }
+        pool.execute {
+            val res = FirebaseClient.fetchProfile(s)
+            handler.post {
+                when (res) {
+                    is ApiResult.Ok -> {
+                        setSession(res.value.first)
+                        val remote = res.value.second
+                        // keep local avatar/nickname if remote is empty
+                        val local = getProfile()
+                        val merged = remote.copy(
+                            nickname = remote.nickname.ifBlank { local.nickname },
+                            avatarB64 = remote.avatarB64.ifBlank { local.avatarB64 }
+                        )
+                        onProfileChanged(merged)
+                        refreshViews()
+                        val paid = merged.isActive() && (
+                            merged.permanent || merged.expiresAt > pollBaseExpiry + 60 || merged.effectiveTier() != pollBaseTier
+                            )
+                        if (polling && paid) {
+                            stopPolling()
+                            payStatus.setTextColor(Color.parseColor("#78E1A5"))
+                            payStatus.text = "Оплата получена! Подписка активна."
+                        } else if (manual) {
+                            payStatus.setTextColor(Color.parseColor("#9AA5B8"))
+                            payStatus.text = if (merged.isActive()) "Профиль обновлён." else "Оплата пока не найдена."
+                        }
+                    }
+                    is ApiResult.Err -> if (manual) {
+                        payStatus.setTextColor(Color.parseColor("#E17878"))
+                        payStatus.text = res.message
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ admin
+
+    private fun buildAdminPanel(): LinearLayout {
+        val box = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#161E33"), 12, Color.parseColor("#EC4899"))
+            setPadding(dp(14), dp(12), dp(14), dp(14))
+        }
+        box.addView(text("👑 Админ-панель: Выдача подписки", 15f, "#F0F6FF", true))
+        val emailEdit = EditText(activity).apply {
+            hint = "Email пользователя"
+            setHintTextColor(Color.parseColor("#78808E"))
+            setTextColor(Color.parseColor("#F0F4FA"))
+            textSize = 14f
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+            background = rounded(Color.parseColor("#0B0F19"), 8, Color.parseColor("#232E4A"))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        box.addView(emailEdit, lp(10))
+
+        val labels = listOf("30 дн.", "90 дн.", "180 дн.", "365 дн.", "Навсегда")
+        val days = listOf(30, 90, 180, 365, 0)
+        adminChips = ArrayList()
+        val chipsRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        fun paintChips() {
+            for ((i, c) in adminChips.withIndex()) {
+                val sel = i == adminDaysIdx
+                c.background = rounded(Color.parseColor(if (sel) "#2A1B4D" else "#121829"), 8, Color.parseColor(if (sel) "#A855F7" else "#232E4A"))
+                c.setTextColor(Color.parseColor(if (sel) "#F5E9FF" else "#B9C4D7"))
+            }
+        }
+        for ((i, l) in labels.withIndex()) {
+            val c = text(l, 11.5f, "#B9C4D7").apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                setOnClickListener { adminDaysIdx = i; paintChips() }
+            }
+            adminChips.add(c)
+            chipsRow.addView(c, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (i > 0) marginStart = dp(4)
+            })
+        }
+        paintChips()
+        box.addView(chipsRow, lp(10))
+
+        val status = text("", 12.5f, "#9AA5B8")
+
+        fun run(grant: Boolean) {
+            val s = getSession() ?: return
+            val target = emailEdit.text.toString().trim().lowercase()
+            if (target.isEmpty() || !target.contains("@")) {
+                status.setTextColor(Color.parseColor("#E17878")); status.text = "Введите корректный email"; return
+            }
+            status.setTextColor(Color.parseColor("#9AA5B8")); status.text = "Выполняется..."
+            val d = days[adminDaysIdx]
+            pool.execute {
+                val lookup = FirebaseClient.findUidByEmail(s, target)
+                var sess = s
+                var msg: String
+                var ok = false
+                when (lookup) {
+                    is ApiResult.Err -> msg = lookup.message
+                    is ApiResult.Ok -> {
+                        sess = lookup.value.first
+                        val uid = lookup.value.second
+                        if (uid == null) {
+                            msg = "Пользователь с такой почтой не найден (он должен хотя бы раз войти в обновлённое приложение)."
+                        } else {
+                            val r = if (grant) {
+                                FirebaseClient.adminSetSubscription(
+                                    sess, uid, "special",
+                                    if (d == 0) 0L else nowUnix() + d * 86400L,
+                                    d == 0
+                                )
+                            } else {
+                                FirebaseClient.adminSetSubscription(sess, uid, "free", 0L, false)
+                            }
+                            when (r) {
+                                is ApiResult.Ok -> {
+                                    sess = r.value; ok = true
+                                    msg = if (grant) "Выдан тариф «Специальный» (${labels[adminDaysIdx]}) для $target" else "Подписка отозвана у $target"
+                                }
+                                is ApiResult.Err -> msg = r.message
+                            }
+                        }
+                    }
+                }
+                handler.post {
+                    setSession(sess)
+                    status.setTextColor(Color.parseColor(if (ok) "#78E1A5" else "#E17878"))
+                    status.text = msg
+                }
+            }
+        }
+
+        val grantBtn = text("Выдать тариф «Специальный»", 13.5f, "#0B0F19", true).apply {
+            gravity = Gravity.CENTER
+            background = gradient(10)
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            setOnClickListener { run(true) }
+        }
+        val revokeBtn = text("Отозвать подписку", 13.5f, "#F08282").apply {
+            gravity = Gravity.CENTER
+            background = rounded(Color.parseColor("#2A1620"), 10, Color.parseColor("#5C2D34"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setOnClickListener { run(false) }
+        }
+        box.addView(grantBtn, lp(12))
+        box.addView(revokeBtn, lp(8))
+        box.addView(status, lp(8))
+        return box
+    }
+}

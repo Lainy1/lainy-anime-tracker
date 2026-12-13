@@ -1,0 +1,12 @@
+{
+  "name": "lainy-yandex-cloud-telegram-bot",
+  "version": "1.7.0",
+  "description": "Yandex Cloud Functions backend for Lainy Anime Tracker Telegram Bot & Mini App",
+  "main": "index.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "firebase-admin": "^12.7.0"
+  }
+}

@@ -7,6 +7,12 @@ const val BASE_URL = "https://aniliberty.top"
 const val SHIKIMORI_BASE_URL = "https://shikimori.one"
 const val SHIKIMORI_FALLBACK_URL = "https://shikimori.io"
 
+const val APP_USER_AGENT = "LainyAnimeTracker/1.7.0"
+const val PAYMENT_API_URL = "https://lainy-pay.example.workers.dev"
+const val PAYMENT_RETURN_URL = "https://sashalainy.github.io/lainy-anime-tracker/paid.html"
+const val PLAYER_VAST_TAG_URL = "https://sashalainy.github.io/lainy-anime-tracker/vast.xml"
+const val ADMIN_EMAIL = "aleksandrlapoha53@gmail.com"
+
 const val STATUS_WATCHING = "watching"
 const val STATUS_PLANNED = "planned"
 const val STATUS_WATCHED = "watched"
@@ -104,7 +110,8 @@ data class WatchedEntry(
     val preferredDub: String = "",
     val totalEpisodes: Int = 0,
     val knownReleasedEpisodes: Int = 0,
-    val hasNewEpisode: Boolean = false
+    val hasNewEpisode: Boolean = false,
+    val watchedEpisodes: List<Int> = emptyList()
 ) {
     fun effectiveTotalEpisodes(): Int = maxOf(totalEpisodes, episodesTotal ?: 0)
 
@@ -149,6 +156,9 @@ data class WatchedEntry(
         put("total_episodes", effectiveTotalEpisodes())
         put("known_released_episodes", knownReleasedEpisodes)
         put("has_new_episode", hasNewEpisode)
+        if (watchedEpisodes.isNotEmpty()) {
+            put("watched_episodes", JSONArray(watchedEpisodes.distinct().sorted()))
+        }
     }
 
     companion object {
@@ -194,7 +204,10 @@ data class WatchedEntry(
                 preferredDub = obj.optStringOrNull("preferred_dub") ?: "",
                 totalEpisodes = resolvedTotalEp,
                 knownReleasedEpisodes = obj.optInt("known_released_episodes", 0).coerceAtLeast(0),
-                hasNewEpisode = obj.optBoolean("has_new_episode", false)
+                hasNewEpisode = obj.optBoolean("has_new_episode", false),
+                watchedEpisodes = obj.optJSONArray("watched_episodes")?.let { a ->
+                    (0 until a.length()).map { a.optInt(it, 0) }.filter { it > 0 }.distinct().sorted()
+                } ?: emptyList()
             )
         }
 

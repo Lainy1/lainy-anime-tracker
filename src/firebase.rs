@@ -1,4 +1,4 @@
-use std::fs;
+﻿use std::fs;
 use std::io::Read;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,7 +9,7 @@ use crate::firebase_config::FirebaseConfig;
 use crate::models::WatchedEntry;
 use crate::storage;
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.6.3";
+const USER_AGENT: &str = "LainyAnimeTracker/1.7.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthSession {
@@ -438,4 +438,308 @@ pub fn push_cloud_watched(
     }
 
     Ok((active, ts))
+}
+
+// ===================== v1.7.0: profile, subscription, admin =====================
+
+pub const ADMIN_EMAIL: &str = "aleksandrlapoha53@gmail.com";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProfileData {
+    #[serde(default)]
+    pub nickname: String,
+    /// base64 of 256x256 JPEG (no data: prefix)
+    #[serde(default)]
+    pub avatar: String,
+    /// "free" | "premium" | "special"
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default)]
+    pub expires_at: u64,
+    #[serde(default)]
+    pub permanent: bool,
+}
+
+impl ProfileData {
+    /// Effective active tier: "premium" / "special" or "free" when absent/expired.
+    pub fn effective_tier(&self) -> &'static str {
+        let t = self.tier.trim().to_lowercase();
+        let active = self.permanent || self.expires_at > now_unix();
+        match t.as_str() {
+            "premium" if active => "premium",
+            "special" if active => "special",
+            _ => "free",
+        }
+    }
+
+    pub fn is_premium_active(&self) -> bool {
+        self.effective_tier() != "free"
+    }
+
+    pub fn tier_label(&self) -> &'static str {
+        match self.effective_tier() {
+            "premium" => "Premium",
+            "special" => "Специальный",
+            _ => "Бесплатный",
+        }
+    }
+
+    pub fn days_left(&self) -> Option<u64> {
+        if !self.is_premium_active() || self.permanent {
+            return None;
+        }
+        let left = self.expires_at.saturating_sub(now_unix());
+        Some(left.div_ceil(86400))
+    }
+}
+
+pub fn profile_cache_path() -> std::path::PathBuf {
+    storage::data_dir().join("profile.json")
+}
+
+pub fn avatar_cache_path() -> std::path::PathBuf {
+    storage::data_dir().join("avatar.jpg")
+}
+
+pub fn load_profile_cache() -> ProfileData {
+    fs::read_to_string(profile_cache_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<ProfileData>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_profile_cache(p: &ProfileData) {
+    if let Ok(s) = serde_json::to_string(p) {
+        let _ = fs::write(profile_cache_path(), s);
+    }
+}
+
+pub fn clear_profile_cache() {
+    let _ = fs::remove_file(profile_cache_path());
+    let _ = fs::remove_file(avatar_cache_path());
+}
+
+/// Authorized Firestore/REST call with auto refresh on 401.
+fn authed_call(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+) -> Result<(AuthSession, u16, String), String> {
+    if !config.is_configured() {
+        return Err("Firebase не настроен.".to_string());
+    }
+    let mut active = ensure_fresh_session(config, session)?;
+    let do_call = |token: &str| {
+        let req = agent()
+            .request(method, url)
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Content-Type", "application/json");
+        match body {
+            Some(b) => read_ureq_response(req.send_string(b)),
+            None => read_ureq_response(req.call()),
+        }
+    };
+    let (mut status, mut resp) = do_call(&active.id_token)?;
+    if status == 401 {
+        active = refresh_session(config, &active)?;
+        let retry = do_call(&active.id_token)?;
+        status = retry.0;
+        resp = retry.1;
+    }
+    Ok((active, status, resp))
+}
+
+fn fv_string(fields: &serde_json::Value, key: &str) -> Option<String> {
+    fields
+        .get(key)?
+        .get("stringValue")?
+        .as_str()
+        .map(|s| s.to_string())
+}
+
+fn fv_int(fields: &serde_json::Value, key: &str) -> Option<u64> {
+    let v = fields.get(key)?.get("integerValue")?;
+    v.as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| v.as_u64())
+}
+
+fn fv_bool(fields: &serde_json::Value, key: &str) -> Option<bool> {
+    fields.get(key)?.get("booleanValue")?.as_bool()
+}
+
+fn parse_profile_fields(fields: &serde_json::Value) -> ProfileData {
+    ProfileData {
+        nickname: fv_string(fields, "nickname").unwrap_or_default(),
+        avatar: fv_string(fields, "avatar").unwrap_or_default(),
+        tier: fv_string(fields, "subscription_tier").unwrap_or_default(),
+        expires_at: fv_int(fields, "subscription_expires_at").unwrap_or(0),
+        permanent: fv_bool(fields, "subscription_permanent").unwrap_or(false),
+    }
+}
+
+pub fn fetch_profile(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+) -> Result<(AuthSession, ProfileData), String> {
+    let url = firestore_doc_url(config, &session.user_id);
+    let (active, status, body) = authed_call(config, session, "GET", &url, None)?;
+    if status == 404 {
+        return Ok((active, ProfileData::default()));
+    }
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let doc: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка разбора профиля: {e}"))?;
+    let profile = doc
+        .get("fields")
+        .map(parse_profile_fields)
+        .unwrap_or_default();
+    Ok((active, profile))
+}
+
+/// Writes only nickname / avatar / email (never subscription fields).
+pub fn push_profile_fields(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    nickname: Option<&str>,
+    avatar_b64: Option<&str>,
+) -> Result<AuthSession, String> {
+    let mut mask = vec!["email".to_string()];
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "email".into(),
+        json!({ "stringValue": session.email.trim().to_lowercase() }),
+    );
+    if let Some(n) = nickname {
+        mask.push("nickname".into());
+        fields.insert("nickname".into(), json!({ "stringValue": n }));
+    }
+    if let Some(a) = avatar_b64 {
+        mask.push("avatar".into());
+        fields.insert("avatar".into(), json!({ "stringValue": a }));
+    }
+    let query = mask
+        .iter()
+        .map(|m| format!("updateMask.fieldPaths={m}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let url = format!("{}?{}", firestore_doc_url(config, &session.user_id), query);
+    let payload = json!({ "fields": serde_json::Value::Object(fields) }).to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+/// Admin: find a user's uid by email field (structured runQuery on `users`).
+pub fn lookup_uid_by_email(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    email: &str,
+) -> Result<(AuthSession, Option<String>), String> {
+    let url = format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents:runQuery",
+        config.project_id
+    );
+    let payload = json!({
+        "structuredQuery": {
+            "from": [{ "collectionId": "users" }],
+            "where": { "fieldFilter": {
+                "field": { "fieldPath": "email" },
+                "op": "EQUAL",
+                "value": { "stringValue": email.trim().to_lowercase() }
+            }},
+            "limit": 1
+        }
+    })
+    .to_string();
+    let (active, status, body) = authed_call(config, session, "POST", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let arr: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка разбора поиска: {e}"))?;
+    let uid = arr
+        .as_array()
+        .and_then(|a| {
+            a.iter().find_map(|item| {
+                item.get("document")?
+                    .get("name")?
+                    .as_str()
+                    .and_then(|n| n.rsplit('/').next())
+                    .map(|s| s.to_string())
+            })
+        });
+    Ok((active, uid))
+}
+
+/// Admin: grant ("special") or revoke ("free") subscription on another user's doc.
+pub fn admin_set_subscription(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    target_uid: &str,
+    tier: &str,
+    expires_at: u64,
+    permanent: bool,
+) -> Result<AuthSession, String> {
+    let url = format!(
+        "{}?updateMask.fieldPaths=subscription_tier&updateMask.fieldPaths=subscription_expires_at&updateMask.fieldPaths=subscription_permanent&updateMask.fieldPaths=granted_by",
+        firestore_doc_url(config, target_uid)
+    );
+    let payload = json!({ "fields": {
+        "subscription_tier": { "stringValue": tier },
+        "subscription_expires_at": { "integerValue": expires_at.to_string() },
+        "subscription_permanent": { "booleanValue": permanent },
+        "granted_by": { "stringValue": ADMIN_EMAIL }
+    }})
+    .to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+/// POST {api}/create-payment -> (confirmation_url, payment_id)
+pub fn create_payment(
+    api_url: &str,
+    session: &AuthSession,
+    plan: &str,
+    return_url: &str,
+) -> Result<(String, String), String> {
+    let url = format!("{}/create-payment", api_url.trim_end_matches('/'));
+    let payload = json!({
+        "uid": session.user_id,
+        "email": session.email.trim().to_lowercase(),
+        "plan": plan,
+        "return_url": return_url
+    })
+    .to_string();
+    let (status, body) = read_ureq_response(
+        agent()
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&payload),
+    )?;
+    if status >= 400 {
+        return Err(format!("Платёжный сервис вернул ошибку ({status}): {body}"));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка ответа платёжного сервиса: {e}"))?;
+    let conf = v
+        .get("confirmation_url")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "В ответе нет confirmation_url".to_string())?
+        .to_string();
+    let pid = v
+        .get("payment_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    Ok((conf, pid))
 }

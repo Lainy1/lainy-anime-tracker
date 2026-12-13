@@ -1,13 +1,14 @@
 :root {
-  --bg: #0B0D13;
-  --bg-alt: #10131E;
-  --card: #161B2A;
-  --border: #28324E;
-  --cyan: #00E5FF;
-  --purple: #D500F9;
-  --pink: #FF007F;
+  --bg: #0B0F19;
+  --bg-alt: #0E1424;
+  --card: #121829;
+  --card-hover: #161E33;
+  --border: #232E4A;
+  --cyan: #38BDF8;
+  --purple: #A855F7;
+  --pink: #EC4899;
   --text: #F0F6FF;
-  --muted: #9BA8C4;
+  --muted: #94A3B8;
 }
 
 * {
@@ -31,17 +32,17 @@ body {
 
 .bg-glow {
   position: fixed;
-  width: 460px;
-  height: 460px;
+  width: 480px;
+  height: 480px;
   border-radius: 50%;
-  filter: blur(130px);
-  opacity: 0.16;
+  filter: blur(135px);
+  opacity: 0.18;
   pointer-events: none;
   z-index: -1;
 }
 
 .bg-glow-cyan {
-  top: -120px;
+  top: -130px;
   left: -100px;
   background: var(--cyan);
 }
@@ -63,9 +64,9 @@ body {
   position: sticky;
   top: 0;
   z-index: 20;
-  background: rgba(11, 13, 19, 0.82);
-  backdrop-filter: blur(12px);
-  border-bottom: 1px solid rgba(40, 50, 78, 0.7);
+  background: rgba(11, 15, 25, 0.84);
+  backdrop-filter: blur(14px);
+  border-bottom: 1px solid rgba(35, 46, 74, 0.8);
 }
 
 .topbar-inner {
@@ -86,9 +87,11 @@ body {
   font-size: 1.08rem;
 }
 
+/* Squircle logo — no circular crop */
 .brand-logo {
-  border-radius: 50%;
-  box-shadow: 0 0 14px rgba(0, 229, 255, 0.35);
+  border-radius: 10px;
+  box-shadow: 0 0 16px rgba(56, 189, 248, 0.32);
+  object-fit: cover;
 }
 
 .sparkle {
@@ -113,7 +116,7 @@ body {
 }
 
 .hero {
-  padding: 64px 0 48px;
+  padding: 68px 0 52px;
   text-align: center;
 }
 
@@ -123,26 +126,28 @@ body {
   align-items: center;
 }
 
+/* Squircle frame with neon cyan -> purple -> pink gradient */
 .hero-logo-wrap {
   padding: 4px;
-  border-radius: 50%;
+  border-radius: 32px;
   background: linear-gradient(135deg, var(--cyan), var(--purple), var(--pink));
-  box-shadow: 0 0 36px rgba(0, 229, 255, 0.28), 0 0 48px rgba(213, 0, 249, 0.22);
-  margin-bottom: 20px;
+  box-shadow: 0 0 38px rgba(56, 189, 248, 0.28), 0 0 52px rgba(168, 85, 247, 0.24);
+  margin-bottom: 22px;
 }
 
 .hero-logo {
   display: block;
-  border-radius: 50%;
+  border-radius: 28px;
   background: var(--bg);
+  object-fit: cover;
 }
 
 .version-badge {
   display: inline-block;
-  padding: 5px 14px;
+  padding: 5px 15px;
   border-radius: 999px;
-  background: rgba(0, 229, 255, 0.1);
-  border: 1px solid rgba(0, 229, 255, 0.45);
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.45);
   color: var(--cyan);
   font-size: 0.85rem;
   font-weight: 600;
@@ -150,10 +155,10 @@ body {
 }
 
 h1 {
-  font-size: clamp(2rem, 4.5vw, 3.1rem);
+  font-size: clamp(2.1rem, 4.6vw, 3.2rem);
   font-weight: 800;
   letter-spacing: -0.02em;
-  background: linear-gradient(90deg, #FFFFFF 0%, var(--cyan) 50%, #F09EFF 100%);
+  background: linear-gradient(90deg, #FFFFFF 0%, var(--cyan) 45%, var(--purple) 82%, var(--pink) 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
@@ -161,10 +166,10 @@ h1 {
 }
 
 .hero-subtitle {
-  max-width: 640px;
+  max-width: 660px;
   color: var(--muted);
-  font-size: clamp(1rem, 2vw, 1.16rem);
-  margin-bottom: 32px;
+  font-size: clamp(1rem, 2vw, 1.15rem);
+  margin-bottom: 34px;
 }
 
 .download-actions {
@@ -183,7 +188,7 @@ h1 {
   border-radius: 14px;
   text-decoration: none;
   color: #FFFFFF;
-  min-width: 270px;
+  min-width: 274px;
   transition: transform 0.18s ease, box-shadow 0.2s ease, border-color 0.2s ease;
 }
 
@@ -192,23 +197,23 @@ h1 {
 }
 
 .btn-primary {
-  background: linear-gradient(135deg, #0099CC, #7B1FA2);
-  border: 1px solid rgba(0, 229, 255, 0.6);
-  box-shadow: 0 8px 26px rgba(0, 229, 255, 0.2);
+  background: linear-gradient(135deg, var(--cyan), var(--purple));
+  border: 1px solid rgba(56, 189, 248, 0.65);
+  box-shadow: 0 8px 28px rgba(56, 189, 248, 0.24);
 }
 
 .btn-primary:hover {
-  box-shadow: 0 10px 32px rgba(0, 229, 255, 0.35);
+  box-shadow: 0 12px 34px rgba(56, 189, 248, 0.38);
 }
 
 .btn-secondary {
-  background: linear-gradient(135deg, #3A1552, #9B0059);
-  border: 1px solid rgba(213, 0, 249, 0.55);
-  box-shadow: 0 8px 26px rgba(213, 0, 249, 0.18);
+  background: linear-gradient(135deg, var(--purple), var(--pink));
+  border: 1px solid rgba(168, 85, 247, 0.65);
+  box-shadow: 0 8px 28px rgba(168, 85, 247, 0.24);
 }
 
 .btn-secondary:hover {
-  box-shadow: 0 10px 32px rgba(255, 0, 127, 0.32);
+  box-shadow: 0 12px 34px rgba(236, 72, 153, 0.38);
 }
 
 .btn-icon {
@@ -230,7 +235,7 @@ h1 {
 
 .btn-text small {
   font-size: 0.8rem;
-  color: rgba(240, 246, 255, 0.8);
+  color: rgba(240, 246, 255, 0.86);
 }
 
 .section {
@@ -238,10 +243,14 @@ h1 {
 }
 
 .section-title {
-  font-size: 1.65rem;
-  font-weight: 700;
+  font-size: 1.7rem;
+  font-weight: 800;
   margin-bottom: 24px;
   text-align: center;
+  background: linear-gradient(90deg, #F0F6FF 0%, var(--cyan) 55%, var(--purple) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 
 .features-grid {
@@ -253,20 +262,23 @@ h1 {
 .card {
   background: var(--card);
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: 16px;
   padding: 22px;
-  transition: border-color 0.2s ease, transform 0.2s ease;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.22);
+  transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease, background-color 0.2s ease;
 }
 
 .card:hover {
-  border-color: rgba(0, 229, 255, 0.55);
+  background: var(--card-hover);
+  border-color: rgba(56, 189, 248, 0.55);
+  box-shadow: 0 8px 28px rgba(56, 189, 248, 0.12), 0 0 0 1px rgba(168, 85, 247, 0.2);
   transform: translateY(-2px);
 }
 
 .card-icon {
   width: 42px;
   height: 42px;
-  border-radius: 10px;
+  border-radius: 12px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -275,26 +287,27 @@ h1 {
 }
 
 .card-icon.cyan {
-  background: rgba(0, 229, 255, 0.12);
+  background: rgba(56, 189, 248, 0.14);
   color: var(--cyan);
-  border: 1px solid rgba(0, 229, 255, 0.35);
+  border: 1px solid rgba(56, 189, 248, 0.38);
 }
 
 .card-icon.purple {
-  background: rgba(213, 0, 249, 0.12);
-  color: #EA80FC;
-  border: 1px solid rgba(213, 0, 249, 0.35);
+  background: rgba(168, 85, 247, 0.14);
+  color: #C084FC;
+  border: 1px solid rgba(168, 85, 247, 0.38);
 }
 
 .card-icon.pink {
-  background: rgba(255, 0, 127, 0.12);
-  color: #FF80AB;
-  border: 1px solid rgba(255, 0, 127, 0.35);
+  background: rgba(236, 72, 153, 0.14);
+  color: #F472B6;
+  border: 1px solid rgba(236, 72, 153, 0.38);
 }
 
 .card h3 {
   font-size: 1.08rem;
   margin-bottom: 8px;
+  color: var(--text);
 }
 
 .card p {
@@ -329,7 +342,8 @@ code {
 }
 
 .changelog-card {
-  border-color: rgba(0, 229, 255, 0.35);
+  border-color: rgba(56, 189, 248, 0.4);
+  background: linear-gradient(160deg, #131B2E 0%, #121829 60%, #191632 100%);
 }
 
 .changelog-head {
@@ -342,10 +356,10 @@ code {
 
 .changelog-tag {
   display: inline-block;
-  padding: 3px 11px;
+  padding: 3px 12px;
   border-radius: 999px;
-  background: rgba(0, 229, 255, 0.14);
-  border: 1px solid rgba(0, 229, 255, 0.48);
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(168, 85, 247, 0.22));
+  border: 1px solid rgba(56, 189, 248, 0.55);
   color: var(--cyan);
   font-weight: 700;
   font-size: 0.85rem;
@@ -363,7 +377,7 @@ code {
 }
 
 .changelog-list li + li {
-  margin-top: 8px;
+  margin-top: 9px;
 }
 
 .changelog-list strong {
@@ -388,6 +402,7 @@ code {
 
 .footer-links {
   display: flex;
+  flex-wrap: wrap;
   gap: 18px;
 }
 
@@ -403,7 +418,7 @@ code {
 @media (max-width: 600px) {
   .nav-links {
     gap: 12px;
-    font-size: 0.88rem;
+    font-size: 0.86rem;
   }
   .btn {
     width: 100%;

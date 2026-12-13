@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- VAST 3.0 template for Lainy Anime Tracker pre-roll.
+     Replace MediaFile / ClickThrough / pixel URLs with your ad network values.
+     Published at https://sashalainy.github.io/lainy-anime-tracker/vast.xml -->
+<VAST version="3.0">
+  <Ad id="lainy-house-ad">
+    <InLine>
+      <AdSystem>Lainy</AdSystem>
+      <AdTitle>Lainy Premium</AdTitle>
+      <Impression><![CDATA[https://sashalainy.github.io/lainy-anime-tracker/pixel.gif?e=impression]]></Impression>
+      <Creatives>
+        <Creative>
+          <Linear>
+            <Duration>00:00:15</Duration>
+            <TrackingEvents>
+              <Tracking event="start"><![CDATA[https://sashalainy.github.io/lainy-anime-tracker/pixel.gif?e=start]]></Tracking>
+              <Tracking event="complete"><![CDATA[https://sashalainy.github.io/lainy-anime-tracker/pixel.gif?e=complete]]></Tracking>
+            </TrackingEvents>
+            <VideoClicks>
+              <ClickThrough><![CDATA[https://sashalainy.github.io/lainy-anime-tracker/]]></ClickThrough>
+              <ClickTracking><![CDATA[https://sashalainy.github.io/lainy-anime-tracker/pixel.gif?e=click]]></ClickTracking>
+            </VideoClicks>
+            <MediaFiles>
+              <MediaFile delivery="progressive" type="video/mp4" width="1280" height="720"><![CDATA[https://sashalainy.github.io/lainy-anime-tracker/ad.mp4]]></MediaFile>
+            </MediaFiles>
+          </Linear>
+        </Creative>
+      </Creatives>
+    </InLine>
+  </Ad>
+</VAST>
