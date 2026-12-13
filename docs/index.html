@@ -35,7 +35,7 @@
         <div class="hero-logo-wrap">
           <img src="assets/icon.png" alt="Логотип Lainy Anime Tracker" class="hero-logo" width="128" height="128" />
         </div>
-        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.4.0</div>
+        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.5.0</div>
         <h1>Lainy Anime Tracker</h1>
         <p class="hero-subtitle">
           Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с единым встроенным онлайн-плеером, запоминанием таймкода и автосинхронизацией прогресса
@@ -72,7 +72,7 @@
           <article class="card">
             <div class="card-icon cyan">▶</div>
             <h3>Единый встроенный видеоплеер</h3>
-            <p>Единый встроенный видеоплеер с общим списком всех озвучек (AniLiberty 1080p HLS и Kodik), переключением серий и качества прямо в окне видео и автопереключением при региональных ограничениях.</p>
+            <p>Общий список озвучек (AniLiberty 1080p HLS и Kodik) с запоминанием выбранной озвучки для каждого тайтла, пропуском опенингов (Skip OP/ED), автопереходом серий, горячими клавишами (Space, ←/→, F, Esc, M, N), режимом «Поверх всех окон» / PiP и просмотром трейлеров.</p>
           </article>
 
           <article class="card">
@@ -110,18 +110,18 @@
 
     <section id="changelog" class="section">
       <div class="container">
-        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.4.0</h2>
+        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.5.0</h2>
         <div class="card changelog-card">
           <div class="changelog-head">
-            <span class="changelog-tag">v1.4.0</span>
-            <span class="changelog-sub">Единый встроенный плеер для Windows и Android</span>
+            <span class="changelog-tag">v1.5.0</span>
+            <span class="changelog-sub">Восстановление поиска Shikimori, умный плеер, PiP и трейлеры</span>
           </div>
           <ul class="changelog-list">
-            <li><strong>Единый видеоплеер со всеми озвучками внутри:</strong> на Windows и Android убраны внешние переключатели и выпадающие списки — теперь все озвучки из <strong>AniLiberty 1080p HLS</strong> и <strong>Kodik</strong> объединены в одном списке «Озвучка» в верхней панели самого плеера (AniLibria идёт первой по умолчанию).</li>
-            <li><strong>Управление сериями и качеством в окне видео:</strong> переключение серий (<code>← Пред.</code>, выпадающий список и <code>След. →</code>) и выбор качества <code>1080p</code> / <code>720p</code> / <code>480p</code> прямо внутри плеера с сохранением прогресса и синхронизацией через Cloud Firestore.</li>
-            <li><strong>Исправлена геометрия плеера на Windows:</strong> удалена лишняя кнопка разворачивания, плеер всегда занимает 100% ширины правой колонки в пропорциях 16:9, а полный экран работает по двойному клику на видео или кнопке плеера (<code>Esc</code> для выхода).</li>
-            <li><strong>Исправление зависания Kodik и автопереключение:</strong> автопоиск <code>shikimori_id</code>, корректный <code>Referer</code> и локальный HTTP-сервер на Windows, таймаут загрузки 6 секунд и автоматическое переключение на рабочую озвучку AniLiberty при блокировке региона (<code>Error code</code>).</li>
-            <li><strong>Обновлённая структура пакета:</strong> пакет Rust переименован в <code>lainy-anime-tracker</code> с сохранением бинарного файла <code>Lainy Anime Tracker.exe</code>.</li>
+            <li><strong>Глобальный поиск по Shikimori и AniLiberty:</strong> параллельные запросы к обоим API с корректным <code>User-Agent</code>, автоматическим фолбэком <code>shikimori.one</code> ↔ <code>shikimori.io</code> и объединением выдачи без потери тайтлов, отсутствующих на AniLiberty.</li>
+            <li><strong>Точный подсчёт «Всего» и категорий:</strong> автоматическая очистка дубликатов и пустых статусов при загрузке и синхронизации, точное совпадение счётчиков в шапке и вкладках с фактически отображаемым списком.</li>
+            <li><strong>Надёжный ввод заметок:</strong> исправлен ввод текста в поле заметки на Windows (прямой буфер карточки и защита от перехвата фокуса WebView2) и Android (без перезаписи во время активного набора).</li>
+            <li><strong>Запоминание озвучки, Skip OP/ED и автопереход:</strong> выбранная озвучка сохраняется в <code>preferred_dub</code> и синхронизируется между устройствами, добавлены кнопка пропуска опенинга/эндинга с тумблером «Автопропуск OP» и обратный отсчёт 5 секунд перед следующей серией.</li>
+            <li><strong>Горячие клавиши, выход по Esc, «Поверх окон» / PiP и трейлеры:</strong> управление плеером с клавиатуры (<code>Space</code>, <code>←</code>/<code>→</code>, <code>F</code>, <code>Esc</code>, <code>M</code>, <code>N</code>), гарантированный выход из полноэкранного режима по <code>Esc</code>, мини-окно «Поверх всех окон» на Windows, системный Picture-in-Picture на Android и кнопка <code>🎬 Трейлер</code> в карточках тайтлов.</li>
           </ul>
         </div>
       </div>

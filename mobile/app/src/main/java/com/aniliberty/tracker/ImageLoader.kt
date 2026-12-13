@@ -14,7 +14,7 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 object ImageLoader {
-    private const val USER_AGENT = "LainyAnimeTracker/1.2.0"
+    private const val USER_AGENT = "LainyAnimeTracker/1.5.0"
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pool = Executors.newFixedThreadPool(3)
 
@@ -55,26 +55,37 @@ object ImageLoader {
             } else null
 
             if (bytes == null) {
-                var conn: HttpURLConnection? = null
-                try {
-                    val normalizedUrl = url
-                        .replace("https://shikimori.io/", "https://shikimori.one/")
-                        .replace("http://shikimori.io/", "https://shikimori.one/")
-                    conn = (URL(normalizedUrl).openConnection() as HttpURLConnection).apply {
-                        instanceFollowRedirects = true
-                        connectTimeout = 6000
-                        readTimeout = 10000
-                        setRequestProperty("User-Agent", USER_AGENT)
+                val candidates = ArrayList<String>(2).apply {
+                    add(url)
+                    if (url.contains("shikimori.one")) {
+                        add(url.replace("https://shikimori.one/", "https://shikimori.io/").replace("http://shikimori.one/", "https://shikimori.io/"))
+                    } else if (url.contains("shikimori.io")) {
+                        add(url.replace("https://shikimori.io/", "https://shikimori.one/").replace("http://shikimori.io/", "https://shikimori.one/"))
                     }
-                    if (conn.responseCode < 400) {
-                        bytes = conn.inputStream.use { it.readBytes() }
-                        if (bytes.size <= 4 * 1024 * 1024) {
-                            try { file.writeBytes(bytes) } catch (_: Exception) {}
+                }
+                for (candidateUrl in candidates) {
+                    var conn: HttpURLConnection? = null
+                    try {
+                        conn = (URL(candidateUrl).openConnection() as HttpURLConnection).apply {
+                            instanceFollowRedirects = true
+                            connectTimeout = 6000
+                            readTimeout = 10000
+                            setRequestProperty("User-Agent", USER_AGENT)
                         }
+                        if (conn.responseCode in 200..299) {
+                            val downloaded = conn.inputStream.use { it.readBytes() }
+                            if (downloaded.isNotEmpty()) {
+                                bytes = downloaded
+                                if (downloaded.size <= 4 * 1024 * 1024) {
+                                    try { file.writeBytes(downloaded) } catch (_: Exception) {}
+                                }
+                                break
+                            }
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        conn?.disconnect()
                     }
-                } catch (_: Exception) {
-                } finally {
-                    conn?.disconnect()
                 }
             }
 

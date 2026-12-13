@@ -5,6 +5,7 @@ import org.json.JSONObject
 
 const val BASE_URL = "https://aniliberty.top"
 const val SHIKIMORI_BASE_URL = "https://shikimori.one"
+const val SHIKIMORI_FALLBACK_URL = "https://shikimori.io"
 
 const val STATUS_WATCHING = "watching"
 const val STATUS_PLANNED = "planned"
@@ -49,7 +50,9 @@ data class AnimeRelease(
     val posterUrl: String? = null,
     val thumbUrl: String? = null,
     val shikimoriId: Long? = null,
-    val genres: List<String> = emptyList()
+    val genres: List<String> = emptyList(),
+    val trailerUrl: String? = null,
+    val trailerWatchUrl: String? = null
 ) {
     fun displayTitle(): String {
         if (mainTitle.isNotBlank()) return mainTitle
@@ -98,6 +101,7 @@ data class WatchedEntry(
     val timestampSec: Int = 0,
     val rating: Int = 0,
     val note: String = "",
+    val preferredDub: String = "",
     val totalEpisodes: Int = 0,
     val knownReleasedEpisodes: Int = 0,
     val hasNewEpisode: Boolean = false
@@ -141,6 +145,7 @@ data class WatchedEntry(
         put("timestamp_sec", timestampSec)
         put("rating", if (rating in 1..10) rating else JSONObject.NULL)
         put("note", note)
+        put("preferred_dub", preferredDub)
         put("total_episodes", effectiveTotalEpisodes())
         put("known_released_episodes", knownReleasedEpisodes)
         put("has_new_episode", hasNewEpisode)
@@ -186,6 +191,7 @@ data class WatchedEntry(
                 timestampSec = obj.optInt("timestamp_sec", 0).coerceAtLeast(0),
                 rating = rawRating,
                 note = obj.optStringOrNull("note") ?: "",
+                preferredDub = obj.optStringOrNull("preferred_dub") ?: "",
                 totalEpisodes = resolvedTotalEp,
                 knownReleasedEpisodes = obj.optInt("known_released_episodes", 0).coerceAtLeast(0),
                 hasNewEpisode = obj.optBoolean("has_new_episode", false)
@@ -218,7 +224,11 @@ data class AnimeEpisode(
     val name: String? = null,
     val hls480: String? = null,
     val hls720: String? = null,
-    val hls1080: String? = null
+    val hls1080: String? = null,
+    val openingStart: Double? = null,
+    val openingStop: Double? = null,
+    val endingStart: Double? = null,
+    val endingStop: Double? = null
 )
 
 data class KodikTranslation(
@@ -258,16 +268,19 @@ fun normalizeAniLibertyUrl(path: String): String = when {
     else -> "$BASE_URL/$path"
 }
 
-fun normalizeShikimoriUrl(path: String): String {
-    val fixed = path
-        .replace("https://shikimori.io/", "$SHIKIMORI_BASE_URL/")
-        .replace("http://shikimori.io/", "$SHIKIMORI_BASE_URL/")
+fun normalizeShikimoriUrlWithBase(path: String, base: String = SHIKIMORI_BASE_URL): String {
+    val trimmed = path.trim()
+    val baseClean = base.trimEnd('/')
     return when {
-        fixed.startsWith("http://") || fixed.startsWith("https://") -> fixed
-        fixed.startsWith("/") -> "$SHIKIMORI_BASE_URL$fixed"
-        else -> "$SHIKIMORI_BASE_URL/$fixed"
+        trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
+        trimmed.startsWith("//") -> "https:$trimmed"
+        trimmed.startsWith("/") -> "$baseClean$trimmed"
+        else -> "$baseClean/$trimmed"
     }
 }
+
+fun normalizeShikimoriUrl(path: String): String =
+    normalizeShikimoriUrlWithBase(path, SHIKIMORI_BASE_URL)
 
 fun normalizeCachedPosterUrl(url: String?, source: AnimeSource): String? {
     val raw = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
