@@ -26,12 +26,12 @@ use api::{FetchedMetadata, KodikCatalog, ReleaseUpdate};
 use firebase::AuthSession;
 use firebase_config::FirebaseConfig;
 use models::{
-    normalize_status, status_label, AnimeEpisode, AnimeRelease, AnimeSource, WatchedEntry,
-    STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
+    normalize_status, status_label, AnimeEpisode, AnimeRelease, AnimeSource, CalendarAnimeItem,
+    RelatedAnime, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const APP_VERSION: &str = "v1.5.0";
-const APP_VERSION_NUM: &str = "1.5.0";
+const APP_VERSION: &str = "v1.6.0";
+const APP_VERSION_NUM: &str = "1.6.0";
 const GITHUB_OWNER: &str = "Lainy1";
 const GITHUB_REPO: &str = "lainy-anime-tracker";
 
@@ -109,6 +109,26 @@ enum HomeTab {
     Watched,
     Dropped,
     Stats,
+    Calendar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortOrder {
+    DateAddedDesc,
+    RatingDesc,
+    TitleAsc,
+    YearDesc,
+}
+
+impl SortOrder {
+    fn label(self) -> &'static str {
+        match self {
+            SortOrder::DateAddedDesc => "По дате добавления (новые)",
+            SortOrder::RatingDesc => "По оценке (10 → 1)",
+            SortOrder::TitleAsc => "По названию (А–Я)",
+            SortOrder::YearDesc => "По году выхода",
+        }
+    }
 }
 
 enum ImageState<'a> {
@@ -124,10 +144,13 @@ enum SearchOutcome {
 
 type SearchMsg = (u64, SearchOutcome);
 type ImageMsg = (String, Result<ColorImage, String>);
-type DetailMsg = (String, Result<FetchedMetadata, String>);
+type DetailMsg = (String, String, Result<FetchedMetadata, String>);
 type EpisodesMsg = (String, Result<Vec<AnimeEpisode>, String>);
 type KodikCatalogMsg = (u64, Result<KodikCatalog, String>);
 type OngoingCheckMsg = (String, u32, Option<u32>);
+type RelatedMsg = (u64, Result<Vec<RelatedAnime>, String>);
+type ShikimoriImportMsg = Result<Vec<WatchedEntry>, String>;
+type CalendarMsg = Result<Vec<CalendarAnimeItem>, String>;
 
 #[derive(Deserialize)]
 struct PlayerIpcEvent {
@@ -260,6 +283,34 @@ struct AniLibertyApp {
     current_note_dirty: bool,
     note_save_deadline: Option<Instant>,
     request_host_focus: bool,
+
+    // v1.6.0: Sort, filter, random, Shikimori import, manual refresh, chronology, calendar
+    sort_order: SortOrder,
+    selected_genre: Option<String>,
+    last_random_title: Option<String>,
+
+    show_shiki_import_modal: bool,
+    shiki_import_nick: String,
+    shiki_import_busy: bool,
+    shiki_import_notice: Option<(String, bool)>,
+    shiki_import_tx: Sender<ShikimoriImportMsg>,
+    shiki_import_rx: Receiver<ShikimoriImportMsg>,
+
+    show_refresh_modal: bool,
+    refresh_input: String,
+    refresh_target: Option<AnimeRelease>,
+
+    related_tx: Sender<RelatedMsg>,
+    related_rx: Receiver<RelatedMsg>,
+    related_loading_id: Option<u64>,
+    related_cache: HashMap<u64, Vec<RelatedAnime>>,
+
+    calendar_tx: Sender<CalendarMsg>,
+    calendar_rx: Receiver<CalendarMsg>,
+    calendar_loading: bool,
+    calendar_fetched: bool,
+    calendar_items: Vec<CalendarAnimeItem>,
+    calendar_error: Option<String>,
 }
 
 impl AniLibertyApp {
@@ -277,6 +328,9 @@ impl AniLibertyApp {
         let (auto_sync_tx, auto_sync_rx) = mpsc::channel();
         let (ongoing_tx, ongoing_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
+        let (shiki_import_tx, shiki_import_rx) = mpsc::channel();
+        let (related_tx, related_rx) = mpsc::channel();
+        let (calendar_tx, calendar_rx) = mpsc::channel();
 
         let ctx_timer = cc.egui_ctx.clone();
         thread::spawn(move || loop {
@@ -377,6 +431,28 @@ impl AniLibertyApp {
             current_note_dirty: false,
             note_save_deadline: None,
             request_host_focus: false,
+            sort_order: SortOrder::DateAddedDesc,
+            selected_genre: None,
+            last_random_title: None,
+            show_shiki_import_modal: false,
+            shiki_import_nick: String::new(),
+            shiki_import_busy: false,
+            shiki_import_notice: None,
+            shiki_import_tx,
+            shiki_import_rx,
+            show_refresh_modal: false,
+            refresh_input: String::new(),
+            refresh_target: None,
+            related_tx,
+            related_rx,
+            related_loading_id: None,
+            related_cache: HashMap::new(),
+            calendar_tx,
+            calendar_rx,
+            calendar_loading: false,
+            calendar_fetched: false,
+            calendar_items: Vec::new(),
+            calendar_error: None,
         };
 
         if app.session.is_some() && app.firebase_cfg.is_configured() {
@@ -432,7 +508,7 @@ impl AniLibertyApp {
             }
         }
 
-        while let Ok((key, res)) = self.detail_rx.try_recv() {
+        while let Ok((key, title_key, res)) = self.detail_rx.try_recv() {
             self.loading_details.remove(&key);
             let is_force = self.force_refresh_keys.remove(&key);
             let meta_opt = res.ok();
@@ -451,8 +527,10 @@ impl AniLibertyApp {
                     {
                         self.textures.remove(u);
                         self.failed_images.remove(u);
+                        storage::remove_cached_cover(u, meta.shikimori_id);
                     }
                 }
+                let mut new_sh_id: Option<u64> = meta.shikimori_id.filter(|&v| v > 0);
                 if let Screen::Detail(ref mut r) = self.screen {
                     let r_key = detail_cache_key(r);
                     if r_key == key {
@@ -461,13 +539,20 @@ impl AniLibertyApp {
                         } else {
                             apply_metadata_to_release(r, &meta);
                         }
+                        if new_sh_id.is_none() {
+                            new_sh_id = r.effective_shikimori_id();
+                        }
                         self.player_sources_dirty = true;
                     }
                 }
                 let mut updated = false;
                 for w in &mut self.watched {
                     let w_key = storage::normalize_title_key(&w.title);
-                    let matches = w_key == key
+                    let matches = (!title_key.is_empty() && w_key == title_key)
+                        || w_key == key
+                        || (meta.shikimori_id.is_some()
+                            && meta.shikimori_id == w.shikimori_id
+                            && w.shikimori_id.is_some())
                         || (w.id > 0
                             && (key == format!("sh:{}", w.id) || key == format!("al:{}", w.id)));
                     if matches {
@@ -484,6 +569,10 @@ impl AniLibertyApp {
                 if updated {
                     self.mark_dirty_and_save(ctx);
                 }
+                if let Some(id) = new_sh_id {
+                    self.ensure_kodik_catalog(ctx, id);
+                    self.ensure_related(ctx, id);
+                }
                 if is_force {
                     self.toast = Some((
                         "Данные тайтла обновлены".to_string(),
@@ -495,6 +584,53 @@ impl AniLibertyApp {
                     "Не удалось обновить данные тайтла".to_string(),
                     Instant::now() + Duration::from_secs(3),
                 ));
+            }
+        }
+
+        while let Ok((sh_id, res)) = self.related_rx.try_recv() {
+            if self.related_loading_id == Some(sh_id) {
+                self.related_loading_id = None;
+            }
+            if let Ok(list) = res {
+                self.related_cache.insert(sh_id, list);
+            } else {
+                self.related_cache.entry(sh_id).or_default();
+            }
+        }
+
+        while let Ok(res) = self.shiki_import_rx.try_recv() {
+            self.shiki_import_busy = false;
+            match res {
+                Ok(entries) => {
+                    let (added, updated) =
+                        storage::merge_shikimori_import(entries, &mut self.watched);
+                    if added > 0 || updated > 0 {
+                        self.mark_dirty_and_save(ctx);
+                    }
+                    self.show_shiki_import_modal = false;
+                    self.shiki_import_notice = None;
+                    self.toast = Some((
+                        format!("Импорт со Shikimori: добавлено {added}, обновлено {updated}"),
+                        Instant::now() + Duration::from_secs(5),
+                    ));
+                }
+                Err(err) => {
+                    self.shiki_import_notice = Some((err, true));
+                }
+            }
+        }
+
+        while let Ok(res) = self.calendar_rx.try_recv() {
+            self.calendar_loading = false;
+            self.calendar_fetched = true;
+            match res {
+                Ok(items) => {
+                    self.calendar_items = items;
+                    self.calendar_error = None;
+                }
+                Err(err) => {
+                    self.calendar_error = Some(err);
+                }
             }
         }
 
@@ -852,7 +988,13 @@ impl AniLibertyApp {
         });
     }
 
-    fn get_or_load_image(&mut self, ctx: &egui::Context, url: &str) -> ImageState<'_> {
+    fn get_or_load_image_cached(
+        &mut self,
+        ctx: &egui::Context,
+        url: &str,
+        shikimori_id: Option<u64>,
+        is_thumb: bool,
+    ) -> ImageState<'_> {
         if self.textures.contains_key(url) {
             return ImageState::Loaded(&self.textures[url]);
         }
@@ -866,12 +1008,16 @@ impl AniLibertyApp {
             let ctx_clone = ctx.clone();
 
             thread::spawn(move || {
-                let res = api::download_image(&url_owned);
+                let res = api::download_image_cached(&url_owned, shikimori_id, is_thumb, false);
                 let _ = tx.send((url_owned, res));
                 ctx_clone.request_repaint();
             });
         }
         ImageState::Loading
+    }
+
+    fn get_or_load_image(&mut self, ctx: &egui::Context, url: &str) -> ImageState<'_> {
+        self.get_or_load_image_cached(ctx, url, None, true)
     }
 
     fn ensure_metadata(&mut self, ctx: &egui::Context, release: &AnimeRelease) -> bool {
@@ -884,45 +1030,125 @@ impl AniLibertyApp {
             let tx = self.detail_tx.clone();
             let ctx_clone = ctx.clone();
             let title = release.display_title().to_string();
+            let title_key = storage::normalize_title_key(&title);
             let eng = release.name.english.clone();
             let source = release.source;
             let id = release.id;
             let sh_id = release.effective_shikimori_id();
+            let year = release.year;
             thread::spawn(move || {
-                let res = api::fetch_anime_metadata(&title, eng.as_deref(), source, id, sh_id);
-                let _ = tx.send((key, res));
+                let res =
+                    api::fetch_anime_metadata(&title, eng.as_deref(), source, id, sh_id, year);
+                let _ = tx.send((key, title_key, res));
                 ctx_clone.request_repaint();
             });
         }
         true
     }
 
-    fn force_refresh_metadata(&mut self, ctx: &egui::Context, release: &AnimeRelease) {
+    fn force_refresh_metadata(
+        &mut self,
+        ctx: &egui::Context,
+        release: &AnimeRelease,
+        override_input: Option<String>,
+    ) {
         let key = detail_cache_key(release);
         self.fetched_metadata.remove(&key);
         self.loading_details.remove(&key);
         self.force_refresh_keys.insert(key.clone());
         self.loading_details.insert(key.clone());
 
+        let old_sh_id = release.effective_shikimori_id();
+        if let Some(id) = old_sh_id {
+            self.kodik_catalogs.remove(&id);
+            self.related_cache.remove(&id);
+        }
+
         if let Some(old) = release.poster_full_url() {
             self.textures.remove(&old);
             self.failed_images.remove(&old);
+            storage::remove_cached_cover(&old, old_sh_id);
         }
         if let Some(old_t) = release.poster_thumb_url() {
             self.textures.remove(&old_t);
             self.failed_images.remove(&old_t);
+            storage::remove_cached_cover(&old_t, old_sh_id);
         }
 
         let tx = self.detail_tx.clone();
         let ctx_clone = ctx.clone();
-        let title = release.display_title().to_string();
+        let orig_title = release.display_title().to_string();
+        let title_key = storage::normalize_title_key(&orig_title);
         let eng = release.name.english.clone();
         let source = release.source;
         let id = release.id;
-        let sh_id = release.effective_shikimori_id();
+        let year = release.year;
+        let trimmed_override = override_input
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         thread::spawn(move || {
-            let res = api::fetch_anime_metadata(&title, eng.as_deref(), source, id, sh_id);
-            let _ = tx.send((key, res));
+            let res = if let Some(ref inp) = trimmed_override {
+                match api::parse_direct_lookup(inp) {
+                    Some(api::DirectLookup::ShikimoriId(direct_id)) => {
+                        api::fetch_shikimori_details(direct_id)
+                    }
+                    _ => api::fetch_anime_metadata(inp, None, AnimeSource::AniLiberty, 0, None, None),
+                }
+            } else {
+                api::fetch_anime_metadata(&orig_title, eng.as_deref(), source, id, old_sh_id, year)
+            };
+            let _ = tx.send((key, title_key, res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn ensure_related(&mut self, ctx: &egui::Context, sh_id: u64) {
+        if sh_id == 0
+            || self.related_cache.contains_key(&sh_id)
+            || self.related_loading_id == Some(sh_id)
+        {
+            return;
+        }
+        self.related_loading_id = Some(sh_id);
+        let tx = self.related_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = api::fetch_shikimori_related(sh_id);
+            let _ = tx.send((sh_id, res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn ensure_calendar(&mut self, ctx: &egui::Context, force: bool) {
+        if self.calendar_loading || (self.calendar_fetched && !force) {
+            return;
+        }
+        self.calendar_loading = true;
+        self.calendar_error = None;
+        let tx = self.calendar_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = api::fetch_shikimori_calendar();
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_shikimori_import(&mut self, ctx: &egui::Context) {
+        let nick = self.shiki_import_nick.trim().to_string();
+        if nick.is_empty() {
+            self.shiki_import_notice =
+                Some(("Введите никнейм пользователя Shikimori.".to_string(), true));
+            return;
+        }
+        self.shiki_import_busy = true;
+        self.shiki_import_notice = None;
+        let tx = self.shiki_import_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = api::fetch_shikimori_user_list(&nick);
+            let _ = tx.send(res);
             ctx_clone.request_repaint();
         });
     }
@@ -1108,6 +1334,8 @@ impl AniLibertyApp {
         self.current_note_dirty = false;
         self.note_save_deadline = None;
         self.current_note_buffer = String::new();
+        self.show_refresh_modal = false;
+        self.refresh_target = None;
 
         if let Some(idx) = self.find_watched_index(&release) {
             if self.watched[idx].has_new_episode {
@@ -1140,13 +1368,17 @@ impl AniLibertyApp {
         self.current_note_buffer.clear();
         self.current_note_dirty = false;
         self.note_save_deadline = None;
+        self.show_refresh_modal = false;
+        self.refresh_target = None;
         self.screen = Screen::Home;
     }
 
     fn find_watched_index(&self, release: &AnimeRelease) -> Option<usize> {
         let title_key = storage::normalize_title_key(release.display_title());
+        let sh_id = release.effective_shikimori_id();
         self.watched.iter().position(|w| {
-            (release.id != 0 && w.id == release.id && w.source == release.source)
+            (sh_id.is_some() && w.shikimori_id == sh_id)
+                || (release.id != 0 && w.id == release.id && w.source == release.source)
                 || storage::normalize_title_key(&w.title) == title_key
         })
     }
@@ -1545,22 +1777,159 @@ impl AniLibertyApp {
         }
     }
 
-    fn grouped_entries_for_tab(&self, tab: HomeTab) -> Vec<storage::WatchedGroup> {
+    fn export_to_json(&mut self) {
+        let default_name = format!("lainy_anime_backup_{}.json", storage::today_ymd_utc());
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("JSON-бэкап", &["json"])
+            .save_file()
+        {
+            match storage::export_watched_json(&path, &self.watched) {
+                Ok(()) => {
+                    self.toast = Some((
+                        "Полный бэкап сохранён в .json".to_string(),
+                        Instant::now() + Duration::from_secs(4),
+                    ));
+                }
+                Err(err) => {
+                    self.status_error = Some(err);
+                }
+            }
+        }
+    }
+
+    fn import_from_json(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("JSON-файлы", &["json"])
+            .pick_file()
+        {
+            match storage::import_watched_json(&path, &mut self.watched) {
+                Ok((added, updated)) => {
+                    if added > 0 || updated > 0 {
+                        self.mark_dirty_and_save(ctx);
+                    }
+                    self.toast = Some((
+                        format!("Восстановлено из .json: добавлено {added}, обновлено {updated}"),
+                        Instant::now() + Duration::from_secs(4),
+                    ));
+                }
+                Err(err) => {
+                    self.status_error = Some(err);
+                }
+            }
+        }
+    }
+
+    fn all_library_genres(&self) -> Vec<String> {
+        let mut set: HashSet<String> = HashSet::new();
+        for w in &self.watched {
+            for g in &w.genres {
+                let t = g.trim();
+                if !t.is_empty() {
+                    set.insert(t.to_string());
+                }
+            }
+        }
+        let mut list: Vec<String> = set.into_iter().collect();
+        list.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        list
+    }
+
+    fn grouped_entries_for_tab_filtered(
+        &self,
+        tab: HomeTab,
+        genre_filter: Option<&str>,
+        apply_sort: bool,
+    ) -> Vec<storage::WatchedGroup> {
         let filtered: Vec<(usize, WatchedEntry)> = self
             .watched
             .iter()
             .enumerate()
-            .filter(|(_, w)| match tab {
-                HomeTab::All => true,
-                HomeTab::Watching => normalize_status(&w.status) == STATUS_WATCHING,
-                HomeTab::Planned => normalize_status(&w.status) == STATUS_PLANNED,
-                HomeTab::Watched => normalize_status(&w.status) == STATUS_WATCHED,
-                HomeTab::Dropped => normalize_status(&w.status) == STATUS_DROPPED,
-                HomeTab::Stats => false,
+            .filter(|(_, w)| {
+                let st_ok = match tab {
+                    HomeTab::All => true,
+                    HomeTab::Watching => normalize_status(&w.status) == STATUS_WATCHING,
+                    HomeTab::Planned => normalize_status(&w.status) == STATUS_PLANNED,
+                    HomeTab::Watched => normalize_status(&w.status) == STATUS_WATCHED,
+                    HomeTab::Dropped => normalize_status(&w.status) == STATUS_DROPPED,
+                    HomeTab::Stats | HomeTab::Calendar => false,
+                };
+                if !st_ok {
+                    return false;
+                }
+                if let Some(g) = genre_filter {
+                    w.genres.iter().any(|item| item.trim().eq_ignore_ascii_case(g))
+                } else {
+                    true
+                }
             })
             .map(|(i, w)| (i, w.clone()))
             .collect();
-        storage::group_watched_indexed(&filtered)
+        let mut groups = storage::group_watched_indexed(&filtered);
+        if apply_sort {
+            match self.sort_order {
+                SortOrder::DateAddedDesc => {
+                    groups.sort_by(|a, b| {
+                        let max_a = a.items.iter().map(|(i, _)| *i).max().unwrap_or(0);
+                        let max_b = b.items.iter().map(|(i, _)| *i).max().unwrap_or(0);
+                        max_b.cmp(&max_a)
+                    });
+                }
+                SortOrder::RatingDesc => {
+                    groups.sort_by(|a, b| {
+                        let ra = a.items.iter().filter_map(|(_, e)| e.rating).max().unwrap_or(0);
+                        let rb = b.items.iter().filter_map(|(_, e)| e.rating).max().unwrap_or(0);
+                        rb.cmp(&ra)
+                            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                    });
+                }
+                SortOrder::TitleAsc => {
+                    groups.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+                }
+                SortOrder::YearDesc => {
+                    groups.sort_by(|a, b| {
+                        let ya = a.items.iter().filter_map(|(_, e)| e.year).max().unwrap_or(0);
+                        let yb = b.items.iter().filter_map(|(_, e)| e.year).max().unwrap_or(0);
+                        yb.cmp(&ya)
+                            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                    });
+                }
+            }
+        }
+        groups
+    }
+
+    fn grouped_entries_for_tab(&self, tab: HomeTab) -> Vec<storage::WatchedGroup> {
+        self.grouped_entries_for_tab_filtered(tab, None, false)
+    }
+
+    fn pick_random_planned(&mut self, ctx: &egui::Context) {
+        let planned: Vec<WatchedEntry> = self
+            .watched
+            .iter()
+            .filter(|w| normalize_status(&w.status) == STATUS_PLANNED)
+            .cloned()
+            .collect();
+        if planned.len() < 2 {
+            return;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as usize)
+            .unwrap_or(0);
+        let mut idx = (nanos ^ (nanos >> 16) ^ planned.len().wrapping_mul(2654435761)) % planned.len();
+        if let Some(ref prev) = self.last_random_title {
+            if planned[idx].title == *prev {
+                idx = (idx + 1) % planned.len();
+            }
+        }
+        let chosen = &planned[idx];
+        self.last_random_title = Some(chosen.title.clone());
+        self.toast = Some((
+            format!("🎲 Случайный выбор: {}", chosen.title),
+            Instant::now() + Duration::from_secs(4),
+        ));
+        self.open_detail(ctx, AnimeRelease::from(chosen));
     }
 
     fn render_home(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -1570,15 +1939,25 @@ impl AniLibertyApp {
         let watched_count = self.grouped_entries_for_tab(HomeTab::Watched).len();
         let dropped_count = self.grouped_entries_for_tab(HomeTab::Dropped).len();
 
-        let active_groups = if self.home_tab == HomeTab::Stats {
+        let active_groups = if matches!(self.home_tab, HomeTab::Stats | HomeTab::Calendar) {
             Vec::new()
         } else {
-            self.grouped_entries_for_tab(self.home_tab)
+            self.grouped_entries_for_tab_filtered(
+                self.home_tab,
+                self.selected_genre.as_deref(),
+                true,
+            )
         };
         let total_count = match self.home_tab {
-            HomeTab::All | HomeTab::Stats => all_count,
+            HomeTab::All | HomeTab::Stats | HomeTab::Calendar => all_count,
             _ => active_groups.len(),
         };
+
+        let mut action_export_txt = false;
+        let mut action_import_txt = false;
+        let mut action_export_json = false;
+        let mut action_import_json = false;
+        let mut action_shiki_import = false;
 
         ui.horizontal(|ui| {
             if let Some(logo) = &self.app_logo {
@@ -1622,41 +2001,36 @@ impl AniLibertyApp {
 
                 ui.add_space(6.0);
 
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Сохранить в .txt")
-                                .size(12.0)
-                                .color(Color32::from_rgb(220, 230, 250)),
-                        )
-                        .fill(Color32::from_rgb(22, 27, 42))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(54, 68, 102)))
-                        .rounding(Rounding::same(7.0)),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.export_to_txt();
-                }
-
-                ui.add_space(5.0);
-
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Загрузить из .txt")
-                                .size(12.0)
-                                .color(Color32::from_rgb(220, 230, 250)),
-                        )
-                        .fill(Color32::from_rgb(22, 27, 42))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(54, 68, 102)))
-                        .rounding(Rounding::same(7.0)),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.import_from_txt(ctx);
-                }
+                ui.menu_button(
+                    RichText::new("📦 Импорт / Экспорт ▾")
+                        .size(12.0)
+                        .color(Color32::from_rgb(220, 230, 250)),
+                    |ui| {
+                        ui.set_min_width(210.0);
+                        if ui.button("Сохранить в .txt").clicked() {
+                            action_export_txt = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Загрузить из .txt").clicked() {
+                            action_import_txt = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("💾 Полный бэкап (.json)").clicked() {
+                            action_export_json = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("📂 Восстановить из .json").clicked() {
+                            action_import_json = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("🌸 Импорт со Shikimori").clicked() {
+                            action_shiki_import = true;
+                            ui.close_menu();
+                        }
+                    },
+                );
 
                 ui.add_space(5.0);
 
@@ -1744,6 +2118,23 @@ impl AniLibertyApp {
                 }
             });
         });
+
+        if action_export_txt {
+            self.export_to_txt();
+        }
+        if action_import_txt {
+            self.import_from_txt(ctx);
+        }
+        if action_export_json {
+            self.export_to_json();
+        }
+        if action_import_json {
+            self.import_from_json(ctx);
+        }
+        if action_shiki_import {
+            self.show_shiki_import_modal = true;
+            self.shiki_import_notice = None;
+        }
 
         if let Some((msg, _)) = &self.toast {
             ui.add_space(6.0);
@@ -1872,7 +2263,7 @@ impl AniLibertyApp {
             ui.add_space(8.0);
         }
 
-        // Status Tabs + Stats button
+        // Status Tabs + Stats + Calendar buttons
         ui.horizontal_wrapped(|ui| {
             let tabs = [
                 (HomeTab::All, format!("Все ({all_count})")),
@@ -1881,11 +2272,12 @@ impl AniLibertyApp {
                 (HomeTab::Watched, format!("Просмотрено ({watched_count})")),
                 (HomeTab::Dropped, format!("Брошено ({dropped_count})")),
                 (HomeTab::Stats, "📊 Статистика".to_string()),
+                (HomeTab::Calendar, "📅 Календарь".to_string()),
             ];
             for (tab, label) in tabs {
                 let active = self.home_tab == tab;
                 let (fill, stroke_c, fg) = if active {
-                    if tab == HomeTab::Stats {
+                    if matches!(tab, HomeTab::Stats | HomeTab::Calendar) {
                         (
                             Color32::from_rgb(42, 22, 62),
                             Color32::from_rgb(213, 0, 249),
@@ -1916,18 +2308,112 @@ impl AniLibertyApp {
                     .clicked()
                 {
                     self.home_tab = tab;
+                    if tab == HomeTab::Calendar {
+                        self.ensure_calendar(ctx, false);
+                    }
                 }
             }
         });
 
         ui.add_space(6.0);
         ui.separator();
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         if self.home_tab == HomeTab::Stats {
             self.render_stats(ui);
             return;
         }
+
+        if self.home_tab == HomeTab::Calendar {
+            self.render_calendar(ctx, ui);
+            return;
+        }
+
+        // Compact Sort + Genre filter + Random Planned button bar
+        let genres = self.all_library_genres();
+        if let Some(ref sel_g) = self.selected_genre {
+            if !genres.iter().any(|g| g.eq_ignore_ascii_case(sel_g)) {
+                self.selected_genre = None;
+            }
+        }
+        let planned_raw_count = self
+            .watched
+            .iter()
+            .filter(|w| normalize_status(&w.status) == STATUS_PLANNED)
+            .count();
+        let mut pick_random_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Сортировка:")
+                    .size(12.0)
+                    .color(Color32::from_rgb(150, 164, 190)),
+            );
+            egui::ComboBox::from_id_salt("library_sort_combo")
+                .selected_text(self.sort_order.label())
+                .show_ui(ui, |ui| {
+                    for order in [
+                        SortOrder::DateAddedDesc,
+                        SortOrder::RatingDesc,
+                        SortOrder::TitleAsc,
+                        SortOrder::YearDesc,
+                    ] {
+                        ui.selectable_value(&mut self.sort_order, order, order.label());
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Жанр:")
+                    .size(12.0)
+                    .color(Color32::from_rgb(150, 164, 190)),
+            );
+            let genre_label = self.selected_genre.as_deref().unwrap_or("Все жанры");
+            egui::ComboBox::from_id_salt("library_genre_combo")
+                .selected_text(genre_label)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(self.selected_genre.is_none(), "Все жанры")
+                        .clicked()
+                    {
+                        self.selected_genre = None;
+                    }
+                    for g in &genres {
+                        let is_sel = self
+                            .selected_genre
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(g));
+                        if ui.selectable_label(is_sel, g).clicked() {
+                            self.selected_genre = Some(g.clone());
+                        }
+                    }
+                });
+
+            if self.home_tab == HomeTab::Planned && planned_raw_count >= 2 {
+                ui.add_space(8.0);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("🎲 Случайный тайтл")
+                                .size(12.0)
+                                .strong()
+                                .color(Color32::from_rgb(245, 205, 255)),
+                        )
+                        .fill(Color32::from_rgb(44, 22, 66))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(213, 0, 249)))
+                        .rounding(Rounding::same(7.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    pick_random_clicked = true;
+                }
+            }
+        });
+        if pick_random_clicked {
+            self.pick_random_planned(ctx);
+            return;
+        }
+        ui.add_space(6.0);
 
         if active_groups.is_empty() {
             ui.vertical_centered(|ui| {
@@ -2066,6 +2552,259 @@ impl AniLibertyApp {
         }
         if let Some(release) = open_release {
             self.open_detail(ctx, release);
+        }
+    }
+
+    fn render_calendar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let mut refresh_cal = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("📅 Расписание выхода онгоингов")
+                    .size(16.0)
+                    .strong()
+                    .color(Color32::from_rgb(240, 246, 255)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !self.calendar_loading,
+                        egui::Button::new(
+                            RichText::new(if self.calendar_loading {
+                                "↻ Загрузка..."
+                            } else {
+                                "↻ Обновить"
+                            })
+                            .size(12.0)
+                            .color(Color32::from_rgb(0, 229, 255)),
+                        )
+                        .fill(Color32::from_rgb(20, 34, 48))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(44, 86, 112)))
+                        .rounding(Rounding::same(6.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    refresh_cal = true;
+                }
+            });
+        });
+        if refresh_cal {
+            self.ensure_calendar(ctx, true);
+        }
+        ui.add_space(8.0);
+
+        if self.calendar_loading && self.calendar_items.is_empty() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Загрузка расписания со Shikimori...")
+                        .size(13.5)
+                        .color(Color32::from_rgb(165, 180, 205)),
+                );
+            });
+            return;
+        }
+        if let Some(err) = &self.calendar_error {
+            if self.calendar_items.is_empty() {
+                ui.label(
+                    RichText::new(format!("Не удалось загрузить календарь: {err}"))
+                        .size(13.5)
+                        .color(Color32::from_rgb(240, 115, 115)),
+                );
+                return;
+            }
+        }
+        if self.calendar_items.is_empty() {
+            ui.label(
+                RichText::new("Нет данных о ближайших сериях.")
+                    .size(14.0)
+                    .color(Color32::from_rgb(155, 165, 185)),
+            );
+            return;
+        }
+
+        let watching_sh_ids: HashSet<u64> = self
+            .watched
+            .iter()
+            .filter(|w| normalize_status(&w.status) == STATUS_WATCHING)
+            .filter_map(|w| w.shikimori_id.filter(|&id| id > 0))
+            .collect();
+        let watching_titles: HashSet<String> = self
+            .watched
+            .iter()
+            .filter(|w| normalize_status(&w.status) == STATUS_WATCHING)
+            .map(|w| storage::normalize_title_key(&w.title))
+            .collect();
+
+        let today_wd = api::local_today_weekday();
+        let day_names = [
+            "Понедельник",
+            "Вторник",
+            "Среда",
+            "Четверг",
+            "Пятница",
+            "Суббота",
+            "Воскресенье",
+        ];
+
+        let items_snapshot = self.calendar_items.clone();
+        let mut open_release: Option<AnimeRelease> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("calendar_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (wd_idx, day_name) in day_names.iter().enumerate() {
+                    let mut watching_day = Vec::new();
+                    let mut other_day = Vec::new();
+                    for item in &items_snapshot {
+                        if item.weekday != wd_idx {
+                            continue;
+                        }
+                        let is_watching = item
+                            .release
+                            .effective_shikimori_id()
+                            .is_some_and(|id| watching_sh_ids.contains(&id))
+                            || watching_titles
+                                .contains(&storage::normalize_title_key(item.release.display_title()));
+                        if is_watching {
+                            watching_day.push((true, item));
+                        } else {
+                            other_day.push((false, item));
+                        }
+                    }
+                    if watching_day.is_empty() && other_day.is_empty() {
+                        continue;
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(*day_name)
+                                .size(15.5)
+                                .strong()
+                                .color(if wd_idx == today_wd {
+                                    Color32::from_rgb(0, 229, 255)
+                                } else {
+                                    Color32::from_rgb(230, 238, 252)
+                                }),
+                        );
+                        if wd_idx == today_wd {
+                            egui::Frame::none()
+                                .fill(Color32::from_rgb(16, 46, 58))
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(0, 229, 255)))
+                                .rounding(Rounding::same(5.0))
+                                .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Сегодня")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(0, 229, 255)),
+                                    );
+                                });
+                        }
+                    });
+                    ui.add_space(5.0);
+
+                    for (is_watching, item) in watching_day.into_iter().chain(other_day.into_iter()) {
+                        let fill = if is_watching {
+                            Color32::from_rgb(16, 30, 44)
+                        } else {
+                            Color32::from_rgb(20, 24, 36)
+                        };
+                        let stroke = if is_watching {
+                            Stroke::new(1.5, Color32::from_rgb(0, 229, 255))
+                        } else {
+                            Stroke::new(1.0, Color32::from_rgb(38, 46, 66))
+                        };
+                        let resp = egui::Frame::none()
+                            .fill(fill)
+                            .stroke(stroke)
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let thumb_sz = Vec2::new(34.0, 48.0);
+                                    if let Some(u) = item.release.poster_thumb_url() {
+                                        match self.get_or_load_image_cached(
+                                            ctx,
+                                            &u,
+                                            item.release.effective_shikimori_id(),
+                                            true,
+                                        ) {
+                                            ImageState::Loaded(tex) => {
+                                                ui.add(
+                                                    egui::Image::new(tex)
+                                                        .fit_to_exact_size(thumb_sz)
+                                                        .rounding(Rounding::same(4.0)),
+                                                );
+                                            }
+                                            _ => {
+                                                ui.allocate_space(thumb_sz);
+                                            }
+                                        }
+                                    } else {
+                                        ui.allocate_space(thumb_sz);
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            if is_watching {
+                                                egui::Frame::none()
+                                                    .fill(Color32::from_rgb(16, 48, 62))
+                                                    .stroke(Stroke::new(1.0, Color32::from_rgb(0, 229, 255)))
+                                                    .rounding(Rounding::same(4.0))
+                                                    .inner_margin(egui::Margin::symmetric(5.0, 1.0))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new("★ Смотрю")
+                                                                .size(10.5)
+                                                                .strong()
+                                                                .color(Color32::from_rgb(0, 229, 255)),
+                                                        );
+                                                    });
+                                            }
+                                            ui.label(
+                                                RichText::new(item.release.display_title())
+                                                    .size(14.0)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(236, 242, 252)),
+                                            );
+                                        });
+                                        let time_str = if item.date_ddmm.is_empty() {
+                                            item.time_hhmm.clone()
+                                        } else {
+                                            format!("{} • {}", item.date_ddmm, item.time_hhmm)
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Серия {} • {}",
+                                                item.next_episode, time_str
+                                            ))
+                                            .size(12.0)
+                                            .color(if is_watching {
+                                                Color32::from_rgb(140, 240, 255)
+                                            } else {
+                                                Color32::from_rgb(150, 162, 185)
+                                            }),
+                                        );
+                                    });
+                                });
+                            })
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            open_release = Some(item.release.clone());
+                        }
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+
+        if let Some(r) = open_release {
+            self.open_detail(ctx, r);
         }
     }
 
@@ -2309,7 +3048,12 @@ impl AniLibertyApp {
                                         // Thumbnail
                                         let thumb_size = Vec2::new(40.0, 56.0);
                                         if let Some(url) = thumb_url.as_deref() {
-                                            match self.get_or_load_image(ctx, url) {
+                                            match self.get_or_load_image_cached(
+                                                ctx,
+                                                url,
+                                                item.effective_shikimori_id(),
+                                                true,
+                                            ) {
                                                 ImageState::Loaded(tex) => {
                                                     ui.add(
                                                         egui::Image::new(tex)
@@ -2489,7 +3233,12 @@ impl AniLibertyApp {
         });
 
         if refresh_meta_clicked {
-            self.force_refresh_metadata(ctx, &release);
+            self.refresh_input = release
+                .effective_shikimori_id()
+                .map(|id| format!("https://shikimori.one/animes/{id}"))
+                .unwrap_or_else(|| release.display_title().to_string());
+            self.refresh_target = Some(release.clone());
+            self.show_refresh_modal = true;
         }
         if trailer_clicked {
             let embed = release
@@ -2549,6 +3298,7 @@ impl AniLibertyApp {
         let sh_id = release.effective_shikimori_id();
         if let Some(id) = sh_id {
             self.ensure_kodik_catalog(ctx, id);
+            self.ensure_related(ctx, id);
         }
         let kodik_fallback_url = sh_id.map(|id| {
             self.kodik_catalogs
@@ -2581,7 +3331,7 @@ impl AniLibertyApp {
                         .rounding(Rounding::same(10.0))
                         .show(ui, |ui| {
                             if let Some(url) = poster_url.as_deref() {
-                                match self.get_or_load_image(ctx, url) {
+                                match self.get_or_load_image_cached(ctx, url, sh_id, false) {
                                     ImageState::Loaded(tex) => {
                                         ui.add(
                                             egui::Image::new(tex)
@@ -2964,6 +3714,179 @@ impl AniLibertyApp {
                             }
 
                             ui.add_space(8.0);
+
+                            // 3.5 Franchise chronology & related releases strip
+                            if let Some(sid) = sh_id {
+                                let is_rel_loading = self.related_loading_id == Some(sid)
+                                    && !self.related_cache.contains_key(&sid);
+                                let rel_list = self.related_cache.get(&sid).cloned();
+                                if is_rel_loading || rel_list.as_ref().is_some_and(|v| !v.is_empty())
+                                {
+                                    ui.label(
+                                        RichText::new("🔗 Хронология и связанные релизы")
+                                            .size(13.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(0, 229, 255)),
+                                    );
+                                    ui.add_space(4.0);
+                                    if is_rel_loading {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(
+                                                RichText::new("Загрузка хронологии...")
+                                                    .size(12.0)
+                                                    .color(Color32::from_rgb(155, 168, 190)),
+                                            );
+                                        });
+                                    } else if let Some(items) = rel_list {
+                                        let mut open_rel: Option<AnimeRelease> = None;
+                                        egui::ScrollArea::horizontal()
+                                            .id_salt(("related_scroll", sid))
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    for item in &items {
+                                                        let lib_status = self
+                                                            .find_watched_index(&item.release)
+                                                            .map(|idx| {
+                                                                normalize_status(
+                                                                    &self.watched[idx].status,
+                                                                )
+                                                            });
+                                                        let border_col = if lib_status.is_some() {
+                                                            Color32::from_rgb(0, 229, 255)
+                                                        } else {
+                                                            Color32::from_rgb(48, 58, 84)
+                                                        };
+                                                        let card_resp = egui::Frame::none()
+                                                            .fill(Color32::from_rgb(20, 25, 38))
+                                                            .stroke(Stroke::new(1.0, border_col))
+                                                            .rounding(Rounding::same(8.0))
+                                                            .inner_margin(egui::Margin::same(6.0))
+                                                            .show(ui, |ui| {
+                                                                ui.set_width(178.0);
+                                                                ui.horizontal(|ui| {
+                                                                    let t_sz =
+                                                                        Vec2::new(34.0, 48.0);
+                                                                    if let Some(u) = item
+                                                                        .release
+                                                                        .poster_thumb_url()
+                                                                    {
+                                                                        match self
+                                                                            .get_or_load_image_cached(
+                                                                                ctx,
+                                                                                &u,
+                                                                                item.release
+                                                                                    .effective_shikimori_id(
+                                                                                    ),
+                                                                                true,
+                                                                            ) {
+                                                                            ImageState::Loaded(
+                                                                                tex,
+                                                                            ) => {
+                                                                                ui.add(
+                                                                                    egui::Image::new(
+                                                                                        tex,
+                                                                                    )
+                                                                                    .fit_to_exact_size(
+                                                                                        t_sz,
+                                                                                    )
+                                                                                    .rounding(
+                                                                                        Rounding::same(
+                                                                                            4.0,
+                                                                                        ),
+                                                                                    ),
+                                                                                );
+                                                                            }
+                                                                            _ => {
+                                                                                ui.allocate_space(
+                                                                                    t_sz,
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                    } else {
+                                                                        ui.allocate_space(t_sz);
+                                                                    }
+                                                                    ui.vertical(|ui| {
+                                                                        ui.label(
+                                                                            RichText::new(
+                                                                                &item.relation_label,
+                                                                            )
+                                                                            .size(10.5)
+                                                                            .strong()
+                                                                            .color(
+                                                                                Color32::from_rgb(
+                                                                                    213, 128, 255,
+                                                                                ),
+                                                                            ),
+                                                                        );
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                RichText::new(
+                                                                                    item.release
+                                                                                        .display_title(
+                                                                                        ),
+                                                                                )
+                                                                                .size(12.0)
+                                                                                .color(
+                                                                                    Color32::from_rgb(
+                                                                                        234, 240,
+                                                                                        250,
+                                                                                    ),
+                                                                                ),
+                                                                            )
+                                                                            .truncate(),
+                                                                        );
+                                                                        let mut sub = Vec::new();
+                                                                        if let Some(y) =
+                                                                            item.release.year
+                                                                        {
+                                                                            sub.push(y.to_string());
+                                                                        }
+                                                                        if let Some(st) =
+                                                                            lib_status.as_deref()
+                                                                        {
+                                                                            sub.push(
+                                                                                status_label(st)
+                                                                                    .to_string(),
+                                                                            );
+                                                                        }
+                                                                        if !sub.is_empty() {
+                                                                            ui.label(
+                                                                                RichText::new(
+                                                                                    sub.join(" • "),
+                                                                                )
+                                                                                .size(10.5)
+                                                                                .color(
+                                                                                    Color32::from_rgb(
+                                                                                        0, 229, 255,
+                                                                                    ),
+                                                                                ),
+                                                                            );
+                                                                        }
+                                                                    });
+                                                                });
+                                                            })
+                                                            .response
+                                                            .interact(egui::Sense::click())
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            );
+                                                        if card_resp.clicked() {
+                                                            open_rel = Some(item.release.clone());
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                        if let Some(r) = open_rel {
+                                            self.open_detail(ctx, r);
+                                            return;
+                                        }
+                                    }
+                                    ui.add_space(6.0);
+                                }
+                            }
+
                             ui.separator();
                             ui.add_space(6.0);
 
@@ -3234,12 +4157,170 @@ impl AniLibertyApp {
             });
         self.show_auth_window = open;
     }
+
+    fn render_shiki_import_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_shiki_import_modal {
+            return;
+        }
+        let mut open = self.show_shiki_import_modal;
+        let mut start_import = false;
+        egui::Window::new("🌸 Импорт списка со Shikimori")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(380.0, 170.0))
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(Color32::from_rgba_unmultiplied(16, 19, 30, 248))
+                    .stroke(Stroke::new(1.5, Color32::from_rgb(0, 229, 255)))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(egui::Margin::same(16.0)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Введите никнейм (или ссылку на профиль) Shikimori:")
+                        .size(13.0)
+                        .color(Color32::from_rgb(200, 212, 232)),
+                );
+                ui.add_space(6.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.shiki_import_nick)
+                        .hint_text("Например: Lainy")
+                        .desired_width(f32::INFINITY),
+                );
+                if resp.clicked() || resp.gained_focus() {
+                    self.request_host_focus = true;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    start_import = true;
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.shiki_import_busy,
+                            egui::Button::new(
+                                RichText::new("Загрузить список")
+                                    .color(Color32::from_rgb(15, 24, 34))
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(0, 229, 255))
+                            .rounding(Rounding::same(7.0)),
+                        )
+                        .clicked()
+                    {
+                        start_import = true;
+                    }
+                    if self.shiki_import_busy {
+                        ui.spinner();
+                        ui.label("Загрузка...");
+                    }
+                });
+                if let Some((msg, is_err)) = &self.shiki_import_notice {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(msg).size(12.5).color(if *is_err {
+                            Color32::from_rgb(240, 115, 115)
+                        } else {
+                            Color32::from_rgb(130, 225, 165)
+                        }),
+                    );
+                }
+            });
+        self.show_shiki_import_modal = open;
+        if start_import && !self.shiki_import_busy {
+            self.start_shikimori_import(ctx);
+        }
+    }
+
+    fn render_refresh_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_refresh_modal {
+            return;
+        }
+        let mut open = self.show_refresh_modal;
+        let mut run_override = false;
+        let mut run_auto = false;
+        egui::Window::new("↻ Обновить данные / Привязать Shikimori")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(430.0, 190.0))
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(Color32::from_rgba_unmultiplied(16, 19, 30, 248))
+                    .stroke(Stroke::new(1.5, Color32::from_rgb(0, 229, 255)))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(egui::Margin::same(16.0)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Вставьте ссылку на Shikimori, ID (например 51716) или уточните название:")
+                        .size(12.5)
+                        .color(Color32::from_rgb(200, 212, 232)),
+                );
+                ui.add_space(6.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.refresh_input)
+                        .hint_text("https://shikimori.one/animes/51716-... или 51716")
+                        .desired_width(f32::INFINITY),
+                );
+                if resp.clicked() || resp.gained_focus() {
+                    self.request_host_focus = true;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    run_override = true;
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Привязать и обновить")
+                                    .color(Color32::from_rgb(15, 24, 34))
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(0, 229, 255))
+                            .rounding(Rounding::same(7.0)),
+                        )
+                        .clicked()
+                    {
+                        run_override = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new("Автообновление")
+                                .fill(Color32::from_rgb(28, 36, 54))
+                                .rounding(Rounding::same(7.0)),
+                        )
+                        .clicked()
+                    {
+                        run_auto = true;
+                    }
+                });
+            });
+        self.show_refresh_modal = open;
+        if run_override || run_auto {
+            if let Some(target) = self.refresh_target.clone() {
+                let ov = if run_override {
+                    Some(self.refresh_input.clone())
+                } else {
+                    None
+                };
+                self.force_refresh_metadata(ctx, &target, ov);
+            }
+            self.show_refresh_modal = false;
+        }
+    }
 }
 
 impl eframe::App for AniLibertyApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_background(ctx);
         self.render_auth_modal(ctx);
+        self.render_shiki_import_modal(ctx);
+        self.render_refresh_modal(ctx);
 
         let mut player_target: Option<egui::Rect> = None;
 
@@ -3332,7 +4413,10 @@ const SUBFRAME_FULLSCREEN_INIT_JS: &str = r#"(function() {
     } catch (_) {}
     var lower = text.toLowerCase();
     if (/error\s*code\s*:\s*\d+/i.test(text) ||
+        /error\s*code\s*:\s*[a-z0-9]+/i.test(text) ||
         lower.indexOf('видео недоступно') !== -1 ||
+        lower.indexOf('видео запрещено к просмотру') !== -1 ||
+        lower.indexOf('запрещено к просмотру') !== -1 ||
         lower.indexOf('недоступно в вашей стране') !== -1 ||
         lower.indexOf('доступ ограничен') !== -1 ||
         lower.indexOf('video not found') !== -1 ||
@@ -3466,7 +4550,12 @@ impl AniLibertyApp {
         target: Option<egui::Rect>,
     ) {
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if is_minimized || self.show_auth_window || target.is_none() {
+        if is_minimized
+            || self.show_auth_window
+            || self.show_refresh_modal
+            || self.show_shiki_import_modal
+            || target.is_none()
+        {
             if let Some(wv) = &self.player_webview {
                 let _ = wv.set_visible(false);
             }
@@ -4090,6 +5179,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   let noticeTimer = null;
   let activeStreamKey = '';
   let activeKodikSrc = '';
+  let pendingAlFallback = false;
   let autoSkipOp = false;
   try {{ autoSkipOp = localStorage.getItem('lainy_auto_skip_op') === '1'; }} catch (_) {{}}
   let autoSkippedOpEp = -1;
@@ -4215,20 +5305,11 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     const list = [];
     const alEps = Array.isArray(st.alEpisodes) ? st.alEpisodes : [];
     const hasAl = alEps.length > 0;
-    if (hasAl) {{
-      list.push({{
-        id: 'al',
-        kind: 'al',
-        label: 'AniLibria (1080p)',
-        episodesCount: alEps.length,
-        isMovie: false
-      }});
-    }}
     const kodikList = Array.isArray(st.kodikTranslations) ? st.kodikTranslations : [];
     kodikList.forEach((tr, idx) => {{
       let lbl = (tr.title || ('Озвучка #' + (idx + 1))).trim();
       const low = lbl.toLowerCase();
-      if (hasAl && (low.indexOf('anilibria') !== -1 || low.indexOf('анилибри') !== -1)) {{
+      if (hasAl && (low.indexOf('anilibria') !== -1 || low.indexOf('анилибри') !== -1 || low.indexOf('aniliberty') !== -1)) {{
         lbl = lbl + ' (Kodik)';
       }}
       list.push({{
@@ -4241,6 +5322,15 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
         isFallback: !!tr.isFallbackFindPlayer
       }});
     }});
+    if (hasAl) {{
+      list.push({{
+        id: 'al',
+        kind: 'al',
+        label: 'AniLiberty (1080p HLS)',
+        episodesCount: alEps.length,
+        isMovie: false
+      }});
+    }}
     return list;
   }}
 
@@ -4249,7 +5339,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (!p) return null;
     let found = voices.find(v => v.label.trim().toLowerCase() === p);
     if (found) return found;
-    if (p.indexOf('anilibria') !== -1 && p.indexOf('kodik') === -1) {{
+    if ((p.indexOf('anilibria') !== -1 || p.indexOf('aniliberty') !== -1) && p.indexOf('kodik') === -1) {{
       found = voices.find(v => v.kind === 'al');
       if (found) return found;
     }}
@@ -4467,23 +5557,29 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     clearKodikWatchdog();
     const alVoice = voices.find(v => v.kind === 'al');
     if (alVoice) {{
+      pendingAlFallback = false;
       activeVoiceId = alVoice.id;
       activeKind = 'al';
       renderVoiceSelect();
       renderEpisodeSelect();
-      playAniLiberty(0, true);
-      showNotice('Kodik недоступен или заблокирован в регионе — включена озвучка AniLibria (1080p)');
+      playAniLiberty(pendingSeekSec || 0, true);
+      showNotice('Kodik недоступен — автоматически переключено на AniLiberty (1080p)');
       sendIpc({{
         type: 'voice_change',
         episode: currentEpisode,
         time: 0,
         voice: alVoice.label,
+        save_dub: false,
         browser_url: state.kodikBrowserUrl || ''
       }});
+    }} else if (state.loadingAl) {{
+      pendingAlFallback = true;
+      stopKodikFrame();
+      showStatus('Kodik недоступен — переключение на AniLiberty (1080p)...', false);
     }} else {{
       stopKodikFrame();
       const msg = reason === 'geo_blocked'
-        ? 'Озвучка Kodik заблокирована в вашем регионе (Error code). Попробуйте другую озвучку, отключите VPN или откройте в браузере.'
+        ? 'Озвучка Kodik заблокирована в вашем регионе (Error code). Попробуйте другую озвучку или откройте в браузере.'
         : 'Плеер Kodik не ответил за 6 сек. Возможно, он заблокирован в регионе или перегружен.';
       showStatus(msg, true);
     }}
@@ -4552,6 +5648,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (prefVoice) {{
       if (activeVoiceId !== prefVoice.id) {{
         if (deferredPickTimer) {{ clearTimeout(deferredPickTimer); deferredPickTimer = null; }}
+        pendingAlFallback = false;
         activateVoice(prefVoice.id, {{ userAction: false }});
       }}
       return;
@@ -4578,32 +5675,47 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       return;
     }}
 
-    if (voices.some(v => v.kind === 'al')) {{
+    const firstKodik = voices.find(v => v.kind === 'kodik');
+    if (firstKodik && !pendingAlFallback) {{
       if (deferredPickTimer) {{ clearTimeout(deferredPickTimer); deferredPickTimer = null; }}
-      activateVoice('al', {{ userAction: false }});
+      activateVoice(firstKodik.id, {{ userAction: false }});
       return;
     }}
 
-    if (state.loadingAl) {{
+    if (state.loadingKodik && !pendingAlFallback) {{
       const elapsed = Date.now() - openedAtMs;
-      const waitMs = Math.max(0, 2500 - elapsed);
+      const waitMs = Math.max(0, 6000 - elapsed);
       if (waitMs > 0) {{
-        showStatus('Поиск озвучек (AniLiberty и Kodik)...', false);
+        showStatus('Поиск озвучек Kodik...', false);
         if (!deferredPickTimer) {{
           deferredPickTimer = setTimeout(() => {{
             deferredPickTimer = null;
-            state.loadingAl = false;
+            state.loadingKodik = false;
+            pendingAlFallback = true;
             evaluateSelection();
           }}, waitMs);
         }}
         return;
       }}
+      pendingAlFallback = true;
+    }}
+
+    const alVoice = voices.find(v => v.kind === 'al');
+    if (alVoice) {{
+      if (deferredPickTimer) {{ clearTimeout(deferredPickTimer); deferredPickTimer = null; }}
+      pendingAlFallback = false;
+      activateVoice(alVoice.id, {{ userAction: false }});
+      showNotice('Kodik недоступен — автоматически переключено на AniLiberty (1080p)');
+      return;
+    }}
+
+    if (state.loadingAl) {{
+      showStatus('Kodik недоступен — подключение к AniLiberty (1080p)...', false);
+      return;
     }}
 
     if (voices.length > 0) {{
       activateVoice(voices[0].id, {{ userAction: false }});
-    }} else if (state.loadingAl || state.loadingKodik) {{
-      showStatus('Поиск озвучек (AniLiberty и Kodik)...', false);
     }} else {{
       const errMsg = state.kodikError || 'Не удалось загрузить ни одну озвучку для этого тайтла.';
       showStatus(errMsg, false);
@@ -4612,12 +5724,14 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
 
   window.__lainyUpdateSources = function(nextState) {{
     if (!nextState || nextState.token !== state.token) return;
+    const hadKodik = voices.some(v => v.kind === 'kodik');
     const hadAl = voices.some(v => v.kind === 'al');
     state = nextState;
     voices = buildVoices(state);
+    const hasKodikNow = voices.some(v => v.kind === 'kodik');
     const hasAlNow = voices.some(v => v.kind === 'al');
     const prefNow = !userSelectedVoice ? findVoiceByPreferredDub(state.preferredDub) : null;
-    if (!activeVoiceId || (prefNow && activeVoiceId !== prefNow.id) || (!hadAl && hasAlNow && activeKind !== 'kodik')) {{
+    if (!activeVoiceId || (prefNow && activeVoiceId !== prefNow.id) || (!hadKodik && hasKodikNow && !userSelectedVoice) || (pendingAlFallback && !hadAl && hasAlNow) || (!state.loadingKodik && !hasKodikNow && !hadAl && hasAlNow)) {{
       evaluateSelection();
     }} else {{
       renderVoiceSelect();

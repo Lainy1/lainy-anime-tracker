@@ -1,6 +1,8 @@
 package com.aniliberty.tracker
 
 import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -312,5 +314,132 @@ object Storage {
             added++
         }
         return added
+    }
+
+    fun todayYmdUtc(): String {
+        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        return sdf.format(Date())
+    }
+
+    fun buildExportJson(entries: List<WatchedEntry>): String {
+        val arr = JSONArray()
+        for (e in entries) arr.put(e.toJson())
+        return arr.toString(2)
+    }
+
+    fun importWatchedJson(content: String, existing: MutableList<WatchedEntry>): Pair<Int, Int> {
+        val clean = (if (content.startsWith('\uFEFF')) content.substring(1) else content).trim()
+        if (clean.isEmpty()) throw IllegalArgumentException("Файл резервной копии пуст")
+
+        val arr = if (clean.startsWith("[")) {
+            JSONArray(clean)
+        } else {
+            val obj = JSONObject(clean)
+            obj.optJSONArray("entries") ?: obj.optJSONArray("watched")
+                ?: throw IllegalArgumentException("Некорректный формат JSON")
+        }
+
+        val deduped = sanitizeAndDedupWatched(existing)
+        existing.clear()
+        existing.addAll(deduped)
+
+        val byShId = HashMap<Long, Int>()
+        val byTitle = HashMap<String, Int>()
+        for ((idx, item) in existing.withIndex()) {
+            item.shikimoriId?.takeIf { it > 0L }?.let { byShId.putIfAbsent(it, idx) }
+            val k = normalizeTitleKey(item.title)
+            if (k.isNotEmpty()) byTitle.putIfAbsent(k, idx)
+        }
+
+        var added = 0
+        var updated = 0
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val raw = WatchedEntry.fromJson(obj)
+            val cleanTitle = raw.title.trim()
+            if (cleanTitle.isEmpty()) continue
+            val shId = raw.shikimoriId?.takeIf { it > 0L }
+                ?: if (raw.source == AnimeSource.Shikimori && raw.id > 0L) raw.id else null
+            val imp = raw.copy(title = cleanTitle, status = normalizeStatus(raw.status), shikimoriId = shId)
+            val titleKey = normalizeTitleKey(cleanTitle)
+
+            val existingIdx = shId?.let { byShId[it] } ?: byTitle[titleKey]
+            if (existingIdx != null) {
+                val merged = mergeWatchedEntry(existing[existingIdx], imp)
+                existing[existingIdx] = merged
+                merged.shikimoriId?.takeIf { it > 0L }?.let { byShId.putIfAbsent(it, existingIdx) }
+                if (titleKey.isNotEmpty()) byTitle.putIfAbsent(titleKey, existingIdx)
+                updated++
+            } else {
+                val idx = existing.size
+                shId?.let { byShId[it] = idx }
+                if (titleKey.isNotEmpty()) byTitle[titleKey] = idx
+                existing.add(imp)
+                added++
+            }
+        }
+        return added to updated
+    }
+
+    fun mergeShikimoriImport(
+        imported: List<WatchedEntry>,
+        existing: MutableList<WatchedEntry>
+    ): Pair<Int, Int> {
+        val deduped = sanitizeAndDedupWatched(existing)
+        existing.clear()
+        existing.addAll(deduped)
+
+        val byShId = HashMap<Long, Int>()
+        val byTitle = HashMap<String, Int>()
+        for ((idx, item) in existing.withIndex()) {
+            item.shikimoriId?.takeIf { it > 0L }?.let { byShId.putIfAbsent(it, idx) }
+            val k = normalizeTitleKey(item.title)
+            if (k.isNotEmpty()) byTitle.putIfAbsent(k, idx)
+        }
+
+        var added = 0
+        var updated = 0
+        for (raw in imported) {
+            val cleanTitle = raw.title.trim()
+            if (cleanTitle.isEmpty()) continue
+            val shId = raw.shikimoriId?.takeIf { it > 0L }
+            val imp = raw.copy(title = cleanTitle, status = normalizeStatus(raw.status), shikimoriId = shId)
+            val titleKey = normalizeTitleKey(cleanTitle)
+
+            val existingIdx = shId?.let { byShId[it] } ?: byTitle[titleKey]
+            if (existingIdx != null) {
+                val target = existing[existingIdx]
+                val nextEp = maxOf(target.currentEpisode, imp.currentEpisode)
+                val nextRating = if (imp.rating in 1..10) imp.rating else target.rating
+                val nextShId = target.shikimoriId?.takeIf { it > 0L } ?: shId
+                val updatedEntry = target.copy(
+                    status = imp.status,
+                    currentEpisode = nextEp,
+                    rating = nextRating,
+                    shikimoriId = nextShId,
+                    posterUrl = target.posterUrl?.takeIf { it.isNotBlank() } ?: imp.posterUrl,
+                    thumbUrl = target.thumbUrl?.takeIf { it.isNotBlank() } ?: imp.thumbUrl,
+                    englishTitle = target.englishTitle?.takeIf { it.isNotBlank() } ?: imp.englishTitle,
+                    year = target.year ?: imp.year,
+                    releaseType = target.releaseType ?: imp.releaseType,
+                    episodesTotal = target.episodesTotal ?: imp.episodesTotal,
+                    totalEpisodes = maxOf(target.totalEpisodes, imp.totalEpisodes),
+                    note = target.note.takeIf { it.isNotBlank() } ?: imp.note
+                )
+                existing[existingIdx] = updatedEntry
+                nextShId?.let { byShId.putIfAbsent(it, existingIdx) }
+                if (titleKey.isNotEmpty()) byTitle.putIfAbsent(titleKey, existingIdx)
+                updated++
+            } else {
+                val idx = existing.size
+                shId?.let { byShId[it] = idx }
+                if (titleKey.isNotEmpty()) byTitle[titleKey] = idx
+                existing.add(imp)
+                added++
+            }
+        }
+        return added to updated
     }
 }

@@ -14,7 +14,7 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 object ImageLoader {
-    private const val USER_AGENT = "LainyAnimeTracker/1.5.0"
+    private const val USER_AGENT = "LainyAnimeTracker/1.6.0"
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pool = Executors.newFixedThreadPool(3)
 
@@ -24,33 +24,62 @@ object ImageLoader {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
     }
 
-    private fun cacheFile(context: Context, url: String): File {
-        val dir = File(context.cacheDir, "posters")
+    private fun cacheFile(context: Context, url: String, shikimoriId: Long? = null, isThumb: Boolean = false): File {
+        val dir = File(context.cacheDir, "covers_cache")
         if (!dir.exists()) dir.mkdirs()
+        if (shikimoriId != null && shikimoriId > 0L) {
+            val suffix = if (isThumb) "_thumb" else ""
+            return File(dir, "${shikimoriId}${suffix}.jpg")
+        }
         val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8))
         val name = digest.joinToString("") { "%02x".format(it) }.take(32)
-        return File(dir, "$name.img")
+        val suffix = if (isThumb) "_thumb" else ""
+        return File(dir, "$name$suffix.jpg")
     }
 
-    fun loadInto(context: Context, url: String?, imageView: ImageView, maxWidthPx: Int = 420) {
+    fun invalidate(context: Context, url: String?, shikimoriId: Long? = null) {
+        if (!url.isNullOrBlank()) {
+            memCache.remove(url)
+            try { cacheFile(context, url, null, false).delete() } catch (_: Exception) {}
+            try { cacheFile(context, url, null, true).delete() } catch (_: Exception) {}
+        }
+        if (shikimoriId != null && shikimoriId > 0L) {
+            try { cacheFile(context, "", shikimoriId, false).delete() } catch (_: Exception) {}
+            try { cacheFile(context, "", shikimoriId, true).delete() } catch (_: Exception) {}
+        }
+    }
+
+    fun loadInto(
+        context: Context,
+        url: String?,
+        imageView: ImageView,
+        maxWidthPx: Int = 420,
+        shikimoriId: Long? = null,
+        isThumb: Boolean = false,
+        forceRefresh: Boolean = false
+    ) {
         imageView.tag = url
         if (url.isNullOrBlank()) {
             imageView.setImageBitmap(null)
             return
         }
 
-        val cached = memCache.get(url)
-        if (cached != null) {
-            imageView.setImageBitmap(cached)
-            return
+        if (!forceRefresh) {
+            val cached = memCache.get(url)
+            if (cached != null) {
+                imageView.setImageBitmap(cached)
+                return
+            }
+        } else {
+            memCache.remove(url)
         }
 
         imageView.setImageBitmap(null)
         val appCtx = context.applicationContext
 
         pool.execute {
-            val file = cacheFile(appCtx, url)
-            var bytes: ByteArray? = if (file.exists()) {
+            val file = cacheFile(appCtx, url, shikimoriId, isThumb)
+            var bytes: ByteArray? = if (!forceRefresh && file.exists()) {
                 try { file.readBytes() } catch (_: Exception) { null }
             } else null
 
@@ -76,7 +105,7 @@ object ImageLoader {
                             val downloaded = conn.inputStream.use { it.readBytes() }
                             if (downloaded.isNotEmpty()) {
                                 bytes = downloaded
-                                if (downloaded.size <= 4 * 1024 * 1024) {
+                                if (downloaded.size <= 8 * 1024 * 1024) {
                                     try { file.writeBytes(downloaded) } catch (_: Exception) {}
                                 }
                                 break

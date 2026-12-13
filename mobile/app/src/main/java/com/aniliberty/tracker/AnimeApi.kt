@@ -38,7 +38,7 @@ data class ReleaseUpdate(
 )
 
 object AnimeApi {
-    private const val USER_AGENT = "LainyAnimeTracker/1.5.0"
+    private const val USER_AGENT = "LainyAnimeTracker/1.6.0"
     private const val KODIK_BROWSER_UA =
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
     private val searchPool = Executors.newFixedThreadPool(4)
@@ -333,44 +333,136 @@ object AnimeApi {
             .trim()
     }
 
-    fun scoreTitleMatch(query: String, candidate: String): Int {
+    private val GENERIC_WORDS = setOf(
+        "волшебник", "маг", "мастер", "герой", "рыцарь", "король", "принц",
+        "мир", "жизнь", "история", "легенда", "хроники", "школа", "академия",
+        "девушка", "любовь", "перерождение", "из", "в", "на", "по", "со", "не",
+        "и", "о", "с", "к", "у", "а", "но", "как", "что", "это", "мой", "моя",
+        "мое", "мной", "другой", "другого", "мира", "the", "of", "in", "to", "a",
+        "no", "wa", "wo", "ga", "ni"
+    )
+
+    private fun isGenericWord(w: String): Boolean = w.length <= 2 || GENERIC_WORDS.contains(w)
+
+    fun levenshteinDistance(a: String, b: String): Int {
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
+        for (i in a.indices) {
+            curr[0] = i + 1
+            for (j in b.indices) {
+                val cost = if (a[i] == b[j]) 0 else 1
+                curr[j + 1] = minOf(prev[j + 1] + 1, curr[j] + 1, prev[j] + cost)
+            }
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return prev[b.length]
+    }
+
+    fun levenshteinSimilarity(a: String, b: String): Double {
+        val maxLen = maxOf(a.length, b.length)
+        if (maxLen == 0) return 1.0
+        return 1.0 - (levenshteinDistance(a, b).toDouble() / maxLen)
+    }
+
+    private fun yearBonus(expectedYear: Int?, candidateYear: Int?): Int {
+        if (expectedYear == null || candidateYear == null || expectedYear <= 1900 || candidateYear <= 1900) return 0
+        val diff = kotlin.math.abs(expectedYear - candidateYear)
+        return when {
+            diff == 0 -> 80
+            diff == 1 -> 25
+            diff >= 3 -> -60
+            else -> 0
+        }
+    }
+
+    fun scoreTitleMatch(
+        query: String,
+        candidate: String,
+        expectedYear: Int? = null,
+        candidateYear: Int? = null
+    ): Int {
         val q = normalizeTitleForMatch(query)
         val c = normalizeTitleForMatch(candidate)
         if (q.isEmpty() || c.isEmpty()) return 0
-        if (c == q) return 1000
+        val yBonus = yearBonus(expectedYear, candidateYear)
+        if (c == q) return maxOf(0, 1000 + yBonus)
 
         val qTokens = q.split(' ').filter { it.isNotEmpty() }.toSet()
         val cTokens = c.split(' ').filter { it.isNotEmpty() }.toSet()
         if (qTokens.isEmpty() || cTokens.isEmpty()) return 0
 
-        if (c.startsWith("$q ")) {
-            return 850 - minOf(150, c.length - q.length)
+        val commonSet = qTokens.intersect(cTokens)
+        val common = commonSet.size
+        val sharedMeaningful = commonSet.count { !isGenericWord(it) }
+        val levSim = levenshteinSimilarity(q, c)
+
+        if (c.startsWith("$q ") && (qTokens.size >= 2 || sharedMeaningful >= 1)) {
+            return maxOf(0, 850 - minOf(150, c.length - q.length) + yBonus)
         }
         if (q.startsWith("$c ") && cTokens.size * 2 >= qTokens.size) {
-            return 800 - minOf(150, q.length - c.length)
+            return maxOf(0, 800 - minOf(150, q.length - c.length) + yBonus)
         }
 
-        val common = qTokens.intersect(cTokens).size
-        if (common == 0) return 0
+        if (qTokens.size >= 2 && cTokens.size >= 2) {
+            if ((common <= 1 && levSim < 0.72) || (sharedMeaningful == 0 && levSim < 0.75)) {
+                return 0
+            }
+        } else if (common == 0 && levSim < 0.78) {
+            return 0
+        }
+
         val union = qTokens.union(cTokens).size
         val jaccard = common.toDouble() / union
         val coverage = common.toDouble() / qTokens.size
-        return if (jaccard >= 0.5 || (coverage >= 0.75 && common >= 2)) {
-            300 + (jaccard * 400).toInt() + (coverage * 100).toInt()
+        return if ((jaccard >= 0.45 && common >= 2) ||
+            (coverage >= 0.70 && common >= 2 && sharedMeaningful >= 1) ||
+            (levSim >= 0.78 && (common >= 2 || qTokens.size == 1))
+        ) {
+            val combined = (jaccard * 0.45) + (coverage * 0.25) + (levSim * 0.30)
+            maxOf(0, 300 + (combined * 520).toInt() + yBonus)
         } else {
             0
         }
     }
 
-    private fun bestScoreForCandidate(query: String, russian: String?, name: String?): Int {
-        val s1 = russian?.let { scoreTitleMatch(query, it) } ?: 0
-        val s2 = name?.let { scoreTitleMatch(query, it) } ?: 0
-        return maxOf(s1, s2)
+    private fun bestScoreForCandidate(
+        query: String,
+        russian: String?,
+        name: String?,
+        englishList: List<String> = emptyList(),
+        expectedYear: Int? = null,
+        candidateYear: Int? = null
+    ): Int {
+        var best = russian?.let { scoreTitleMatch(query, it, expectedYear, candidateYear) } ?: 0
+        if (name != null) {
+            best = maxOf(best, scoreTitleMatch(query, name, expectedYear, candidateYear))
+        }
+        for (e in englishList) {
+            best = maxOf(best, scoreTitleMatch(query, e, expectedYear, candidateYear))
+        }
+        return best
     }
 
-    private fun queryShikimoriAndPickBest(searchQuery: String, scoreAgainst: String): Long? {
+    private fun extractKeyWords(title: String): String? {
+        val norm = normalizeTitleForMatch(title)
+        val words = norm.split(' ')
+            .filter { it.length >= 4 && !isGenericWord(it) }
+            .sortedByDescending { it.length }
+            .take(3)
+        return if (words.size >= 2) words.joinToString(" ") else null
+    }
+
+    private fun queryShikimoriAndPickBest(
+        searchQuery: String,
+        scoreAgainst: String,
+        expectedYear: Int? = null
+    ): Long? {
         val encoded = URLEncoder.encode(searchQuery, "UTF-8").replace("+", "%20")
-        val (body, _) = (getShikimoriJson("/api/animes?search=$encoded&limit=5") as? ApiResult.Ok)?.value ?: return null
+        val (body, _) = (getShikimoriJson("/api/animes?search=$encoded&limit=15") as? ApiResult.Ok)?.value ?: return null
         return try {
             val arr = JSONArray(body)
             var bestId: Long? = null
@@ -380,8 +472,16 @@ object AnimeApi {
                 val id = obj.optLong("id", 0L).takeIf { it > 0L } ?: continue
                 val name = obj.optStringOrNull("name")
                 val russian = obj.optStringOrNull("russian")?.trim()?.takeIf { it.isNotEmpty() }
-                val score = bestScoreForCandidate(scoreAgainst, russian, name)
-                if (score >= 450 && score > bestScore) {
+                val candYear = obj.optStringOrNull("aired_on")?.takeIf { it.length >= 4 }?.substring(0, 4)?.toIntOrNull()
+                val engList = ArrayList<String>()
+                val engArr = obj.optJSONArray("english")
+                if (engArr != null) {
+                    for (j in 0 until engArr.length()) {
+                        engArr.optString(j, "").trim().takeIf { it.isNotEmpty() }?.let { engList.add(it) }
+                    }
+                }
+                val score = bestScoreForCandidate(scoreAgainst, russian, name, engList, expectedYear, candYear)
+                if (score >= 480 && score > bestScore) {
                     bestScore = score
                     bestId = id
                 }
@@ -392,18 +492,25 @@ object AnimeApi {
         }
     }
 
-    private fun findShikimoriIdByQuery(query: String): Long? {
+    private fun findShikimoriIdByQuery(query: String, expectedYear: Int? = null): Long? {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return null
-        queryShikimoriAndPickBest(trimmed, trimmed)?.let { return it }
+        queryShikimoriAndPickBest(trimmed, trimmed, expectedYear)?.let { return it }
         val cleaned = normalizeTitleForMatch(trimmed)
         if (cleaned.isNotEmpty() && cleaned != trimmed) {
-            return queryShikimoriAndPickBest(cleaned, trimmed)
+            queryShikimoriAndPickBest(cleaned, trimmed, expectedYear)?.let { return it }
+        }
+        extractKeyWords(trimmed)?.let { kw ->
+            queryShikimoriAndPickBest(kw, trimmed, expectedYear)?.let { return it }
         }
         return null
     }
 
-    fun findBestAniLibertyMatch(title: String, englishTitle: String?): AnimeRelease? {
+    fun findBestAniLibertyMatch(
+        title: String,
+        englishTitle: String?,
+        expectedYear: Int? = null
+    ): AnimeRelease? {
         val queries = listOfNotNull(
             title.trim().takeIf { it.isNotEmpty() },
             englishTitle?.trim()?.takeIf { it.isNotEmpty() }
@@ -414,7 +521,7 @@ object AnimeApi {
             var bestItem: AnimeRelease? = null
             var bestScore = 0
             for (item in items) {
-                val score = bestScoreForCandidate(q, item.mainTitle, item.englishTitle)
+                val score = bestScoreForCandidate(q, item.mainTitle, item.englishTitle, emptyList(), expectedYear, item.year)
                 if (score >= 500 && score > bestScore) {
                     bestScore = score
                     bestItem = item
@@ -490,7 +597,7 @@ object AnimeApi {
         return bestEmbed to bestWatch
     }
 
-    private fun fetchShikimoriDetails(id: Long): FetchedMetadata? {
+    fun fetchShikimoriDetails(id: Long): FetchedMetadata? {
         val (body, activeBase) = (getShikimoriJson("/api/animes/$id") as? ApiResult.Ok)?.value ?: return null
         return try {
             val obj = JSONObject(body)
@@ -549,22 +656,29 @@ object AnimeApi {
         source: AnimeSource,
         id: Long,
         existingShikimoriId: Long?,
-        checkStaleAniLiberty: Boolean = false
+        checkStaleAniLiberty: Boolean = false,
+        expectedYear: Int? = null
     ): FetchedMetadata? {
         val franchiseBase = FranchiseGrouping.extractFranchiseName(title).takeIf {
             it.isNotBlank() && !it.equals(title.trim(), ignoreCase = true)
         }
-        val targetShId = existingShikimoriId?.takeIf { it > 0L }
+        var targetShId = existingShikimoriId?.takeIf { it > 0L }
             ?: (if (source == AnimeSource.Shikimori && id > 0L) id else null)
-            ?: findShikimoriIdByQuery(title)
-            ?: englishTitle?.let { findShikimoriIdByQuery(it) }
-            ?: franchiseBase?.let { findShikimoriIdByQuery(it) }
+            ?: findShikimoriIdByQuery(title, expectedYear)
+            ?: englishTitle?.let { findShikimoriIdByQuery(it, expectedYear) }
+            ?: franchiseBase?.let { findShikimoriIdByQuery(it, expectedYear) }
+
+        val bestAl = findBestAniLibertyMatch(title, englishTitle, expectedYear)
+        if (targetShId == null && bestAl != null) {
+            targetShId = bestAl.effectiveShikimoriId()
+                ?: bestAl.englishTitle?.let { findShikimoriIdByQuery(it, expectedYear ?: bestAl.year) }
+        }
 
         if (targetShId != null) {
             val shMeta = fetchShikimoriDetails(targetShId)
             if (shMeta != null) {
                 val shouldReplace = if (checkStaleAniLiberty) {
-                    findBestAniLibertyMatch(title, englishTitle) == null
+                    bestAl == null
                 } else {
                     false
                 }
@@ -573,10 +687,9 @@ object AnimeApi {
         }
 
         // Fallback to AniLiberty only when a high-similarity match exists
-        val bestAl = findBestAniLibertyMatch(title, englishTitle)
         if (bestAl != null) {
             return FetchedMetadata(
-                shikimoriId = null,
+                shikimoriId = bestAl.effectiveShikimoriId(),
                 posterUrl = bestAl.posterUrl,
                 thumbUrl = bestAl.thumbUrl,
                 description = bestAl.description?.let { cleanMarkup(it) }?.takeIf { it.isNotBlank() },
@@ -596,6 +709,9 @@ object AnimeApi {
         val lower = html.lowercase()
         if (lower.contains("error code:") ||
             lower.contains("видео недоступно") ||
+            lower.contains("видео запрещено к просмотру") ||
+            lower.contains("запрещено к просмотру в данной стране") ||
+            lower.contains("запрещено к просмотру") ||
             lower.contains("недоступно в вашей стране") ||
             lower.contains("доступ ограничен") ||
             lower.contains("video not found") ||
@@ -607,7 +723,10 @@ object AnimeApi {
             !lower.contains("<iframe") &&
             !lower.contains("translations-box") &&
             !lower.contains("serial-translations-box") &&
-            !lower.contains("movie-translations-box")
+            !lower.contains("movie-translations-box") &&
+            !lower.contains("videoinfo") &&
+            !lower.contains("/serial/") &&
+            !lower.contains("/video/")
     }
 
     private fun decodeHtmlEntities(s: String): String = s
@@ -659,21 +778,25 @@ object AnimeApi {
             }
         }
 
-        val serialBlock = extractSelectBlock(html, "serial-translations-box")
-        val movieBlock = if (serialBlock == null) extractSelectBlock(html, "movie-translations-box") else null
-        val block = serialBlock ?: movieBlock
-        val defaultIsMovie = serialBlock == null && movieBlock != null
+        val blocks = ArrayList<Pair<String, Boolean>>()
+        extractSelectBlock(html, "serial-translations-box")?.let { blocks.add(it to false) }
+        extractSelectBlock(html, "movie-translations-box")?.let { blocks.add(it to true) }
+        if (blocks.isEmpty()) {
+            extractSelectBlock(html, "translations-box")?.let { blocks.add(it to false) }
+        }
 
         val translations = ArrayList<KodikTranslation>()
         val seenKeys = HashSet<String>()
 
-        if (block != null) {
+        for ((block, defaultIsMovie) in blocks) {
             val optRegex = Regex("(<option\\b[^>]*>)(.*?)(?:</option>|(?=<option\\b|</select>))", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
             for (m in optRegex.findAll(block)) {
                 val tag = m.groupValues[1]
                 val innerText = stripHtmlTags(m.groupValues[2])
-                val mid = extractHtmlAttr(tag, "data-media-id")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-                val mhash = extractHtmlAttr(tag, "data-media-hash")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                val mid = (extractHtmlAttr(tag, "data-media-id") ?: extractHtmlAttr(tag, "data-id"))
+                    ?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                val mhash = (extractHtmlAttr(tag, "data-media-hash") ?: extractHtmlAttr(tag, "data-hash"))
+                    ?.trim()?.takeIf { it.isNotEmpty() } ?: continue
                 val mediaType = extractHtmlAttr(tag, "data-media-type")?.trim()?.takeIf { it.isNotEmpty() }
                     ?: if (defaultIsMovie) "video" else "serial"
                 val trType = extractHtmlAttr(tag, "data-translation-type")?.lowercase() ?: ""
@@ -703,13 +826,22 @@ object AnimeApi {
     }
 
     private fun extractFirstIframeSrc(html: String): String? {
-        val m = Regex("<iframe\\b[^>]*>", RegexOption.IGNORE_CASE).find(html) ?: return null
-        val src = extractHtmlAttr(m.value, "src")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        return when {
-            src.startsWith("//") -> "https:$src"
-            src.startsWith("http://") || src.startsWith("https://") -> src
-            else -> null
+        var firstValid: String? = null
+        val regex = Regex("<iframe\\b[^>]*>", RegexOption.IGNORE_CASE)
+        for (m in regex.findAll(html)) {
+            val src = extractHtmlAttr(m.value, "src")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            val norm = when {
+                src.startsWith("//") -> "https:$src"
+                src.startsWith("http://") || src.startsWith("https://") -> src
+                else -> null
+            } ?: continue
+            val low = norm.lowercase()
+            if (low.contains("kodik") || low.contains("aniqit") || low.contains("/serial/") || low.contains("/video/") || low.contains("/seria/")) {
+                return norm
+            }
+            if (firstValid == null) firstValid = norm
         }
+        return firstValid
     }
 
     private fun originFromUrl(urlStr: String): String {
@@ -753,12 +885,18 @@ object AnimeApi {
             "https://kodik.biz/find-player?shikimoriID=$shikimoriId",
             "https://kodikplayer.com/find-player?shikimoriID=$shikimoriId",
             "https://aniqit.com/find-player?shikimoriID=$shikimoriId",
-            "https://kodik.cc/find-player?shikimoriID=$shikimoriId"
+            "https://kodik.cc/find-player?shikimoriID=$shikimoriId",
+            "https://kodik.info/find-player?shikimori_id=$shikimoriId",
+            "https://kodik.biz/find-player?shikimori_id=$shikimoriId"
         )
+        var fallbackCatalog: KodikCatalog? = null
         for (urlStr in candidates) {
             val (finalUrl, html) = fetchKodikHtml(urlStr) ?: continue
             val origin = originFromUrl(finalUrl)
-            var (translations, _) = parseKodikTranslationsHtml(html, origin)
+            val (translations, _) = parseKodikTranslationsHtml(html, origin)
+            if (translations.isNotEmpty() && !isKodikBlockedHtml(html)) {
+                return ApiResult.Ok(KodikCatalog(browserUrl = urlStr, translations = translations))
+            }
 
             if (translations.isEmpty()) {
                 val innerSrc = extractFirstIframeSrc(html)
@@ -766,38 +904,49 @@ object AnimeApi {
                     val inner = fetchKodikHtml(innerSrc)
                     if (inner != null) {
                         val (innerFinalUrl, innerHtml) = inner
-                        if (isKodikBlockedHtml(innerHtml)) continue
-                        val (parsedInner, _) = parseKodikTranslationsHtml(innerHtml, originFromUrl(innerFinalUrl))
-                        val list = if (parsedInner.isNotEmpty()) {
-                            parsedInner
-                        } else {
-                            listOf(
-                                KodikTranslation(
-                                    title = "Kodik (Все озвучки)",
-                                    embedUrl = innerFinalUrl,
-                                    isFallbackFindPlayer = true
+                        if (!isKodikBlockedHtml(innerHtml)) {
+                            val (parsedInner, _) = parseKodikTranslationsHtml(innerHtml, originFromUrl(innerFinalUrl))
+                            if (parsedInner.isNotEmpty()) {
+                                return ApiResult.Ok(KodikCatalog(browserUrl = urlStr, translations = parsedInner))
+                            }
+                            if (fallbackCatalog == null) {
+                                fallbackCatalog = KodikCatalog(
+                                    browserUrl = urlStr,
+                                    translations = listOf(
+                                        KodikTranslation(
+                                            title = "Kodik (Все озвучки)",
+                                            embedUrl = innerFinalUrl,
+                                            isFallbackFindPlayer = true
+                                        )
+                                    )
                                 )
-                            )
+                            }
+                            continue
                         }
-                        return ApiResult.Ok(KodikCatalog(browserUrl = urlStr, translations = list))
                     }
                 }
             }
 
             if (isKodikBlockedHtml(html)) continue
 
-            if (translations.isEmpty()) {
-                translations = listOf(
-                    KodikTranslation(
-                        title = "Kodik (Все озвучки)",
-                        embedUrl = urlStr,
-                        isFallbackFindPlayer = true
+            if (translations.isEmpty() && fallbackCatalog == null) {
+                fallbackCatalog = KodikCatalog(
+                    browserUrl = urlStr,
+                    translations = listOf(
+                        KodikTranslation(
+                            title = "Kodik (Все озвучки)",
+                            embedUrl = urlStr,
+                            isFallbackFindPlayer = true
+                        )
                     )
                 )
             }
-            return ApiResult.Ok(KodikCatalog(browserUrl = urlStr, translations = translations))
         }
-        return ApiResult.Err("Плеер Kodik недоступен в вашей сети или заблокирован в регионе")
+        return if (fallbackCatalog != null) {
+            ApiResult.Ok(fallbackCatalog)
+        } else {
+            ApiResult.Err("Плеер Kodik недоступен в вашей сети или заблокирован в регионе")
+        }
     }
 
     fun checkKodikUrlAccessible(urlStr: String): Pair<Boolean, String?> {
@@ -1001,15 +1150,228 @@ object AnimeApi {
                     } catch (_: Exception) {
                     }
                 }
-                val fallbackQ = URLEncoder.encode(lookup.key.replace('-', ' '), "UTF-8").replace("+", "%20")
-                when (val r = searchAniLiberty(fallbackQ)) {
-                    is ApiResult.Ok -> {
-                        val first = r.value.firstOrNull()
-                        if (first != null) ApiResult.Ok(first) else ApiResult.Err("Релиз по ссылке AniLiberty не найден")
-                    }
-                    is ApiResult.Err -> r
-                }
+                val best = findBestAniLibertyMatch(lookup.key.replace('-', ' '), null)
+                if (best != null) ApiResult.Ok(best) else ApiResult.Err("Релиз по ссылке AniLiberty не найден")
             }
+        }
+    }
+
+    private fun parseShikimoriReleaseObj(obj: JSONObject, activeBase: String): AnimeRelease {
+        val id = obj.optLong("id", 0L)
+        val name = obj.optString("name", "")
+        val russian = obj.optStringOrNull("russian")?.trim()?.takeIf { it.isNotEmpty() }
+        val main = russian ?: name
+        val airedOn = obj.optStringOrNull("aired_on")
+        val year = airedOn?.takeIf { it.length >= 4 }?.substring(0, 4)?.toIntOrNull()
+        val kind = obj.optStringOrNull("kind")?.let { mapShikimoriKind(it) }?.takeIf { it.isNotEmpty() }
+        val episodes = obj.optIntOrNull("episodes")?.takeIf { it > 0 }
+            ?: obj.optIntOrNull("episodes_aired")?.takeIf { it > 0 }
+        val imgObj = obj.optJSONObject("image")
+        val orig = imgObj?.optStringOrNull("original")
+        val preview = imgObj?.optStringOrNull("preview")
+        val x96 = imgObj?.optStringOrNull("x96")
+        val fullPath = orig ?: preview
+        val thumbPath = preview ?: x96 ?: orig
+        return AnimeRelease(
+            id = id,
+            source = AnimeSource.Shikimori,
+            mainTitle = main,
+            englishTitle = name.takeIf { it.isNotEmpty() },
+            releaseType = kind,
+            year = year,
+            episodesTotal = episodes,
+            posterUrl = fullPath?.let { normalizeShikimoriUrlWithBase(it, activeBase) },
+            thumbUrl = thumbPath?.let { normalizeShikimoriUrlWithBase(it, activeBase) },
+            shikimoriId = id.takeIf { it > 0L }
+        )
+    }
+
+    private fun cleanShikimoriNickname(input: String): String {
+        val trimmed = input.trim().trimEnd('/')
+        val idx = trimmed.lowercase().indexOf("shikimori.")
+        if (idx >= 0) {
+            val slash = trimmed.indexOf('/', idx)
+            if (slash >= 0) {
+                val seg = trimmed.substring(slash + 1).split('/', '?', '#').firstOrNull()?.trim() ?: ""
+                if (seg.isNotEmpty()) return seg
+            }
+        }
+        return trimmed.trimStart('@')
+    }
+
+    private fun mapShikimoriRateStatus(status: String): String = when (status.trim().lowercase()) {
+        "watching", "rewatching" -> STATUS_WATCHING
+        "planned" -> STATUS_PLANNED
+        "completed" -> STATUS_WATCHED
+        "on_hold", "dropped" -> STATUS_DROPPED
+        else -> STATUS_WATCHED
+    }
+
+    fun fetchShikimoriUserList(nickname: String): ApiResult<List<WatchedEntry>> {
+        val nick = cleanShikimoriNickname(nickname)
+        if (nick.isEmpty()) return ApiResult.Err("Введите никнейм пользователя Shikimori")
+        val encoded = URLEncoder.encode(nick, "UTF-8").replace("+", "%20")
+        val (body, activeBase) = when (val r = getShikimoriJson("/api/users/$encoded/anime_rates?limit=5000")) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> {
+                val msg = when {
+                    r.message.contains("404") -> "Пользователь с таким ником не найден на Shikimori"
+                    r.message.contains("403") || r.message.contains("422") -> "Список пользователя скрыт настройками приватности"
+                    else -> "Ошибка загрузки списка Shikimori: ${r.message}"
+                }
+                return ApiResult.Err(msg)
+            }
+        }
+        return try {
+            val arr = JSONArray(body)
+            val list = ArrayList<WatchedEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val animeObj = item.optJSONObject("anime") ?: continue
+                val rel = parseShikimoriReleaseObj(animeObj, activeBase)
+                if (rel.id <= 0L) continue
+                val st = mapShikimoriRateStatus(item.optString("status", "completed"))
+                val score = item.optInt("score", 0).let { if (it in 1..10) it else 0 }
+                val ep = item.optInt("episodes", 0).coerceAtLeast(0)
+                val note = item.optStringOrNull("text")?.let { cleanMarkup(it) }?.takeIf { it.isNotBlank() } ?: ""
+                list.add(
+                    rel.toWatchedEntry(st).copy(
+                        currentEpisode = ep,
+                        rating = score,
+                        note = note
+                    )
+                )
+            }
+            ApiResult.Ok(list)
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка разбора списка Shikimori: ${e.message}")
+        }
+    }
+
+    fun fetchShikimoriRelated(shikimoriId: Long): ApiResult<List<RelatedAnime>> {
+        val (body, activeBase) = when (val r = getShikimoriJson("/api/animes/$shikimoriId/related")) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        return try {
+            val arr = JSONArray(body)
+            val list = ArrayList<RelatedAnime>()
+            val seenIds = HashSet<Long>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val animeObj = item.optJSONObject("anime") ?: continue
+                val rel = parseShikimoriReleaseObj(animeObj, activeBase)
+                if (rel.id <= 0L || rel.id == shikimoriId || !seenIds.add(rel.id)) continue
+                val relRaw = item.optString("relation", "").trim().lowercase()
+                val order = when (relRaw) {
+                    "prequel" -> 0
+                    "parent story", "parent_story" -> 1
+                    "sequel" -> 2
+                    "full story", "full_story", "summary" -> 3
+                    "side story", "side_story", "spin-off" -> 4
+                    "alternative setting", "alternative version" -> 5
+                    else -> 6
+                }
+                var label = item.optStringOrNull("relation_russian")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: when (relRaw) {
+                        "prequel" -> "Приквел"
+                        "sequel" -> "Сиквел"
+                        "side story", "side_story" -> "Ответвление"
+                        "spin-off" -> "Спин-офф"
+                        "parent story", "parent_story" -> "Основа"
+                        "full story", "full_story" -> "Полная история"
+                        "summary" -> "Рекап"
+                        "alternative setting" -> "Альт. сеттинг"
+                        "alternative version" -> "Альт. версия"
+                        "character" -> "Персонажи"
+                        else -> "Связано"
+                    }
+                if (order >= 6 && rel.releaseType in listOf("Фильм", "OVA", "ONA", "Спешл")) {
+                    label = rel.releaseType!!
+                }
+                list.add(RelatedAnime(label, order, rel))
+            }
+            list.sortWith(compareBy<RelatedAnime>({ it.relationOrder }, { it.release.year ?: 9999 }, { it.release.id }))
+            ApiResult.Ok(list)
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка разбора хронологии: ${e.message}")
+        }
+    }
+
+    private fun parseIso8601ToMillis(raw: String): Long? {
+        val formats = listOf(
+            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+            "yyyy-MM-dd'T'HH:mm:ssXXX",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        )
+        for (fmt in formats) {
+            try {
+                val sdf = java.text.SimpleDateFormat(fmt, java.util.Locale.US).apply {
+                    if (fmt.endsWith("'Z'")) timeZone = java.util.TimeZone.getTimeZone("UTC")
+                }
+                val d = sdf.parse(raw.trim())
+                if (d != null) return d.time
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    fun fetchShikimoriCalendar(): ApiResult<List<CalendarAnimeItem>> {
+        val (body, activeBase) = when (val r = getShikimoriJson("/api/calendar")) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        return try {
+            val arr = JSONArray(body)
+            val list = ArrayList<CalendarAnimeItem>(arr.length())
+            val hhmmFmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+            val ddmmFmt = java.text.SimpleDateFormat("dd.MM", java.util.Locale.getDefault())
+            val cal = java.util.Calendar.getInstance()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val animeObj = item.optJSONObject("anime") ?: continue
+                val rel = parseShikimoriReleaseObj(animeObj, activeBase)
+                if (rel.id <= 0L) continue
+                val nextEp = item.optInt("next_episode", 1).coerceAtLeast(1)
+                val nextAt = item.optString("next_episode_at", "")
+                val millis = parseIso8601ToMillis(nextAt) ?: 0L
+                val (wd, hhmm, ddmm) = if (millis > 0L) {
+                    val d = java.util.Date(millis)
+                    cal.time = d
+                    val dayIdx = when (cal.get(java.util.Calendar.DAY_OF_WEEK)) {
+                        java.util.Calendar.MONDAY -> 0
+                        java.util.Calendar.TUESDAY -> 1
+                        java.util.Calendar.WEDNESDAY -> 2
+                        java.util.Calendar.THURSDAY -> 3
+                        java.util.Calendar.FRIDAY -> 4
+                        java.util.Calendar.SATURDAY -> 5
+                        else -> 6
+                    }
+                    Triple(dayIdx, hhmmFmt.format(d), ddmmFmt.format(d))
+                } else {
+                    Triple(0, "--:--", "")
+                }
+                list.add(CalendarAnimeItem(nextEp, nextAt, wd, hhmm, ddmm, millis / 1000L, rel))
+            }
+            list.sortWith(compareBy<CalendarAnimeItem>({ it.weekday }, { it.sortUnix }))
+            ApiResult.Ok(list)
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка разбора календаря: ${e.message}")
+        }
+    }
+
+    fun todayWeekdayIndex(): Int {
+        val cal = java.util.Calendar.getInstance()
+        return when (cal.get(java.util.Calendar.DAY_OF_WEEK)) {
+            java.util.Calendar.MONDAY -> 0
+            java.util.Calendar.TUESDAY -> 1
+            java.util.Calendar.WEDNESDAY -> 2
+            java.util.Calendar.THURSDAY -> 3
+            java.util.Calendar.FRIDAY -> 4
+            java.util.Calendar.SATURDAY -> 5
+            else -> 6
         }
     }
 
@@ -1030,8 +1392,8 @@ object AnimeApi {
 
         val shId = entry.shikimoriId?.takeIf { it > 0L }
             ?: (if (entry.source == AnimeSource.Shikimori && entry.id > 0L) entry.id else null)
-            ?: findShikimoriIdByQuery(entry.title)
-            ?: entry.englishTitle?.let { findShikimoriIdByQuery(it) }
+            ?: findShikimoriIdByQuery(entry.title, entry.year)
+            ?: entry.englishTitle?.let { findShikimoriIdByQuery(it, entry.year) }
             ?: return null
 
         val (body, _) = (getShikimoriJson("/api/animes/$shId") as? ApiResult.Ok)?.value ?: return null
