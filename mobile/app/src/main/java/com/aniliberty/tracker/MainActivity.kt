@@ -184,8 +184,8 @@ class MainActivity : Activity() {
         private const val REQ_EXPORT_JSON = 1003
         private const val REQ_IMPORT_JSON = 1004
         private const val REQ_PICK_AVATAR = 1005
-        private const val APP_VERSION = "v1.7.11"
-        private const val APP_VERSION_NUM = "1.7.11"
+        private const val APP_VERSION = "v1.7.12"
+        private const val APP_VERSION_NUM = "1.7.12"
         private const val GITHUB_OWNER = "Lainy1"
         private const val GITHUB_REPO = "lainy-anime-tracker"
         private const val PLAYER_VAST_TAG_URL = "https://lainy1.github.io/lainy-anime-tracker/vast.xml"
@@ -1292,7 +1292,7 @@ class MainActivity : Activity() {
 
                 val r = Runnable { triggerSearch(q) }
                 searchRunnable = r
-                mainHandler.postDelayed(r, 350L)
+                mainHandler.postDelayed(r, 450L)
             }
         })
     }
@@ -1302,6 +1302,7 @@ class MainActivity : Activity() {
         val direct = AnimeApi.parseDirectLookup(query)
         searchPanel.visibility = View.VISIBLE
         searchProgress.visibility = View.VISIBLE
+        searchStatusLabel.setTextColor(Color.parseColor("#A8B4C8"))
         searchStatusLabel.text = if (direct != null) {
             "Открытие тайтла по ссылке / ID..."
         } else {
@@ -1323,6 +1324,7 @@ class MainActivity : Activity() {
                             openDetail(res.value)
                         }
                         is ApiResult.Err -> {
+                            searchStatusLabel.setTextColor(Color.parseColor("#F06E6E"))
                             searchStatusLabel.text = res.message
                         }
                     }
@@ -1335,11 +1337,21 @@ class MainActivity : Activity() {
                     when (res) {
                         is ApiResult.Ok -> {
                             searchResults.clear()
-                            searchResults.addAll(res.value)
+                            searchResults.addAll(res.value.items)
                             searchAdapter.notifyDataSetChanged()
-                            searchStatusLabel.text = if (res.value.isEmpty()) "Ничего не найдено" else "Найдено: ${res.value.size}"
+                            val warn = res.value.warning
+                            if (warn != null) {
+                                searchStatusLabel.setTextColor(Color.parseColor("#F06E6E"))
+                                searchStatusLabel.text = "Найдено: ${res.value.items.size} • $warn"
+                            } else {
+                                searchStatusLabel.setTextColor(Color.parseColor("#A8B4C8"))
+                                searchStatusLabel.text = if (res.value.items.isEmpty()) "Ничего не найдено" else "Найдено: ${res.value.items.size}"
+                            }
                         }
                         is ApiResult.Err -> {
+                            searchResults.clear()
+                            searchAdapter.notifyDataSetChanged()
+                            searchStatusLabel.setTextColor(Color.parseColor("#F06E6E"))
                             searchStatusLabel.text = res.message
                         }
                     }

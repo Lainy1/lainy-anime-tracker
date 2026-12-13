@@ -30,8 +30,8 @@ use models::{
     RelatedAnime, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const APP_VERSION: &str = "v1.7.11";
-const APP_VERSION_NUM: &str = "1.7.11";
+const APP_VERSION: &str = "v1.7.12";
+const APP_VERSION_NUM: &str = "1.7.12";
 const GITHUB_OWNER: &str = "Lainy1";
 const GITHUB_REPO: &str = "lainy-anime-tracker";
 const TELEGRAM_BOT_USERNAME: &str = "lainy_pay_bot";
@@ -187,7 +187,7 @@ enum ImageState<'a> {
 }
 
 enum SearchOutcome {
-    List(Result<Vec<AnimeRelease>, String>),
+    List(Result<api::SearchReleasesResult, String>),
     Direct(Result<AnimeRelease, String>),
 }
 
@@ -621,11 +621,12 @@ impl AniLibertyApp {
             }
             self.is_searching = false;
             match outcome {
-                SearchOutcome::List(Ok(items)) => {
-                    self.search_results = items;
-                    self.search_error = None;
+                SearchOutcome::List(Ok(res)) => {
+                    self.search_results = res.items;
+                    self.search_error = res.warning;
                 }
                 SearchOutcome::List(Err(err)) => {
+                    self.search_results.clear();
                     self.search_error = Some(err);
                 }
                 SearchOutcome::Direct(Ok(release)) => {
@@ -2577,8 +2578,8 @@ impl AniLibertyApp {
                 self.debounce_deadline = None;
                 self.trigger_search(ctx);
             } else if has_direct || trimmed.chars().count() >= 3 {
-                self.debounce_deadline = Some(Instant::now() + Duration::from_millis(350));
-                ctx.request_repaint_after(Duration::from_millis(360));
+                self.debounce_deadline = Some(Instant::now() + Duration::from_millis(450));
+                ctx.request_repaint_after(Duration::from_millis(460));
             } else {
                 self.debounce_deadline = None;
                 self.latest_search_id += 1;
@@ -3384,7 +3385,10 @@ impl AniLibertyApp {
                             .size(13.5)
                             .color(Color32::from_rgb(240, 110, 110)),
                     );
-                    return;
+                    if self.search_results.is_empty() {
+                        return;
+                    }
+                    ui.add_space(6.0);
                 }
 
                 if self.search_results.is_empty() {

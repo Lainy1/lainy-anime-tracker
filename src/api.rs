@@ -14,11 +14,19 @@ use crate::models::{
     SHIKIMORI_FALLBACK_URL, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.7.11";
+const USER_AGENT: &str = "LainyAnimeTracker/1.7.12";
+const SHIKIMORI_TIMEOUT_SECS: u64 = 20;
 const KODIK_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 pub const KODIK_PRIMARY_HOST: &str = "kodikplayer.com";
 pub const KODIK_MIRRORS: [&str; 3] = ["kodikplayer.com", "kodik.biz", "kodik.cc"];
-pub const SHIKIMORI_TIMEOUT_MSG: &str = "Не удалось подключиться к Shikimori (таймаут соединения). Проверьте интернет или включите VPN/обход блокировок";
+pub const SHIKIMORI_TIMEOUT_MSG: &str = "Не удалось подключиться к Shikimori (таймаут сети / ошибка DNS на shikimori.one и shikimori.me). Проверьте интернет или включите VPN/обход блокировок";
+pub const SHIKIMORI_RATE_LIMIT_MSG: &str = "Shikimori вернул HTTP 429 Too Many Requests (превышен лимит запросов). Подождите пару секунд и повторите поиск";
+
+#[derive(Debug, Clone)]
+pub struct SearchReleasesResult {
+    pub items: Vec<AnimeRelease>,
+    pub warning: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct FetchedMetadata {
@@ -99,8 +107,17 @@ struct AniLibertyReleaseDetail {
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .redirects(5)
-        .timeout_connect(Duration::from_secs(25))
-        .timeout_read(Duration::from_secs(30))
+        .timeout_connect(Duration::from_secs(SHIKIMORI_TIMEOUT_SECS))
+        .timeout_read(Duration::from_secs(SHIKIMORI_TIMEOUT_SECS))
+        .user_agent(USER_AGENT)
+        .build()
+}
+
+fn shikimori_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(5)
+        .timeout_connect(Duration::from_secs(SHIKIMORI_TIMEOUT_SECS))
+        .timeout_read(Duration::from_secs(SHIKIMORI_TIMEOUT_SECS))
         .user_agent(USER_AGENT)
         .build()
 }
@@ -137,8 +154,8 @@ fn get_json_text(url: &str) -> Result<String, String> {
     Ok(body)
 }
 
-fn get_json_text_strict_200(url: &str) -> Result<String, String> {
-    match agent()
+fn get_shikimori_json_once(url: &str) -> Result<String, String> {
+    match shikimori_agent()
         .get(url)
         .set("User-Agent", USER_AGENT)
         .set("Accept", "application/json")
@@ -174,9 +191,18 @@ fn is_connection_or_timeout_error(err: &str) -> bool {
         || lower.contains("reset")
 }
 
-fn get_shikimori_json(path_and_query: &str) -> Result<(String, String), String> {
-    let primary_url = format!("{SHIKIMORI_BASE_URL}{path_and_query}");
-    match get_json_text_strict_200(&primary_url) {
+/// Единая функция HTTP-запросов к API Shikimori (поиск, детали, импорт, связи, календарь):
+/// - User-Agent: LainyAnimeTracker/1.7.12
+/// - Таймаут подключения и чтения: 20 секунд
+/// - Автоматический каскад зеркал: shikimori.one -> shikimori.me
+pub fn get_shikimori_json(path_and_query: &str) -> Result<(String, String), String> {
+    let normalized_path = if path_and_query.starts_with('/') {
+        path_and_query.to_string()
+    } else {
+        format!("/{path_and_query}")
+    };
+    let primary_url = format!("{SHIKIMORI_BASE_URL}{normalized_path}");
+    match get_shikimori_json_once(&primary_url) {
         Ok(body) => Ok((body, SHIKIMORI_BASE_URL.to_string())),
         Err(first_err) => {
             if first_err.contains("HTTP 404")
@@ -185,20 +211,21 @@ fn get_shikimori_json(path_and_query: &str) -> Result<(String, String), String> 
             {
                 return Err(first_err);
             }
-            let fallback_url = format!("{SHIKIMORI_FALLBACK_URL}{path_and_query}");
-            match get_json_text_strict_200(&fallback_url) {
+            let fallback_url = format!("{SHIKIMORI_FALLBACK_URL}{normalized_path}");
+            match get_shikimori_json_once(&fallback_url) {
                 Ok(body) => Ok((body, SHIKIMORI_FALLBACK_URL.to_string())),
                 Err(second_err) => {
-                    if is_connection_or_timeout_error(&first_err)
-                        && is_connection_or_timeout_error(&second_err)
-                    {
-                        Err(SHIKIMORI_TIMEOUT_MSG.to_string())
+                    if first_err.contains("HTTP 429") || second_err.contains("HTTP 429") {
+                        Err(SHIKIMORI_RATE_LIMIT_MSG.to_string())
                     } else if is_connection_or_timeout_error(&first_err)
-                        && !second_err.starts_with("HTTP ")
+                        && (is_connection_or_timeout_error(&second_err)
+                            || !second_err.starts_with("HTTP "))
                     {
                         Err(SHIKIMORI_TIMEOUT_MSG.to_string())
+                    } else if first_err.starts_with("HTTP ") {
+                        Err(format!("Ошибка Shikimori: {first_err}"))
                     } else {
-                        Err(first_err)
+                        Err(format!("Ошибка Shikimori: {second_err}"))
                     }
                 }
             }
@@ -349,7 +376,7 @@ pub fn merge_and_rank_results(
     merged
 }
 
-pub fn search_releases(query: &str) -> Result<Vec<AnimeRelease>, String> {
+pub fn search_releases(query: &str) -> Result<SearchReleasesResult, String> {
     let trimmed = query.trim();
     let encoded = percent_encode(trimmed);
 
@@ -367,10 +394,33 @@ pub fn search_releases(query: &str) -> Result<Vec<AnimeRelease>, String> {
     });
 
     match (al_res, sh_res) {
-        (Ok(al), Ok(sh)) => Ok(merge_and_rank_results(trimmed, al, sh)),
-        (Ok(al), Err(_)) => Ok(merge_and_rank_results(trimmed, al, Vec::new())),
-        (Err(_), Ok(sh)) => Ok(merge_and_rank_results(trimmed, Vec::new(), sh)),
-        (Err(e1), Err(_)) => Err(e1),
+        (Ok(al), Ok(sh)) => Ok(SearchReleasesResult {
+            items: merge_and_rank_results(trimmed, al, sh),
+            warning: None,
+        }),
+        (Ok(al), Err(sh_err)) => {
+            if al.is_empty() {
+                Err(sh_err)
+            } else {
+                Ok(SearchReleasesResult {
+                    items: merge_and_rank_results(trimmed, al, Vec::new()),
+                    warning: Some(format!(
+                        "Shikimori: {sh_err} (показаны результаты AniLiberty)"
+                    )),
+                })
+            }
+        }
+        (Err(al_err), Ok(sh)) => {
+            if sh.is_empty() {
+                Err(format!("AniLiberty: {al_err}"))
+            } else {
+                Ok(SearchReleasesResult {
+                    items: merge_and_rank_results(trimmed, Vec::new(), sh),
+                    warning: None,
+                })
+            }
+        }
+        (Err(al_err), Err(sh_err)) => Err(format!("Shikimori: {sh_err}\nAniLiberty: {al_err}")),
     }
 }
 
@@ -2158,7 +2208,7 @@ pub fn fetch_shikimori_user_list(nickname: &str) -> Result<Vec<WatchedEntry>, St
     let encoded = percent_encode(&nick);
     let path = format!("/api/users/{encoded}/anime_rates?limit=5000");
     let (body, base) = get_shikimori_json(&path).map_err(|e| {
-        if e == SHIKIMORI_TIMEOUT_MSG {
+        if e == SHIKIMORI_TIMEOUT_MSG || e == SHIKIMORI_RATE_LIMIT_MSG {
             e
         } else if e.contains("404") {
             "Пользователь с таким ником не найден на Shikimori".to_string()

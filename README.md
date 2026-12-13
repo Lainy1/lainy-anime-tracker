@@ -7,19 +7,19 @@
     <img src="https://img.shields.io/badge/Windows-Rust%20%2F%20eframe-38BDF8?style=for-the-badge&logo=windows" alt="Windows" />
     <img src="https://img.shields.io/badge/Android-Kotlin-A855F7?style=for-the-badge&logo=android" alt="Android" />
     <img src="https://img.shields.io/badge/Sync-Firebase%20Firestore-EC4899?style=for-the-badge&logo=firebase" alt="Firebase" />
-    <img src="https://img.shields.io/badge/Release-v1.7.11-38BDF8?style=for-the-badge" alt="Version v1.7.11" />
+    <img src="https://img.shields.io/badge/Release-v1.7.12-38BDF8?style=for-the-badge" alt="Version v1.7.12" />
   </p>
 
   <p>
     <a href="https://lainy1.github.io/lainy-anime-tracker/"><strong>🌐 Скачать с сайта (GitHub Pages)</strong></a> •
-    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v1.7.11"><strong>📦 Релиз v1.7.11</strong></a> •
+    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v1.7.12"><strong>📦 Релиз v1.7.12</strong></a> •
     <a href="https://lainy1.github.io/lainy-anime-tracker/miniapp/"><strong>✨ Telegram Mini App (Premium)</strong></a>
   </p>
 </div>
 
 ---
 
-## ✦ Возможности (v1.7.11)
+## ✦ Возможности (v1.7.12)
 
 - **Новый фирменный стиль и логотип-сквиркл:** обновлённая иконка в форме закруглённого квадрата, глубокий тёмно-синий фон (`#0B0F19`) и неоновые цианово-фиолетовые градиенты (`#38BDF8` → `#A855F7` / `#EC4899`) в приложениях Windows, Android и на сайте.
 - **Личный профиль и Telegram Mini App (`@lainy_pay_bot`):** загрузка аватарки и смена никнейма с облачной синхронизацией в Firestore, отображение таймера подписки (оставшиеся дни и часы) и мгновенное оформление **Premium** на 1, 3, 6 или 12 месяцев (−10%) через **Telegram Stars** или **Карту РФ / СБП** с бэкендом на **Yandex Cloud Functions**.
@@ -29,6 +29,14 @@
 - **Умное восстановление обложек и офлайн-кэш:** параллельная загрузка постеров, проверка HTTP 200 / `image/*`, каскадный фолбэк (`shikimori.one` → `shikimori.me` → `preview`/`x96` → постер AniLiberty → градиентная заглушка) и автоочистка битого кэша `covers_cache/`.
 - **Импорт со Shikimori, хронология франшиз и JSON-бэкап:** импорт списка со Shikimori по нику с фолбэком `shikimori.one` → `shikimori.me`, нечёткое сравнение названий, ручная привязка по ссылке, лента связанных релизов (приквелы, сиквелы, фильмы, OVA), сортировка, фильтры по жанрам, «Случайный тайтл» и экспорт/импорт `.json` / `.txt`.
 - **Автосинхронизация в реальном времени (ПК ↔ Android):** фоновый двусторонний обмен с Cloud Firestore каждые 5 минут и при локальных правках.
+
+---
+
+## 🆕 Что нового в v1.7.12
+
+- **Исправлен поиск по каталогу Shikimori (Windows и Android):** все запросы к API Shikimori (поиск `/api/animes`, карточки, связи, календарь, импорт списков) используют единый HTTP-клиент с `User-Agent: LainyAnimeTracker/1.7.12`, таймаутом подключения и чтения `20 секунд` и автоматическим каскадом зеркал `shikimori.one` → `shikimori.me`.
+- **Защита от лимита `429 Too Many Requests` и понятные ошибки поиска:** задержка ввода (debounce) в поиске увеличена до `450 мс`, а точный текст ошибки (таймаут/DNS, `HTTP 429` или ошибка парсинга) отображается прямо в интерфейсе.
+- **Обновлены сборки Windows (`.exe`) и Android (`.apk`):** актуальная версия `v1.7.12` с новой фирменной иконкой-сквирклом.
 
 ---
 
