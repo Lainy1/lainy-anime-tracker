@@ -35,7 +35,7 @@
         <div class="hero-logo-wrap">
           <img src="assets/icon.png" alt="Логотип Lainy Anime Tracker" class="hero-logo" width="128" height="128" />
         </div>
-        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.6.0</div>
+        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.6.1</div>
         <h1>Lainy Anime Tracker</h1>
         <p class="hero-subtitle">
           Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с единым встроенным онлайн-плеером, запоминанием таймкода и автосинхронизацией прогресса
@@ -58,7 +58,7 @@
             </svg>
             <span class="btn-text">
               <strong>Скачать для Android (.apk)</strong>
-              <small id="android-size">Android 7.0+ • ~582 КБ</small>
+              <small id="android-size">Android 7.0+ • ~586 КБ</small>
             </span>
           </a>
         </div>
@@ -72,13 +72,13 @@
           <article class="card">
             <div class="card-icon cyan">▶</div>
             <h3>Приоритетный плеер Kodik + автофолбэк</h3>
-            <p>Озвучки и субтитры Kodik запускаются первыми по умолчанию с автоматическим переключением на AniLiberty (1080p HLS) при сбоях, таймауте >6 сек или региональных блокировках. Запоминание озвучки (<code>preferred_dub</code>), пропуск OP/ED, автопереход серий, горячие клавиши, «Поверх окон» / PiP и трейлеры.</p>
+            <p>Озвучки и субтитры Kodik запускаются первыми по умолчанию с предварительной проверкой и автоматическим переключением на AniLiberty (1080p HLS) при отсутствии тайтла в базе, экране «Плеер не найден», таймауте &gt;5 сек или блокировках. Запоминание озвучки, пропуск OP/ED, автопереход, горячие клавиши, PiP и трейлеры.</p>
           </article>
 
           <article class="card">
             <div class="card-icon purple">☁</div>
-            <h3>Автосинхронизация и офлайн-кэш постеров</h3>
-            <p>Фоновый обмен с облаком Firestore в реальном времени между ПК и смартфоном плюс локальное кэширование обложек в <code>covers_cache</code> на диск — вся библиотека мгновенно открывается даже без интернета.</p>
+            <h3>Умное восстановление обложек и офлайн-кэш</h3>
+            <p>Проверка HTTP 200, <code>image/*</code> и защита от заглушек <code>404 not found</code>: каскадный подбор через <code>shikimori.io</code>, preview/x96 и обложки AniLiberty, очистка битого кэша <code>covers_cache</code> при старте, стильные градиентные заглушки и синхронизация с Firestore.</p>
           </article>
 
           <article class="card">
@@ -110,18 +110,17 @@
 
     <section id="changelog" class="section">
       <div class="container">
-        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.6.0</h2>
+        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.6.1</h2>
         <div class="card changelog-card">
           <div class="changelog-head">
-            <span class="changelog-tag">v1.6.0</span>
-            <span class="changelog-sub">Kodik по умолчанию, умный подбор, импорт Shikimori, хронология и календарь</span>
+            <span class="changelog-tag">v1.6.1</span>
+            <span class="changelog-sub">Умное восстановление обложек без заглушек 404 и автопереключение Kodik при «Плеер не найден»</span>
           </div>
           <ul class="changelog-list">
-            <li><strong>Приоритет Kodik и автофолбэк на AniLiberty:</strong> все озвучки и субтитры Kodik теперь идут первыми по умолчанию; при отсутствии <code>shikimori_id</code>, 0 озвучек, таймауте &gt;6 секунд или региональной блокировке плеер автоматически переключается на AniLiberty (1080p HLS) с уведомлением внутри плеера.</li>
-            <li><strong>Умный подбор метаданных, ручная привязка и Kodik по ID:</strong> алгоритм Fuzzy Matching (токены + Левенштейн + год выхода) исключает ложные совпадения постеров; кнопка <code>↻ Обновить данные</code> позволяет привязать тайтл по прямой ссылке или ID Shikimori; озвучки Kodik запрашиваются строго по <code>shikimori_id</code>.</li>
-            <li><strong>Импорт списка со Shikimori и полный JSON-бэкап:</strong> перенос коллекции пользователя со Shikimori по нику (статусы, оценки, серии, ID и постеры) и полный экспорт/импорт резервной копии библиотеки в <code>.json</code> без дубликатов.</li>
-            <li><strong>Хронология франшиз и календарь онгоингов:</strong> в карточке тайтла отображается лента связанных сезонов, приквелов, сиквелов, фильмов и OVA с переходом в 1 клик, а новая вкладка <code>📅 Календарь</code> показывает расписание онгоингов (Пн–Вс) с закреплением тайтлов из «Смотрю».</li>
-            <li><strong>Сортировка, фильтры, случайный тайтл и офлайн-кэш:</strong> сортировка и фильтр по жанрам библиотеки, кнопка <code>🎲 Случайный тайтл</code> для вкладки «В планах» и локальное дисковое кэширование постеров (<code>covers_cache</code>) для работы офлайн.</li>
+            <li><strong>Защита от заглушек 404 и каскадное восстановление обложек:</strong> перед сохранением в <code>covers_cache</code> проверяются статус <code>200</code>, заголовок <code>image/*</code> и пиксельная сигнатура заглушки <code>missing_original</code> / <code>404</code>. При ошибке автоматически проверяются зеркало <code>shikimori.io</code>, версии <code>preview</code> / <code>x96</code> и постер из AniLiberty, иначе рисуется стильная градиентная карточка с первой буквой названия.</li>
+            <li><strong>Автоочистка старого <code>404</code>-кэша при запуске:</strong> повреждённые или заглушечные файлы в <code>covers_cache</code> автоматически удаляются при старте, чтобы приложение заново скачало нормальные постеры.</li>
+            <li><strong>Автопереключение на AniLiberty при «Плеер не найден»:</strong> предварительная проверка наличия озвучек Kodik по <code>shikimori_id</code>, детектор текста <em>«Плеер не найден»</em> / <em>«Видео запрещено»</em> и 5-секундный таймер мгновенно включают <strong>AniLiberty (1080p HLS)</strong> с плашкой <em>«Kodik недоступен для этого тайтла — включён AniLiberty (1080p)»</em>.</li>
+            <li><strong>Индикатор загрузки озвучек:</strong> во время фонового поиска переводов Kodik в выпадающем списке отображается пункт <code>⏳ Поиск озвучек Kodik...</code>.</li>
           </ul>
         </div>
       </div>

@@ -178,8 +178,8 @@ class MainActivity : Activity() {
         private const val REQ_IMPORT_TXT = 1002
         private const val REQ_EXPORT_JSON = 1003
         private const val REQ_IMPORT_JSON = 1004
-        private const val APP_VERSION = "v1.6.0"
-        private const val APP_VERSION_NUM = "1.6.0"
+        private const val APP_VERSION = "v1.6.1"
+        private const val APP_VERSION_NUM = "1.6.1"
         private const val GITHUB_OWNER = "Lainy1"
         private const val GITHUB_REPO = "lainy-anime-tracker"
         private const val AUTO_SYNC_INTERVAL_MS = 300_000L
@@ -198,6 +198,7 @@ class MainActivity : Activity() {
         session = FirebaseClient.loadSession(this)
         localUpdatedAt = Storage.loadLocalUpdatedAt(this)
 
+        ImageLoader.cleanupCache(this)
         buildUi()
         refreshWatchedUi()
         updateCloudHeader()
@@ -1364,7 +1365,11 @@ class MainActivity : Activity() {
             detailPoster,
             500,
             shikimoriId = release.effectiveShikimoriId(),
-            isThumb = false
+            isThumb = false,
+            fallbackUrl = release.thumbUrl ?: release.posterUrl,
+            title = release.displayTitle(),
+            englishTitle = release.englishTitle,
+            year = release.year
         )
         renderDetailMeta(release)
         updateTrailerButton(release)
@@ -1466,7 +1471,11 @@ class MainActivity : Activity() {
                 thumb,
                 160,
                 shikimoriId = item.release.effectiveShikimoriId(),
-                isThumb = true
+                isThumb = true,
+                fallbackUrl = item.release.posterUrl,
+                title = item.release.displayTitle(),
+                englishTitle = item.release.englishTitle,
+                year = item.release.year
             )
             val col = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1712,15 +1721,19 @@ class MainActivity : Activity() {
                     )
                     currentDetail = updatedRelease
                     updateTrailerButton(updatedRelease)
-                    if ((forceOverwrite || updatedRelease.posterUrl != active.posterUrl) && !updatedRelease.posterUrl.isNullOrBlank()) {
+                    if (forceOverwrite || updatedRelease.posterUrl != active.posterUrl || updatedRelease.posterUrl.isNullOrBlank()) {
                         ImageLoader.loadInto(
                             this,
-                            updatedRelease.posterUrl,
+                            updatedRelease.posterUrl ?: updatedRelease.thumbUrl,
                             detailPoster,
                             500,
                             shikimoriId = updatedRelease.effectiveShikimoriId(),
                             isThumb = false,
-                            forceRefresh = forceOverwrite
+                            forceRefresh = forceOverwrite,
+                            fallbackUrl = updatedRelease.thumbUrl ?: updatedRelease.posterUrl,
+                            title = updatedRelease.displayTitle(),
+                            englishTitle = updatedRelease.englishTitle,
+                            year = updatedRelease.year
                         )
                     }
                     renderDetailMeta(updatedRelease)
@@ -2312,12 +2325,25 @@ class MainActivity : Activity() {
     if (voices.length === 0) {
       const opt = document.createElement('option');
       opt.value = '';
-      opt.textContent = (state.loadingAl || state.loadingKodik) ? 'Поиск озвучек...' : 'Озвучки не найдены';
+      if (state.loadingKodik) {
+        opt.textContent = '⏳ Поиск озвучек Kodik...';
+      } else if (state.loadingAl) {
+        opt.textContent = '⏳ Поиск озвучек AniLiberty...';
+      } else {
+        opt.textContent = 'Озвучки не найдены';
+      }
       voiceSelect.appendChild(opt);
       voiceSelect.disabled = true;
       return;
     }
     voiceSelect.disabled = false;
+    if (state.loadingKodik) {
+      const loadingOpt = document.createElement('option');
+      loadingOpt.value = '__loading_kodik__';
+      loadingOpt.textContent = '⏳ Поиск озвучек Kodik...';
+      loadingOpt.disabled = true;
+      voiceSelect.appendChild(loadingOpt);
+    }
     voices.forEach(v => {
       const opt = document.createElement('option');
       opt.value = v.id;
@@ -2466,7 +2492,7 @@ class MainActivity : Activity() {
       renderVoiceSelect();
       renderEpisodeSelect();
       playAniLiberty(pendingSeekSec || 0, true);
-      showNotice('Kodik недоступен — автоматически переключено на AniLiberty (1080p)');
+      showNotice('Kodik недоступен для этого тайтла — включён AniLiberty (1080p)');
       try { window.LainyPlayer?.onVoiceChange(currentEpisode, 0, alVoice.label, state.kodikBrowserUrl || '', false); } catch (_) {}
     } else if (state.loadingAl) {
       pendingAlFallback = true;
@@ -2474,9 +2500,9 @@ class MainActivity : Activity() {
       showStatus('Kodik недоступен — подключение к AniLiberty (1080p)...', false);
     } else {
       stopKodikFrame();
-      const msg = reason === 'geo_blocked'
-        ? 'Озвучка Kodik заблокирована в вашем регионе (Error code). Попробуйте другую озвучку или откройте в браузере.'
-        : 'Плеер Kodik не ответил за 6 сек. Возможно, он заблокирован в регионе или перегружен.';
+      const msg = (reason === 'geo_blocked' || reason === 'not_found')
+        ? 'Kodik: плеер не найден или недоступен для этого тайтла. Попробуйте другую озвучку или откройте в браузере.'
+        : 'Плеер Kodik не ответил за 5 сек. Возможно, тайтл отсутствует в базе или заблокирован.';
       showStatus(msg, true);
     }
   }
@@ -2488,7 +2514,7 @@ class MainActivity : Activity() {
   window.__lainyKodikCheckResult = function(seq, ok, reason) {
     if (seq !== kodikLoadSeq || activeKind !== 'kodik') return;
     if (!ok) {
-      onKodikFailed(seq, reason || 'geo_blocked');
+      onKodikFailed(seq, reason || 'not_found');
       return;
     }
     kodikCheckOkSeq = seq;
@@ -2512,11 +2538,19 @@ class MainActivity : Activity() {
     kodikFrame.style.display = 'block';
     showStatus('Подключение к плееру Kodik...', false);
 
-    kodikWatchdog = setTimeout(() => { onKodikFailed(seq, 'timeout'); }, 6000);
+    kodikWatchdog = setTimeout(() => { onKodikFailed(seq, 'timeout'); }, 5000);
     try { window.LainyPlayer?.checkKodikUrl(embedUrl, seq); } catch (_) {}
 
     kodikFrame.onload = () => {
       if (seq === kodikLoadSeq && activeKind === 'kodik') {
+        try {
+          const txt = (kodikFrame.contentDocument && kodikFrame.contentDocument.body && kodikFrame.contentDocument.body.innerText) || '';
+          const low = txt.toLowerCase();
+          if (/error\s*code/i.test(txt) || low.indexOf('плеер не найден') !== -1 || low.indexOf('player not found') !== -1 || low.indexOf('видео запрещено') !== -1 || low.indexOf('видео недоступно') !== -1) {
+            onKodikFailed(seq, 'not_found');
+            return;
+          }
+        } catch (_) {}
         kodikFrameLoadedSeq = seq;
         hideStatus();
         if (kodikCheckOkSeq === seq) clearKodikWatchdog();
@@ -2587,7 +2621,7 @@ class MainActivity : Activity() {
     }
 
     if (state.loadingKodik && !pendingAlFallback) {
-      const waitMs = Math.max(0, 6000 - (Date.now() - openedAtMs));
+      const waitMs = Math.max(0, 5000 - (Date.now() - openedAtMs));
       if (waitMs > 0) {
         showStatus('Поиск озвучек Kodik...', false);
         if (!deferredPickTimer) {
@@ -2608,7 +2642,7 @@ class MainActivity : Activity() {
       if (deferredPickTimer) { clearTimeout(deferredPickTimer); deferredPickTimer = null; }
       pendingAlFallback = false;
       activateVoice(alVoice.id, { userAction: false });
-      showNotice('Kodik недоступен — автоматически переключено на AniLiberty (1080p)');
+      showNotice('Kodik недоступен для этого тайтла — включён AniLiberty (1080p)');
       return;
     }
 
@@ -2642,7 +2676,7 @@ class MainActivity : Activity() {
   };
 
   voiceSelect.addEventListener('change', () => {
-    if (voiceSelect.value) {
+    if (voiceSelect.value && voiceSelect.value !== '__loading_kodik__') {
       userSelectedVoice = true;
       const v = voices.find(item => item.id === voiceSelect.value);
       if (v) state.preferredDub = v.label;
@@ -3555,7 +3589,11 @@ class MainActivity : Activity() {
                     thumb,
                     160,
                     shikimoriId = item.release.effectiveShikimoriId(),
-                    isThumb = true
+                    isThumb = true,
+                    fallbackUrl = item.release.posterUrl,
+                    title = item.release.displayTitle(),
+                    englishTitle = item.release.englishTitle,
+                    year = item.release.year
                 )
                 val col = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
@@ -4363,7 +4401,11 @@ class MainActivity : Activity() {
                 thumb,
                 160,
                 shikimoriId = item.effectiveShikimoriId(),
-                isThumb = true
+                isThumb = true,
+                fallbackUrl = item.posterUrl,
+                title = item.displayTitle(),
+                englishTitle = item.englishTitle,
+                year = item.year
             )
             return row
         }

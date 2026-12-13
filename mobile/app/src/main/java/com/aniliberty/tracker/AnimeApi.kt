@@ -38,7 +38,7 @@ data class ReleaseUpdate(
 )
 
 object AnimeApi {
-    private const val USER_AGENT = "LainyAnimeTracker/1.6.0"
+    private const val USER_AGENT = "LainyAnimeTracker/1.6.1"
     private const val KODIK_BROWSER_UA =
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
     private val searchPool = Executors.newFixedThreadPool(4)
@@ -150,12 +150,12 @@ object AnimeApi {
                 val episodes = obj.optIntOrNull("episodes")?.takeIf { it > 0 }
 
                 val imgObj = obj.optJSONObject("image")
-                val orig = imgObj?.optStringOrNull("original")
-                val preview = imgObj?.optStringOrNull("preview")
-                val x96 = imgObj?.optStringOrNull("x96")
+                val orig = imgObj?.optStringOrNull("original")?.takeUnless { ImageLoader.isMissingOr404Url(it) }
+                val preview = imgObj?.optStringOrNull("preview")?.takeUnless { ImageLoader.isMissingOr404Url(it) }
+                val x96 = imgObj?.optStringOrNull("x96")?.takeUnless { ImageLoader.isMissingOr404Url(it) }
 
-                val fullPath = preview ?: orig
-                val thumbPath = preview ?: x96
+                val fullPath = orig ?: preview ?: x96
+                val thumbPath = preview ?: x96 ?: orig
 
                 list.add(
                     AnimeRelease(
@@ -532,6 +532,32 @@ object AnimeApi {
         return null
     }
 
+    private val alPosterCache = HashMap<String, List<String>>()
+
+    fun findAniLibertyPosterFallback(
+        title: String,
+        englishTitle: String?,
+        expectedYear: Int? = null
+    ): List<String> {
+        val trimmed = title.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val key = "${trimmed.lowercase()}|${englishTitle?.trim()?.lowercase().orEmpty()}|$expectedYear"
+        synchronized(alPosterCache) {
+            alPosterCache[key]?.let { return it }
+        }
+        val urls = ArrayList<String>(2)
+        val best = findBestAniLibertyMatch(trimmed, englishTitle, expectedYear)
+        if (best != null) {
+            best.posterUrl?.takeIf { it.isNotBlank() && !ImageLoader.isMissingOr404Url(it) }?.let { urls.add(it) }
+            best.thumbUrl?.takeIf { it.isNotBlank() && !ImageLoader.isMissingOr404Url(it) && !urls.contains(it) }?.let { urls.add(it) }
+        }
+        synchronized(alPosterCache) {
+            if (alPosterCache.size > 256) alPosterCache.clear()
+            alPosterCache[key] = urls
+        }
+        return urls
+    }
+
     private fun normalizeVideoUrl(raw: String): String {
         val t = raw.trim()
         return when {
@@ -606,10 +632,10 @@ object AnimeApi {
             val desc = rawDesc?.let { cleanMarkup(it) }?.takeIf { it.isNotBlank() }
 
             val imgObj = obj.optJSONObject("image")
-            val orig = imgObj?.optStringOrNull("original")
-            val preview = imgObj?.optStringOrNull("preview")
-            val x96 = imgObj?.optStringOrNull("x96")
-            val posterUrl = (orig ?: preview)?.let { normalizeShikimoriUrlWithBase(it, activeBase) }
+            val orig = imgObj?.optStringOrNull("original")?.takeUnless { ImageLoader.isMissingOr404Url(it) }
+            val preview = imgObj?.optStringOrNull("preview")?.takeUnless { ImageLoader.isMissingOr404Url(it) }
+            val x96 = imgObj?.optStringOrNull("x96")?.takeUnless { ImageLoader.isMissingOr404Url(it) }
+            val posterUrl = (orig ?: preview ?: x96)?.let { normalizeShikimoriUrlWithBase(it, activeBase) }
             val thumbUrl = (preview ?: x96 ?: orig)?.let { normalizeShikimoriUrlWithBase(it, activeBase) }
 
             val airedOn = obj.optStringOrNull("aired_on")
@@ -707,10 +733,15 @@ object AnimeApi {
 
     fun isKodikBlockedHtml(html: String): Boolean {
         val lower = html.lowercase()
-        if (lower.contains("error code:") ||
+        if (lower.contains("плеер не найден") ||
+            lower.contains("player not found") ||
+            lower.contains("видео не найдено") ||
+            lower.contains("ничего не найдено") ||
+            lower.contains("контент не найден") ||
+            lower.contains("error code:") ||
+            lower.contains("error code") ||
             lower.contains("видео недоступно") ||
-            lower.contains("видео запрещено к просмотру") ||
-            lower.contains("запрещено к просмотру в данной стране") ||
+            lower.contains("видео запрещено") ||
             lower.contains("запрещено к просмотру") ||
             lower.contains("недоступно в вашей стране") ||
             lower.contains("доступ ограничен") ||
@@ -727,6 +758,20 @@ object AnimeApi {
             !lower.contains("videoinfo") &&
             !lower.contains("/serial/") &&
             !lower.contains("/video/")
+    }
+
+    private fun hasKodikPlayerContent(html: String): Boolean {
+        if (isKodikBlockedHtml(html)) return false
+        val lower = html.lowercase()
+        return lower.contains("translations-box") ||
+            lower.contains("serial-translations-box") ||
+            lower.contains("movie-translations-box") ||
+            lower.contains("videoinfo") ||
+            lower.contains("play_button") ||
+            lower.contains("fp-player") ||
+            lower.contains("<video") ||
+            lower.contains("/serial/") ||
+            lower.contains("/video/")
     }
 
     private fun decodeHtmlEntities(s: String): String = s
@@ -880,6 +925,9 @@ object AnimeApi {
     }
 
     fun fetchKodikCatalog(shikimoriId: Long): ApiResult<KodikCatalog> {
+        if (shikimoriId <= 0L) {
+            return ApiResult.Err("Отсутствует Shikimori ID для поиска Kodik")
+        }
         val candidates = listOf(
             "https://kodik.info/find-player?shikimoriID=$shikimoriId",
             "https://kodik.biz/find-player?shikimoriID=$shikimoriId",
@@ -892,50 +940,53 @@ object AnimeApi {
         var fallbackCatalog: KodikCatalog? = null
         for (urlStr in candidates) {
             val (finalUrl, html) = fetchKodikHtml(urlStr) ?: continue
+            if (isKodikBlockedHtml(html)) continue
+
             val origin = originFromUrl(finalUrl)
             val (translations, _) = parseKodikTranslationsHtml(html, origin)
-            if (translations.isNotEmpty() && !isKodikBlockedHtml(html)) {
+            if (translations.isNotEmpty()) {
                 return ApiResult.Ok(KodikCatalog(browserUrl = urlStr, translations = translations))
             }
 
-            if (translations.isEmpty()) {
-                val innerSrc = extractFirstIframeSrc(html)
-                if (innerSrc != null) {
-                    val inner = fetchKodikHtml(innerSrc)
-                    if (inner != null) {
-                        val (innerFinalUrl, innerHtml) = inner
-                        if (!isKodikBlockedHtml(innerHtml)) {
-                            val (parsedInner, _) = parseKodikTranslationsHtml(innerHtml, originFromUrl(innerFinalUrl))
-                            if (parsedInner.isNotEmpty()) {
-                                return ApiResult.Ok(KodikCatalog(browserUrl = urlStr, translations = parsedInner))
-                            }
-                            if (fallbackCatalog == null) {
-                                fallbackCatalog = KodikCatalog(
-                                    browserUrl = urlStr,
-                                    translations = listOf(
-                                        KodikTranslation(
-                                            title = "Kodik (Все озвучки)",
-                                            embedUrl = innerFinalUrl,
-                                            isFallbackFindPlayer = true
-                                        )
+            val innerSrc = extractFirstIframeSrc(html)
+            if (innerSrc != null) {
+                val inner = fetchKodikHtml(innerSrc)
+                if (inner != null) {
+                    val (innerFinalUrl, innerHtml) = inner
+                    if (!isKodikBlockedHtml(innerHtml)) {
+                        val (parsedInner, _) = parseKodikTranslationsHtml(innerHtml, originFromUrl(innerFinalUrl))
+                        if (parsedInner.isNotEmpty()) {
+                            return ApiResult.Ok(KodikCatalog(browserUrl = urlStr, translations = parsedInner))
+                        }
+                        val uLow = innerFinalUrl.lowercase()
+                        val isMediaUrl = uLow.contains("/serial/") || uLow.contains("/video/") ||
+                            uLow.contains("/seria/") || uLow.contains("/uv/")
+                        if (fallbackCatalog == null && isMediaUrl && hasKodikPlayerContent(innerHtml)) {
+                            fallbackCatalog = KodikCatalog(
+                                browserUrl = urlStr,
+                                translations = listOf(
+                                    KodikTranslation(
+                                        title = "Kodik (Все озвучки)",
+                                        embedUrl = innerFinalUrl,
+                                        isFallbackFindPlayer = true
                                     )
                                 )
-                            }
-                            continue
+                            )
                         }
                     }
                 }
+                continue
             }
 
-            if (isKodikBlockedHtml(html)) continue
-
-            if (translations.isEmpty() && fallbackCatalog == null) {
+            val finalLow = finalUrl.lowercase()
+            val redirectedMedia = finalLow.contains("/serial/") || finalLow.contains("/video/")
+            if (fallbackCatalog == null && redirectedMedia && hasKodikPlayerContent(html)) {
                 fallbackCatalog = KodikCatalog(
                     browserUrl = urlStr,
                     translations = listOf(
                         KodikTranslation(
                             title = "Kodik (Все озвучки)",
-                            embedUrl = urlStr,
+                            embedUrl = finalUrl,
                             isFallbackFindPlayer = true
                         )
                     )
@@ -945,14 +996,22 @@ object AnimeApi {
         return if (fallbackCatalog != null) {
             ApiResult.Ok(fallbackCatalog)
         } else {
-            ApiResult.Err("Плеер Kodik недоступен в вашей сети или заблокирован в регионе")
+            ApiResult.Err("Тайтл не найден в базе Kodik")
         }
     }
 
     fun checkKodikUrlAccessible(urlStr: String): Pair<Boolean, String?> {
         val fetched = fetchKodikHtml(urlStr) ?: return false to "network"
         val (_, html) = fetched
-        return if (isKodikBlockedHtml(html)) false to "geo_blocked" else true to null
+        if (isKodikBlockedHtml(html)) return false to "not_found"
+        if (hasKodikPlayerContent(html)) return true to null
+        val innerSrc = extractFirstIframeSrc(html) ?: return false to "not_found"
+        val (_, innerHtml) = fetchKodikHtml(innerSrc) ?: return false to "network"
+        return if (!isKodikBlockedHtml(innerHtml) && hasKodikPlayerContent(innerHtml)) {
+            true to null
+        } else {
+            false to "not_found"
+        }
     }
 
     fun fetchAniLibertyEpisodes(
@@ -1059,10 +1118,10 @@ object AnimeApi {
                         ?: obj.optStringOrNull("description_html")?.takeIf { it.isNotBlank() }
                     val desc = rawDesc?.let { cleanMarkup(it) }?.takeIf { it.isNotBlank() }
                     val imgObj = obj.optJSONObject("image")
-                    val orig = imgObj?.optStringOrNull("original")
-                    val preview = imgObj?.optStringOrNull("preview")
-                    val x96 = imgObj?.optStringOrNull("x96")
-                    val posterUrl = (orig ?: preview)?.let { normalizeShikimoriUrlWithBase(it, activeBase) }
+                    val orig = imgObj?.optStringOrNull("original")?.takeUnless { ImageLoader.isMissingOr404Url(it) }
+                    val preview = imgObj?.optStringOrNull("preview")?.takeUnless { ImageLoader.isMissingOr404Url(it) }
+                    val x96 = imgObj?.optStringOrNull("x96")?.takeUnless { ImageLoader.isMissingOr404Url(it) }
+                    val posterUrl = (orig ?: preview ?: x96)?.let { normalizeShikimoriUrlWithBase(it, activeBase) }
                     val thumbUrl = (preview ?: x96 ?: orig)?.let { normalizeShikimoriUrlWithBase(it, activeBase) }
                     val airedOn = obj.optStringOrNull("aired_on")
                     val year = airedOn?.takeIf { it.length >= 4 }?.substring(0, 4)?.toIntOrNull()
@@ -1167,10 +1226,10 @@ object AnimeApi {
         val episodes = obj.optIntOrNull("episodes")?.takeIf { it > 0 }
             ?: obj.optIntOrNull("episodes_aired")?.takeIf { it > 0 }
         val imgObj = obj.optJSONObject("image")
-        val orig = imgObj?.optStringOrNull("original")
-        val preview = imgObj?.optStringOrNull("preview")
-        val x96 = imgObj?.optStringOrNull("x96")
-        val fullPath = orig ?: preview
+        val orig = imgObj?.optStringOrNull("original")?.takeUnless { ImageLoader.isMissingOr404Url(it) }
+        val preview = imgObj?.optStringOrNull("preview")?.takeUnless { ImageLoader.isMissingOr404Url(it) }
+        val x96 = imgObj?.optStringOrNull("x96")?.takeUnless { ImageLoader.isMissingOr404Url(it) }
+        val fullPath = orig ?: preview ?: x96
         val thumbPath = preview ?: x96 ?: orig
         return AnimeRelease(
             id = id,

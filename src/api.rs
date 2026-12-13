@@ -1,5 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -7,13 +8,13 @@ use eframe::egui::ColorImage;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    normalize_shikimori_url_with_base, AnimeEpisode, AnimeName, AnimeRelease, AnimeSource,
-    CalendarAnimeItem, Poster, RelatedAnime, ReleaseType, ShikimoriAnime, ShikimoriImage,
-    WatchedEntry, BASE_URL, SHIKIMORI_BASE_URL, SHIKIMORI_FALLBACK_URL, STATUS_DROPPED,
-    STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
+    is_missing_poster_url, normalize_shikimori_url_with_base, AnimeEpisode, AnimeName,
+    AnimeRelease, AnimeSource, CalendarAnimeItem, Poster, RelatedAnime, ReleaseType,
+    ShikimoriAnime, ShikimoriImage, WatchedEntry, BASE_URL, SHIKIMORI_BASE_URL,
+    SHIKIMORI_FALLBACK_URL, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.6.0";
+const USER_AGENT: &str = "LainyAnimeTracker/1.6.1";
 const KODIK_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone)]
@@ -785,17 +786,17 @@ pub fn fetch_shikimori_details(id: u64) -> Result<FetchedMetadata, String> {
     let description = raw.map(clean_markup).filter(|s| !s.trim().is_empty());
 
     let (poster_url, thumb_url) = if let Some(img) = detail.image {
-        let poster = img
-            .original
-            .as_deref()
-            .or(img.preview.as_deref())
-            .map(|p| normalize_shikimori_url_with_base(p, &base));
-        let thumb = img
-            .preview
-            .as_deref()
-            .or(img.x96.as_deref())
-            .or(img.original.as_deref())
-            .map(|p| normalize_shikimori_url_with_base(p, &base));
+        let clean = |opt: Option<&str>| {
+            opt.map(str::trim)
+                .filter(|p| !p.is_empty() && !is_missing_poster_url(p))
+                .map(|p| normalize_shikimori_url_with_base(p, &base))
+        };
+        let poster = clean(img.original.as_deref())
+            .or_else(|| clean(img.preview.as_deref()))
+            .or_else(|| clean(img.x96.as_deref()));
+        let thumb = clean(img.preview.as_deref())
+            .or_else(|| clean(img.x96.as_deref()))
+            .or_else(|| clean(img.original.as_deref()));
         (poster, thumb)
     } else {
         (None, None)
@@ -1032,11 +1033,15 @@ pub struct KodikCatalog {
 
 pub fn is_kodik_blocked_html(html: &str) -> bool {
     let lower = html.to_lowercase();
-    if lower.contains("error code:")
+    if lower.contains("плеер не найден")
+        || lower.contains("player not found")
+        || lower.contains("видео не найдено")
+        || lower.contains("ничего не найдено")
+        || lower.contains("контент не найден")
+        || lower.contains("error code:")
+        || lower.contains("error code")
         || lower.contains("видео недоступно")
-        || lower.contains("видео запрещено к просмотру")
-        || lower.contains("запрещено к просмотру в вашей стране")
-        || lower.contains("запрещено к просмотру в данной стране")
+        || lower.contains("видео запрещено")
         || lower.contains("запрещено к просмотру")
         || lower.contains("недоступно в вашей стране")
         || lower.contains("доступ ограничен")
@@ -1053,6 +1058,22 @@ pub fn is_kodik_blocked_html(html: &str) -> bool {
         && !lower.contains("videoinfo")
         && !lower.contains("/serial/")
         && !lower.contains("/video/")
+}
+
+fn has_kodik_player_content(html: &str) -> bool {
+    if is_kodik_blocked_html(html) {
+        return false;
+    }
+    let lower = html.to_lowercase();
+    lower.contains("translations-box")
+        || lower.contains("serial-translations-box")
+        || lower.contains("movie-translations-box")
+        || lower.contains("videoinfo")
+        || lower.contains("play_button")
+        || lower.contains("fp-player")
+        || lower.contains("<video")
+        || lower.contains("/serial/")
+        || lower.contains("/video/")
 }
 
 fn decode_html_entities(s: &str) -> String {
@@ -1314,6 +1335,10 @@ fn fetch_kodik_html(agent: &ureq::Agent, url: &str) -> Result<(String, String), 
 }
 
 pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
+    if shikimori_id == 0 {
+        return Err("Отсутствует Shikimori ID для поиска Kodik".to_string());
+    }
+
     let probe_agent = ureq::AgentBuilder::new()
         .redirects(5)
         .timeout_connect(Duration::from_secs(4))
@@ -1338,70 +1363,76 @@ pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
             continue;
         };
 
+        if is_kodik_blocked_html(&html) {
+            continue;
+        }
+
         let origin = origin_from_url(&final_url);
-        let (mut translations, _) = parse_kodik_translations_html(&html, &origin);
-        if !translations.is_empty() && !is_kodik_blocked_html(&html) {
+        let (translations, _) = parse_kodik_translations_html(&html, &origin);
+        if !translations.is_empty() {
             return Ok(KodikCatalog {
                 browser_url: url,
                 translations,
             });
         }
 
-        if translations.is_empty() {
-            if let Some(iframe_src) = extract_first_iframe_src(&html) {
-                if let Ok((iframe_final_url, iframe_html)) = fetch_kodik_html(&probe_agent, &iframe_src) {
-                    if !is_kodik_blocked_html(&iframe_html) {
-                        let iframe_origin = origin_from_url(&iframe_final_url);
-                        let (parsed_inner, _) =
-                            parse_kodik_translations_html(&iframe_html, &iframe_origin);
-                        if !parsed_inner.is_empty() {
-                            return Ok(KodikCatalog {
-                                browser_url: url,
-                                translations: parsed_inner,
-                            });
-                        }
-                        if fallback_catalog.is_none() {
-                            fallback_catalog = Some(KodikCatalog {
-                                browser_url: url.clone(),
-                                translations: vec![KodikTranslation {
-                                    title: "Kodik (Все озвучки)".to_string(),
-                                    embed_url: iframe_final_url,
-                                    episodes_count: 0,
-                                    is_subtitles: false,
-                                    is_movie: false,
-                                    is_fallback_find_player: true,
-                                }],
-                            });
-                        }
-                        continue;
+        if let Some(iframe_src) = extract_first_iframe_src(&html) {
+            if let Ok((iframe_final_url, iframe_html)) = fetch_kodik_html(&probe_agent, &iframe_src)
+            {
+                if !is_kodik_blocked_html(&iframe_html) {
+                    let iframe_origin = origin_from_url(&iframe_final_url);
+                    let (parsed_inner, _) =
+                        parse_kodik_translations_html(&iframe_html, &iframe_origin);
+                    if !parsed_inner.is_empty() {
+                        return Ok(KodikCatalog {
+                            browser_url: url,
+                            translations: parsed_inner,
+                        });
+                    }
+                    let u_low = iframe_final_url.to_lowercase();
+                    let is_media_url = u_low.contains("/serial/")
+                        || u_low.contains("/video/")
+                        || u_low.contains("/seria/")
+                        || u_low.contains("/uv/");
+                    if fallback_catalog.is_none()
+                        && is_media_url
+                        && has_kodik_player_content(&iframe_html)
+                    {
+                        fallback_catalog = Some(KodikCatalog {
+                            browser_url: url.clone(),
+                            translations: vec![KodikTranslation {
+                                title: "Kodik (Все озвучки)".to_string(),
+                                embed_url: iframe_final_url,
+                                episodes_count: 0,
+                                is_subtitles: false,
+                                is_movie: false,
+                                is_fallback_find_player: true,
+                            }],
+                        });
                     }
                 }
             }
-        }
-
-        if is_kodik_blocked_html(&html) {
             continue;
         }
 
-        if translations.is_empty() && fallback_catalog.is_none() {
-            translations.push(KodikTranslation {
-                title: "Kodik (Все озвучки)".to_string(),
-                embed_url: url.clone(),
-                episodes_count: 0,
-                is_subtitles: false,
-                is_movie: false,
-                is_fallback_find_player: true,
-            });
+        let final_low = final_url.to_lowercase();
+        let redirected_media = final_low.contains("/serial/") || final_low.contains("/video/");
+        if fallback_catalog.is_none() && redirected_media && has_kodik_player_content(&html) {
             fallback_catalog = Some(KodikCatalog {
                 browser_url: url,
-                translations,
+                translations: vec![KodikTranslation {
+                    title: "Kodik (Все озвучки)".to_string(),
+                    embed_url: final_url,
+                    episodes_count: 0,
+                    is_subtitles: false,
+                    is_movie: false,
+                    is_fallback_find_player: true,
+                }],
             });
         }
     }
 
-    fallback_catalog.ok_or_else(|| {
-        "Плеер Kodik недоступен в вашей сети или заблокирован в регионе".to_string()
-    })
+    fallback_catalog.ok_or_else(|| "Тайтл не найден в базе Kodik".to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1509,22 +1540,20 @@ pub fn fetch_release_by_direct_lookup(lookup: &DirectLookup) -> Result<AnimeRele
                         .filter(|s| !s.trim().is_empty())
                 });
             let description = raw_desc.map(clean_markup).filter(|s| !s.trim().is_empty());
-            let poster = detail.image.map(|img| Poster {
-                src: img
-                    .original
-                    .as_deref()
-                    .map(|p| normalize_shikimori_url_with_base(p, &base)),
-                preview: img
-                    .preview
-                    .as_deref()
-                    .or(img.original.as_deref())
-                    .map(|p| normalize_shikimori_url_with_base(p, &base)),
-                thumbnail: img
-                    .preview
-                    .as_deref()
-                    .or(img.x96.as_deref())
-                    .or(img.original.as_deref())
-                    .map(|p| normalize_shikimori_url_with_base(p, &base)),
+            let poster = detail.image.map(|img| {
+                let clean = |opt: Option<&str>| {
+                    opt.map(str::trim)
+                        .filter(|p| !p.is_empty() && !is_missing_poster_url(p))
+                        .map(|p| normalize_shikimori_url_with_base(p, &base))
+                };
+                Poster {
+                    src: clean(img.original.as_deref()),
+                    preview: clean(img.preview.as_deref())
+                        .or_else(|| clean(img.original.as_deref())),
+                    thumbnail: clean(img.preview.as_deref())
+                        .or_else(|| clean(img.x96.as_deref()))
+                        .or_else(|| clean(img.original.as_deref())),
+                }
             });
             let genres = detail
                 .genres
@@ -1708,63 +1737,242 @@ pub fn check_github_update(
     })
 }
 
+fn swap_shikimori_mirror(url: &str) -> Option<String> {
+    if url.contains("shikimori.one") {
+        Some(
+            url.replace("https://shikimori.one/", "https://shikimori.io/")
+                .replace("http://shikimori.one/", "https://shikimori.io/"),
+        )
+    } else if url.contains("shikimori.io") {
+        Some(
+            url.replace("https://shikimori.io/", "https://shikimori.one/")
+                .replace("http://shikimori.io/", "https://shikimori.one/"),
+        )
+    } else {
+        None
+    }
+}
+
+pub fn build_cover_fallback_urls(primary_url: &str, extra_fallbacks: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_url = |u: String| {
+        let trimmed = u.trim().to_string();
+        if !trimmed.is_empty()
+            && !trimmed.starts_with("fallback:")
+            && !is_missing_poster_url(&trimmed)
+            && seen.insert(trimmed.clone())
+        {
+            out.push(trimmed);
+        }
+    };
+
+    let mut seeds = Vec::new();
+    if !primary_url.trim().is_empty() && !primary_url.starts_with("fallback:") {
+        seeds.push(primary_url.trim().to_string());
+    }
+    for extra in extra_fallbacks {
+        if !extra.trim().is_empty() && !extra.starts_with("fallback:") {
+            seeds.push(extra.trim().to_string());
+        }
+    }
+
+    // 1) Primary + extra URLs and their .one <-> .io mirrors
+    for s in &seeds {
+        push_url(s.clone());
+        if let Some(m) = swap_shikimori_mirror(s) {
+            push_url(m);
+        }
+    }
+
+    // 2) Lower-res Shikimori variants (preview, x96) across both mirrors
+    for s in &seeds {
+        let variants = if s.contains("/system/animes/original/") {
+            vec![
+                s.replace("/system/animes/original/", "/system/animes/preview/"),
+                s.replace("/system/animes/original/", "/system/animes/x96/"),
+            ]
+        } else if s.contains("/system/animes/preview/") {
+            vec![
+                s.replace("/system/animes/preview/", "/system/animes/original/"),
+                s.replace("/system/animes/preview/", "/system/animes/x96/"),
+            ]
+        } else {
+            Vec::new()
+        };
+        for v in variants {
+            if let Some(m) = swap_shikimori_mirror(&v) {
+                push_url(v);
+                push_url(m);
+            } else {
+                push_url(v);
+            }
+        }
+    }
+
+    out
+}
+
+fn al_poster_cache() -> &'static Mutex<HashMap<String, Vec<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn find_aniliberty_poster_fallback(
+    title: &str,
+    english_title: Option<&str>,
+    expected_year: Option<u32>,
+) -> Vec<String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let cache_key = format!(
+        "{}|{}|{:?}",
+        trimmed.to_lowercase(),
+        english_title.unwrap_or("").trim().to_lowercase(),
+        expected_year
+    );
+    if let Ok(guard) = al_poster_cache().lock() {
+        if let Some(cached) = guard.get(&cache_key) {
+            return cached.clone();
+        }
+    }
+
+    let mut urls = Vec::new();
+    if let Some(best) = find_best_aniliberty_match(trimmed, english_title, expected_year) {
+        if let Some(u) = best.poster_full_url() {
+            urls.push(u);
+        }
+        if let Some(u) = best.poster_thumb_url() {
+            if !urls.contains(&u) {
+                urls.push(u);
+            }
+        }
+    }
+
+    if let Ok(mut guard) = al_poster_cache().lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(cache_key, urls.clone());
+    }
+    urls
+}
+
+fn try_download_valid_image(candidate_url: &str) -> Result<(Vec<u8>, ColorImage), String> {
+    let resp = agent()
+        .get(candidate_url)
+        .call()
+        .map_err(|e| format!("Ошибка загрузки постера: {e}"))?;
+
+    if resp.status() != 200 {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+
+    let final_url = resp.get_url().to_string();
+    if is_missing_poster_url(&final_url) {
+        return Err("Shikimori returned 404/missing poster URL".to_string());
+    }
+
+    if let Some(ct) = resp.header("content-type") {
+        let ct_low = ct.to_lowercase();
+        if !ct_low.starts_with("image/") || ct_low.contains("svg") {
+            return Err(format!("Invalid Content-Type: {ct}"));
+        }
+    } else {
+        return Err("Missing image Content-Type".to_string());
+    }
+
+    let mut bytes = Vec::with_capacity(64 * 1024);
+    resp.into_reader()
+        .take(8 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Ошибка чтения изображения: {e}"))?;
+
+    if crate::storage::is_invalid_or_404_image_bytes(&bytes) {
+        return Err("Изображение распознано как заглушка 404".to_string());
+    }
+
+    let dyn_img = image::load_from_memory(&bytes)
+        .map_err(|e| format!("Ошибка декодирования изображения: {e}"))?;
+    let rgba = dyn_img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Ok((bytes, ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())))
+}
+
+pub fn download_image_with_fallback(
+    url: &str,
+    shikimori_id: Option<u64>,
+    is_thumb: bool,
+    force_network: bool,
+    title: Option<&str>,
+    english_title: Option<&str>,
+    year: Option<u32>,
+    extra_fallback_url: Option<&str>,
+) -> Result<ColorImage, String> {
+    let cache_path = crate::storage::cover_cache_path(url, shikimori_id, is_thumb);
+    if !force_network && cache_path.is_file() {
+        if let Ok(bytes) = std::fs::read(&cache_path) {
+            if !crate::storage::is_invalid_or_404_image_bytes(&bytes) {
+                if let Ok(dyn_img) = image::load_from_memory(&bytes) {
+                    let rgba = dyn_img.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    return Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
+                }
+            }
+            let _ = std::fs::remove_file(&cache_path);
+        }
+    }
+
+    let mut extra = Vec::new();
+    if let Some(ex) = extra_fallback_url {
+        extra.push(ex.to_string());
+    }
+    let candidates = build_cover_fallback_urls(url, &extra);
+
+    let mut last_err = String::from("Ошибка загрузки постера");
+    for candidate in candidates {
+        match try_download_valid_image(&candidate) {
+            Ok((bytes, img)) => {
+                let _ = std::fs::write(&cache_path, &bytes);
+                return Ok(img);
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+
+    let already_aniliberty = url.to_lowercase().contains("aniliberty")
+        || url.to_lowercase().contains("anilibria");
+    if !already_aniliberty {
+        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            let al_urls = find_aniliberty_poster_fallback(t, english_title, year);
+            for al_url in al_urls {
+                match try_download_valid_image(&al_url) {
+                    Ok((bytes, img)) => {
+                        let _ = std::fs::write(&cache_path, &bytes);
+                        return Ok(img);
+                    }
+                    Err(e) => {
+                        last_err = e;
+                    }
+                }
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
 pub fn download_image_cached(
     url: &str,
     shikimori_id: Option<u64>,
     is_thumb: bool,
     force_network: bool,
 ) -> Result<ColorImage, String> {
-    let cache_path = crate::storage::cover_cache_path(url, shikimori_id, is_thumb);
-    if !force_network && cache_path.is_file() {
-        if let Ok(bytes) = std::fs::read(&cache_path) {
-            if let Ok(dyn_img) = image::load_from_memory(&bytes) {
-                let rgba = dyn_img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                return Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
-            }
-        }
-    }
-
-    let mut candidates = vec![url.to_string()];
-    if url.contains("shikimori.one") {
-        candidates.push(
-            url.replace("https://shikimori.one/", "https://shikimori.io/")
-                .replace("http://shikimori.one/", "https://shikimori.io/"),
-        );
-    } else if url.contains("shikimori.io") {
-        candidates.push(
-            url.replace("https://shikimori.io/", "https://shikimori.one/")
-                .replace("http://shikimori.io/", "https://shikimori.one/"),
-        );
-    }
-
-    let mut last_err = String::from("Ошибка загрузки постера");
-    for candidate in candidates {
-        match agent().get(&candidate).call() {
-            Ok(resp) => {
-                let mut bytes = Vec::with_capacity(64 * 1024);
-                if let Err(e) = resp.into_reader().take(8 * 1024 * 1024).read_to_end(&mut bytes) {
-                    last_err = format!("Ошибка чтения изображения: {e}");
-                    continue;
-                }
-                match image::load_from_memory(&bytes) {
-                    Ok(dyn_img) => {
-                        let _ = std::fs::write(&cache_path, &bytes);
-                        let rgba = dyn_img.to_rgba8();
-                        let size = [rgba.width() as usize, rgba.height() as usize];
-                        return Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
-                    }
-                    Err(e) => {
-                        last_err = format!("Ошибка декодирования изображения: {e}");
-                    }
-                }
-            }
-            Err(e) => {
-                last_err = format!("Ошибка загрузки постера: {e}");
-            }
-        }
-    }
-    Err(last_err)
+    download_image_with_fallback(url, shikimori_id, is_thumb, force_network, None, None, None, None)
 }
 
 pub fn download_image(url: &str) -> Result<ColorImage, String> {
@@ -2256,11 +2464,30 @@ mod tests {
         assert!(super::is_kodik_blocked_html("<html><body>Error code: 5</body></html>"));
         assert!(super::is_kodik_blocked_html("<html><body>Видео недоступно в вашей стране</body></html>"));
         assert!(super::is_kodik_blocked_html("<html><body>Видео запрещено к просмотру в данной стране</body></html>"));
+        assert!(super::is_kodik_blocked_html("<html><body>Плеер не найден</body></html>"));
+        assert!(super::is_kodik_blocked_html("<html><body>Player not found</body></html>"));
         let valid = format!(
             "<html><body><div class=\"serial-translations-box\"><select><option data-media-id=\"1\" data-media-hash=\"a\">Test</option></select></div>{}</body></html>",
             "x".repeat(2100)
         );
         assert!(!super::is_kodik_blocked_html(&valid));
+    }
+
+    #[test]
+    fn filters_missing_poster_urls_and_builds_fallback_cascade() {
+        assert!(crate::models::is_missing_poster_url("https://shikimori.one/assets/globals/missing_original.jpg"));
+        assert!(crate::models::is_missing_poster_url("https://shikimori.io/assets/globals/missing_preview.jpg"));
+        assert!(!crate::models::is_missing_poster_url("https://shikimori.one/system/animes/original/54744.jpg"));
+
+        let list = super::build_cover_fallback_urls(
+            "https://shikimori.one/system/animes/original/54744.jpg",
+            &["https://shikimori.one/assets/globals/missing_preview.jpg".to_string()],
+        );
+        assert_eq!(list[0], "https://shikimori.one/system/animes/original/54744.jpg");
+        assert_eq!(list[1], "https://shikimori.io/system/animes/original/54744.jpg");
+        assert!(list.iter().any(|u| u.contains("/system/animes/preview/54744.jpg")));
+        assert!(list.iter().any(|u| u.contains("/system/animes/x96/54744.jpg")));
+        assert!(!list.iter().any(|u| u.contains("missing_preview")));
     }
 
     #[test]
