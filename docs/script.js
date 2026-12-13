@@ -1,6 +1,6 @@
 const GITHUB_OWNER = "Lainy1";
 const GITHUB_REPO = "lainy-anime-tracker";
-const DEFAULT_VERSION = "v1.7.0";
+const DEFAULT_VERSION = "v1.7.10";
 
 function detectRepo() {
   const host = window.location.hostname || "";
