@@ -152,6 +152,8 @@ class ProfileScreen(
     private lateinit var planRow: LinearLayout
     private var adminBox: LinearLayout? = null
     private var selectedPlan = 3
+    private val planCardBgs = ArrayList<GradientDrawable>()
+    private val planCardViews = ArrayList<LinearLayout>()
     private var polling = false
     private var pollDeadline = 0L
     private var pollBaseExpiry = 0L
@@ -251,7 +253,10 @@ class ProfileScreen(
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
         content.addView(nickRow, lp(14))
 
-        emailText = text("", 12.5f, "#9AA5B8")
+        emailText = text("", 12.5f, "#9AA5B8").apply {
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
         content.addView(emailText, lp(8))
 
         // Subscription info card
@@ -296,23 +301,33 @@ class ProfileScreen(
 
     private fun renderPlans() {
         planRow.removeAllViews()
+        planCardBgs.clear()
+        planCardViews.clear()
         var rowLayout: LinearLayout? = null
+        val bgOff = Color.parseColor("#121829")
+        val bgOn = Color.parseColor("#1A2440")
+        val strokeOff = Color.parseColor("#232E4A")
+        val strokeOn = Color.parseColor("#38BDF8")
+
         for ((i, p) in plans.withIndex()) {
             if (i % 2 == 0) {
                 rowLayout = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
                 planRow.addView(rowLayout, lp(if (i == 0) 0 else 8))
             }
             val sel = i == selectedPlan
+            val cardBg = rounded(
+                if (sel) bgOn else bgOff, 12,
+                if (sel) strokeOn else strokeOff, if (sel) 2 else 1
+            )
+            planCardBgs.add(cardBg)
             val card = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
-                background = rounded(
-                    Color.parseColor(if (sel) "#1A2440" else "#121829"), 12,
-                    Color.parseColor(if (sel) "#A855F7" else "#232E4A"), if (sel) 2 else 1
-                )
+                background = cardBg
                 setPadding(dp(8), dp(12), dp(8), dp(12))
-                setOnClickListener { selectedPlan = i; renderPlans() }
+                setOnClickListener { animatePlanSelection(i) }
             }
+            planCardViews.add(card)
             card.addView(text(p.title, 14f, "#B9C4D7", true).apply { gravity = Gravity.CENTER })
             if (p.oldPrice != null) {
                 card.addView(text(p.oldPrice, 12f, "#7E8DA8").apply {
@@ -335,6 +350,47 @@ class ProfileScreen(
             }
             rowLayout!!.addView(card, params)
         }
+    }
+
+    private fun animatePlanSelection(newIdx: Int) {
+        if (newIdx == selectedPlan || newIdx !in planCardBgs.indices) return
+        val oldIdx = selectedPlan
+        selectedPlan = newIdx
+        val bgOff = Color.parseColor("#121829")
+        val bgOn = Color.parseColor("#1A2440")
+        val strokeOff = Color.parseColor("#232E4A")
+        val strokeOn = Color.parseColor("#38BDF8")
+        val eval = android.animation.ArgbEvaluator()
+
+        val anim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 180L
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener { va ->
+                val f = va.animatedValue as Float
+                if (oldIdx in planCardBgs.indices) {
+                    val cBg = eval.evaluate(f, bgOn, bgOff) as Int
+                    val cSt = eval.evaluate(f, strokeOn, strokeOff) as Int
+                    planCardBgs[oldIdx].setColor(cBg)
+                    planCardBgs[oldIdx].setStroke(dp(if (f < 0.5f) 2 else 1), cSt)
+                }
+                val nBg = eval.evaluate(f, bgOff, bgOn) as Int
+                val nSt = eval.evaluate(f, strokeOff, strokeOn) as Int
+                planCardBgs[newIdx].setColor(nBg)
+                planCardBgs[newIdx].setStroke(dp(if (f > 0.5f) 2 else 1), nSt)
+            }
+        }
+        anim.start()
+
+        val card = planCardViews[newIdx]
+        card.animate().cancel()
+        card.scaleX = 0.97f
+        card.scaleY = 0.97f
+        card.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(180L)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .start()
     }
 
     private fun fmtDate(sec: Long): String =

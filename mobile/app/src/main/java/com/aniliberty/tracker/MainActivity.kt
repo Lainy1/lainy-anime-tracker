@@ -1348,6 +1348,18 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun animateViewIn(v: View) {
+        v.animate().cancel()
+        v.alpha = 0f
+        v.translationY = dp(10).toFloat()
+        v.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(200L)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .start()
+    }
+
     private fun openDetail(rawRelease: AnimeRelease) {
         flushPendingDetailNote()
         detailNoteInput.clearFocus()
@@ -1361,6 +1373,7 @@ class MainActivity : Activity() {
         homeView.visibility = View.GONE
         detailView.visibility = View.VISIBLE
         detailView.scrollTo(0, 0)
+        animateViewIn(detailView)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backCallback == null) {
             val cb = OnBackInvokedCallback { handleBackPress() }
             backCallback = cb
@@ -3445,6 +3458,7 @@ class MainActivity : Activity() {
         currentBrowserUrl = null
         detailView.visibility = View.GONE
         homeView.visibility = View.VISIBLE
+        animateViewIn(homeView)
         currentDetail = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             (backCallback as? OnBackInvokedCallback)?.let { cb ->
@@ -3638,6 +3652,13 @@ class MainActivity : Activity() {
                     if (activeTab != tab) {
                         activeTab = tab
                         refreshWatchedUi()
+                        val targetView = when {
+                            tab == HomeTab.Stats -> statsView
+                            tab == HomeTab.Calendar -> calendarView
+                            watchedListView.visibility == View.VISIBLE -> watchedListView
+                            else -> emptyStateView
+                        }
+                        animateViewIn(targetView)
                     }
                 }
             }
