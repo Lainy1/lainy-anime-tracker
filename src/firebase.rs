@@ -9,7 +9,7 @@ use crate::firebase_config::FirebaseConfig;
 use crate::models::WatchedEntry;
 use crate::storage;
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.7.13";
+const USER_AGENT: &str = "LainyAnimeTracker/1.8.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthSession {
@@ -617,6 +617,11 @@ pub fn push_profile_fields(
     if let Some(n) = nickname {
         mask.push("nickname".into());
         fields.insert("nickname".into(), json!({ "stringValue": n }));
+        mask.push("nickname_lower".into());
+        fields.insert(
+            "nickname_lower".into(),
+            json!({ "stringValue": n.trim().to_lowercase() }),
+        );
     }
     if let Some(a) = avatar_b64 {
         mask.push("avatar".into());
@@ -742,4 +747,579 @@ pub fn create_payment(
         .unwrap_or("")
         .to_string();
     Ok((conf, pid))
+}
+
+// ===================== v1.8.0: friends & live watching status =====================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CurrentWatchingInfo {
+    pub title: String,
+    pub episode: u32,
+    pub episodes_total: u32,
+    pub poster_url: String,
+    pub updated_at: u64,
+    pub shikimori_id: u64,
+    pub anime_id: u64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FriendWatchingItem {
+    pub title: String,
+    pub current_episode: u32,
+    pub episodes_total: u32,
+    pub poster_url: String,
+    pub shikimori_id: u64,
+    pub anime_id: u64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FriendProfile {
+    pub uid: String,
+    pub nickname: String,
+    pub email: String,
+    pub avatar_b64: String,
+    pub avatar_url: String,
+    pub is_premium: bool,
+    pub tier: String,
+    pub last_seen: u64,
+    /// "accepted" | "pending_in" | "pending_out" | "" (search result)
+    pub status: String,
+    pub created_at: u64,
+    pub current_watching: Option<CurrentWatchingInfo>,
+    pub watching_list: Vec<FriendWatchingItem>,
+}
+
+impl FriendProfile {
+    pub fn display_name(&self) -> &str {
+        let n = self.nickname.trim();
+        if !n.is_empty() {
+            n
+        } else if !self.email.trim().is_empty() {
+            self.email.trim()
+        } else {
+            &self.uid
+        }
+    }
+
+    pub fn is_online_recently(&self) -> bool {
+        let now = now_unix();
+        self.last_seen > 0 && now.saturating_sub(self.last_seen) <= 900
+    }
+}
+
+fn firestore_friend_doc_url(config: &FirebaseConfig, uid: &str, friend_uid: &str) -> String {
+    format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/users/{}/friends/{}",
+        config.project_id, uid, friend_uid
+    )
+}
+
+fn firestore_friends_col_url(config: &FirebaseConfig, uid: &str) -> String {
+    format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/users/{}/friends?pageSize=100",
+        config.project_id, uid
+    )
+}
+
+fn build_watching_items(entries: &[WatchedEntry]) -> Vec<FriendWatchingItem> {
+    entries
+        .iter()
+        .filter(|e| crate::models::normalize_status(&e.status) == crate::models::STATUS_WATCHING)
+        .take(10)
+        .map(|e| FriendWatchingItem {
+            title: e.title.clone(),
+            current_episode: e.current_episode,
+            episodes_total: e.effective_total_episodes(),
+            poster_url: e
+                .poster_url
+                .clone()
+                .or_else(|| e.thumb_url.clone())
+                .unwrap_or_default(),
+            shikimori_id: e.shikimori_id.unwrap_or(0),
+            anime_id: e.id,
+            source: match e.source {
+                crate::models::AnimeSource::Shikimori => "Shikimori".to_string(),
+                crate::models::AnimeSource::AniLiberty => "AniLiberty".to_string(),
+            },
+        })
+        .collect()
+}
+
+pub fn push_public_status(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    profile: &ProfileData,
+    entries: &[WatchedEntry],
+    explicit_current: Option<CurrentWatchingInfo>,
+) -> Result<AuthSession, String> {
+    let now = now_unix();
+    let watching_items = build_watching_items(entries);
+
+    let current = explicit_current.or_else(|| {
+        watching_items.first().map(|w| CurrentWatchingInfo {
+            title: w.title.clone(),
+            episode: w.current_episode,
+            episodes_total: w.episodes_total,
+            poster_url: w.poster_url.clone(),
+            updated_at: now,
+            shikimori_id: w.shikimori_id,
+            anime_id: w.anime_id,
+            source: w.source.clone(),
+        })
+    });
+
+    let nick = profile.nickname.trim();
+    let mut mask = vec![
+        "email",
+        "is_premium",
+        "last_seen",
+        "current_watching",
+        "watching_list",
+    ];
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "email".into(),
+        json!({ "stringValue": session.email.trim().to_lowercase() }),
+    );
+    if !nick.is_empty() {
+        mask.push("nickname");
+        mask.push("nickname_lower");
+        fields.insert("nickname".into(), json!({ "stringValue": nick }));
+        fields.insert(
+            "nickname_lower".into(),
+            json!({ "stringValue": nick.to_lowercase() }),
+        );
+    }
+    fields.insert(
+        "is_premium".into(),
+        json!({ "booleanValue": profile.is_premium_active() }),
+    );
+    fields.insert("last_seen".into(), json!({ "integerValue": now.to_string() }));
+
+    if let Some(cw) = current {
+        fields.insert(
+            "current_watching".into(),
+            json!({
+                "mapValue": {
+                    "fields": {
+                        "title": { "stringValue": cw.title },
+                        "episode": { "integerValue": cw.episode.to_string() },
+                        "episodes_total": { "integerValue": cw.episodes_total.to_string() },
+                        "poster_url": { "stringValue": cw.poster_url },
+                        "updated_at": { "integerValue": (if cw.updated_at > 0 { cw.updated_at } else { now }).to_string() },
+                        "shikimori_id": { "integerValue": cw.shikimori_id.to_string() },
+                        "anime_id": { "integerValue": cw.anime_id.to_string() },
+                        "source": { "stringValue": cw.source }
+                    }
+                }
+            }),
+        );
+    } else {
+        fields.insert("current_watching".into(), json!({ "nullValue": null }));
+    }
+
+    let arr_vals: Vec<serde_json::Value> = watching_items
+        .into_iter()
+        .map(|w| {
+            json!({
+                "mapValue": {
+                    "fields": {
+                        "title": { "stringValue": w.title },
+                        "current_episode": { "integerValue": w.current_episode.to_string() },
+                        "episodes_total": { "integerValue": w.episodes_total.to_string() },
+                        "poster_url": { "stringValue": w.poster_url },
+                        "shikimori_id": { "integerValue": w.shikimori_id.to_string() },
+                        "anime_id": { "integerValue": w.anime_id.to_string() },
+                        "source": { "stringValue": w.source }
+                    }
+                }
+            })
+        })
+        .collect();
+    fields.insert(
+        "watching_list".into(),
+        json!({ "arrayValue": { "values": arr_vals } }),
+    );
+
+    let query = mask
+        .iter()
+        .map(|m| format!("updateMask.fieldPaths={m}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let url = format!("{}?{}", firestore_doc_url(config, &session.user_id), query);
+    let payload = json!({ "fields": serde_json::Value::Object(fields) }).to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+fn parse_friend_user_doc(
+    uid: String,
+    fields: &serde_json::Value,
+    status: String,
+    created_at: u64,
+) -> FriendProfile {
+    let profile = parse_profile_fields(fields);
+    let tier = profile.effective_tier().to_string();
+    let is_prem = fv_bool(fields, "is_premium").unwrap_or_else(|| profile.is_premium_active())
+        || profile.is_premium_active();
+    let current_watching = fields
+        .get("current_watching")
+        .and_then(|v| v.get("mapValue"))
+        .and_then(|m| m.get("fields"))
+        .and_then(|f| {
+            let title = fv_string(f, "title").unwrap_or_default();
+            if title.trim().is_empty() {
+                None
+            } else {
+                Some(CurrentWatchingInfo {
+                    title,
+                    episode: fv_int(f, "episode").unwrap_or(0) as u32,
+                    episodes_total: fv_int(f, "episodes_total").unwrap_or(0) as u32,
+                    poster_url: fv_string(f, "poster_url").unwrap_or_default(),
+                    updated_at: fv_int(f, "updated_at").unwrap_or(0),
+                    shikimori_id: fv_int(f, "shikimori_id").unwrap_or(0),
+                    anime_id: fv_int(f, "anime_id").unwrap_or(0),
+                    source: fv_string(f, "source").unwrap_or_else(|| "AniLiberty".to_string()),
+                })
+            }
+        });
+
+    let mut watching_list = Vec::new();
+    if let Some(vals) = fields
+        .get("watching_list")
+        .and_then(|v| v.get("arrayValue"))
+        .and_then(|a| a.get("values"))
+        .and_then(|v| v.as_array())
+    {
+        for item in vals {
+            if let Some(f) = item.get("mapValue").and_then(|m| m.get("fields")) {
+                let title = fv_string(f, "title").unwrap_or_default();
+                if !title.trim().is_empty() {
+                    watching_list.push(FriendWatchingItem {
+                        title,
+                        current_episode: fv_int(f, "current_episode").unwrap_or(0) as u32,
+                        episodes_total: fv_int(f, "episodes_total").unwrap_or(0) as u32,
+                        poster_url: fv_string(f, "poster_url").unwrap_or_default(),
+                        shikimori_id: fv_int(f, "shikimori_id").unwrap_or(0),
+                        anime_id: fv_int(f, "anime_id").unwrap_or(0),
+                        source: fv_string(f, "source").unwrap_or_else(|| "AniLiberty".to_string()),
+                    });
+                }
+            }
+        }
+    }
+
+    FriendProfile {
+        uid,
+        nickname: profile.nickname,
+        email: fv_string(fields, "email").unwrap_or_default(),
+        avatar_b64: profile.avatar,
+        avatar_url: fv_string(fields, "avatar_url").unwrap_or_default(),
+        is_premium: is_prem,
+        tier,
+        last_seen: fv_int(fields, "last_seen")
+            .or_else(|| fv_int(fields, "updated_at"))
+            .unwrap_or(0),
+        status,
+        created_at,
+        current_watching,
+        watching_list,
+    }
+}
+
+pub fn search_users_for_friends(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    raw_query: &str,
+) -> Result<(AuthSession, Vec<FriendProfile>), String> {
+    let q = raw_query.trim().to_lowercase();
+    if q.is_empty() {
+        return Ok((session.clone(), Vec::new()));
+    }
+    let url = format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents:runQuery",
+        config.project_id
+    );
+    let where_clause = if q.contains('@') {
+        json!({
+            "fieldFilter": {
+                "field": { "fieldPath": "email" },
+                "op": "EQUAL",
+                "value": { "stringValue": q }
+            }
+        })
+    } else {
+        json!({
+            "compositeFilter": {
+                "op": "AND",
+                "filters": [
+                    {
+                        "fieldFilter": {
+                            "field": { "fieldPath": "nickname_lower" },
+                            "op": "GREATER_THAN_OR_EQUAL",
+                            "value": { "stringValue": q }
+                        }
+                    },
+                    {
+                        "fieldFilter": {
+                            "field": { "fieldPath": "nickname_lower" },
+                            "op": "LESS_THAN_OR_EQUAL",
+                            "value": { "stringValue": format!("{q}\u{f8ff}") }
+                        }
+                    }
+                ]
+            }
+        })
+    };
+    let payload = json!({
+        "structuredQuery": {
+            "from": [{ "collectionId": "users" }],
+            "where": where_clause,
+            "limit": 15
+        }
+    })
+    .to_string();
+
+    let (mut active, status, body) = authed_call(config, session, "POST", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+
+    let mut results = Vec::new();
+    if let Ok(arr) = serde_json::from_str::<serde_json::Value>(&body) {
+        if let Some(items) = arr.as_array() {
+            for item in items {
+                let Some(doc) = item.get("document") else { continue };
+                let Some(uid) = doc
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .and_then(|n| n.rsplit('/').next())
+                    .map(|s| s.to_string())
+                else {
+                    continue;
+                };
+                if uid == active.user_id {
+                    continue;
+                }
+                if let Some(fields) = doc.get("fields") {
+                    results.push(parse_friend_user_doc(uid, fields, String::new(), 0));
+                }
+            }
+        }
+    }
+
+    // Fallback exact match on `nickname` if user hasn't saved `nickname_lower` yet
+    if results.is_empty() && !q.contains('@') {
+        let fb_payload = json!({
+            "structuredQuery": {
+                "from": [{ "collectionId": "users" }],
+                "where": {
+                    "fieldFilter": {
+                        "field": { "fieldPath": "nickname" },
+                        "op": "EQUAL",
+                        "value": { "stringValue": raw_query.trim() }
+                    }
+                },
+                "limit": 10
+            }
+        })
+        .to_string();
+        if let Ok((s2, st2, body2)) = authed_call(config, &active, "POST", &url, Some(&fb_payload)) {
+            active = s2;
+            if st2 < 400 {
+                if let Ok(arr) = serde_json::from_str::<serde_json::Value>(&body2) {
+                    if let Some(items) = arr.as_array() {
+                        for item in items {
+                            let Some(doc) = item.get("document") else { continue };
+                            let Some(uid) = doc
+                                .get("name")
+                                .and_then(|n| n.as_str())
+                                .and_then(|n| n.rsplit('/').next())
+                                .map(|s| s.to_string())
+                            else {
+                                continue;
+                            };
+                            if uid == active.user_id {
+                                continue;
+                            }
+                            if let Some(fields) = doc.get("fields") {
+                                results.push(parse_friend_user_doc(uid, fields, String::new(), 0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((active, results))
+}
+
+pub fn fetch_friends_list(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+) -> Result<(AuthSession, Vec<FriendProfile>), String> {
+    let url = firestore_friends_col_url(config, &session.user_id);
+    let (mut active, status, body) = authed_call(config, session, "GET", &url, None)?;
+    if status == 404 {
+        return Ok((active, Vec::new()));
+    }
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка разбора списка друзей: {e}"))?;
+    let mut relations: Vec<(String, String, u64)> = Vec::new();
+    if let Some(docs) = parsed.get("documents").and_then(|d| d.as_array()) {
+        for doc in docs {
+            let Some(fuid) = doc
+                .get("name")
+                .and_then(|n| n.as_str())
+                .and_then(|n| n.rsplit('/').next())
+                .map(|s| s.to_string())
+            else {
+                continue;
+            };
+            let fields = doc.get("fields");
+            let st = fields
+                .and_then(|f| fv_string(f, "status"))
+                .unwrap_or_else(|| "accepted".to_string());
+            let created_at = fields.and_then(|f| fv_int(f, "created_at")).unwrap_or(0);
+            relations.push((fuid, st, created_at));
+        }
+    }
+
+    let mut out = Vec::with_capacity(relations.len());
+    for (fuid, st, created_at) in relations {
+        let u_url = firestore_doc_url(config, &fuid);
+        match authed_call(config, &active, "GET", &u_url, None) {
+            Ok((s2, u_status, u_body)) => {
+                active = s2;
+                if u_status < 400 {
+                    if let Ok(u_doc) = serde_json::from_str::<serde_json::Value>(&u_body) {
+                        if let Some(fields) = u_doc.get("fields") {
+                            out.push(parse_friend_user_doc(fuid, fields, st, created_at));
+                            continue;
+                        }
+                    }
+                }
+                out.push(FriendProfile {
+                    uid: fuid,
+                    status: st,
+                    created_at,
+                    ..Default::default()
+                });
+            }
+            Err(_) => {
+                out.push(FriendProfile {
+                    uid: fuid,
+                    status: st,
+                    created_at,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    // Sort: pending_in first, then accepted (online / watching first), then pending_out
+    out.sort_by(|a, b| {
+        let rank = |s: &str| match s {
+            "pending_in" => 0u8,
+            "accepted" => 1u8,
+            "pending_out" => 2u8,
+            _ => 3u8,
+        };
+        rank(&a.status)
+            .cmp(&rank(&b.status))
+            .then_with(|| b.last_seen.cmp(&a.last_seen))
+    });
+
+    Ok((active, out))
+}
+
+pub fn send_friend_request(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    target_uid: &str,
+) -> Result<AuthSession, String> {
+    if target_uid == session.user_id {
+        return Err("Нельзя добавить себя в друзья.".to_string());
+    }
+    let now = now_unix();
+    let out_url = firestore_friend_doc_url(config, &session.user_id, target_uid);
+    let out_payload = json!({
+        "fields": {
+            "status": { "stringValue": "pending_out" },
+            "created_at": { "integerValue": now.to_string() }
+        }
+    })
+    .to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &out_url, Some(&out_payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+
+    let in_url = firestore_friend_doc_url(config, target_uid, &active.user_id);
+    let in_payload = json!({
+        "fields": {
+            "status": { "stringValue": "pending_in" },
+            "created_at": { "integerValue": now.to_string() }
+        }
+    })
+    .to_string();
+    let (active2, status2, body2) = authed_call(config, &active, "PATCH", &in_url, Some(&in_payload))?;
+    if status2 >= 400 {
+        return Err(translate_firebase_error(&body2));
+    }
+    Ok(active2)
+}
+
+pub fn accept_friend_request(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    friend_uid: &str,
+) -> Result<AuthSession, String> {
+    let now = now_unix();
+    let payload = json!({
+        "fields": {
+            "status": { "stringValue": "accepted" },
+            "created_at": { "integerValue": now.to_string() }
+        }
+    })
+    .to_string();
+    let url1 = firestore_friend_doc_url(config, &session.user_id, friend_uid);
+    let (active, status, body) = authed_call(config, session, "PATCH", &url1, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let url2 = firestore_friend_doc_url(config, friend_uid, &active.user_id);
+    let (active2, status2, body2) = authed_call(config, &active, "PATCH", &url2, Some(&payload))?;
+    if status2 >= 400 {
+        return Err(translate_firebase_error(&body2));
+    }
+    Ok(active2)
+}
+
+pub fn remove_friend_or_request(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    friend_uid: &str,
+) -> Result<AuthSession, String> {
+    let url1 = firestore_friend_doc_url(config, &session.user_id, friend_uid);
+    let (active, status, body) = authed_call(config, session, "DELETE", &url1, None)?;
+    if status >= 400 && status != 404 {
+        return Err(translate_firebase_error(&body));
+    }
+    let url2 = firestore_friend_doc_url(config, friend_uid, &active.user_id);
+    let (active2, status2, body2) = authed_call(config, &active, "DELETE", &url2, None)?;
+    if status2 >= 400 && status2 != 404 {
+        return Err(translate_firebase_error(&body2));
+    }
+    Ok(active2)
 }

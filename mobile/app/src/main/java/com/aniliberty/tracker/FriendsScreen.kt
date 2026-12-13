@@ -1,0 +1,633 @@
+package com.aniliberty.tracker
+
+import android.app.Activity
+import android.graphics.Color
+import android.graphics.Outline
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.view.animation.DecelerateInterpolator
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.util.concurrent.ExecutorService
+
+/** Full-screen Friends view: search by nickname/email, requests, live watching status, and friend's watching list. */
+class FriendsScreen(
+    private val activity: Activity,
+    private val pool: ExecutorService,
+    private val getSession: () -> AuthSession?,
+    private val setSession: (AuthSession) -> Unit,
+    private val onAddPlanned: (FriendWatchingItem) -> Unit,
+    private val onPendingCountChanged: (Int) -> Unit,
+    private val onClose: () -> Unit
+) {
+    private val handler = Handler(Looper.getMainLooper())
+    val root: ScrollView
+    private val content = LinearLayout(activity)
+
+    private lateinit var searchInput: EditText
+    private lateinit var noticeTv: TextView
+    private lateinit var listContainer: LinearLayout
+    private lateinit var headerTitleTv: TextView
+    private lateinit var backBtn: TextView
+
+    private var friendsList: List<FriendProfile> = emptyList()
+    private var searchResults: List<FriendProfile> = emptyList()
+    private var selectedFriendUid: String? = null
+    private var busy = false
+
+    val isShown: Boolean get() = root.visibility == View.VISIBLE
+
+    private fun dp(v: Int) = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), activity.resources.displayMetrics
+    ).toInt()
+
+    private fun rounded(fill: Int, r: Int, stroke: Int? = null, strokeDp: Int = 1) = GradientDrawable().apply {
+        setColor(fill)
+        cornerRadius = dp(r).toFloat()
+        if (stroke != null) setStroke(dp(strokeDp), stroke)
+    }
+
+    private fun clipRounded(v: View, radiusDp: Int) {
+        v.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, dp(radiusDp).toFloat())
+            }
+        }
+        v.clipToOutline = true
+    }
+
+    private fun text(t: String, size: Float, color: String, bold: Boolean = false) = TextView(activity).apply {
+        text = t
+        textSize = size
+        setTextColor(Color.parseColor(color))
+        if (bold) setTypeface(null, Typeface.BOLD)
+    }
+
+    private fun lp(top: Int = 0, w: Int = ViewGroup.LayoutParams.MATCH_PARENT) =
+        LinearLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(top) }
+
+    private fun toast(msg: String) = Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+
+    init {
+        root = ScrollView(activity).apply {
+            setBackgroundColor(Color.parseColor("#0B0E17"))
+            isFillViewport = true
+            visibility = View.GONE
+        }
+        content.orientation = LinearLayout.VERTICAL
+        content.setPadding(dp(14), dp(12), dp(14), dp(28))
+        root.addView(
+            content,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        build()
+    }
+
+    private fun build() {
+        content.removeAllViews()
+
+        val topRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        backBtn = text("← Назад", 13f, "#DCE6FA", true).apply {
+            background = rounded(Color.parseColor("#141A2B"), 999, Color.parseColor("#263252"))
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            setOnClickListener {
+                if (selectedFriendUid != null) {
+                    selectedFriendUid = null
+                    renderList()
+                } else {
+                    close()
+                }
+            }
+        }
+        topRow.addView(backBtn)
+        topRow.addView(View(activity), LinearLayout.LayoutParams(0, 0, 1f))
+        val refreshBtn = text("↻", 15f, "#22D3EE", true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(Color.parseColor("#141A2B"), 999, Color.parseColor("#22D3EE"))
+            setOnClickListener { refresh(manual = true) }
+        }
+        topRow.addView(refreshBtn, LinearLayout.LayoutParams(dp(36), dp(36)))
+        content.addView(topRow, lp())
+
+        headerTitleTv = text("👥 Друзья и активность", 21f, "#F0F6FF", true)
+        content.addView(headerTitleTv, lp(12))
+
+        // Search row
+        val searchRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        searchInput = EditText(activity).apply {
+            hint = "Никнейм или Email друга..."
+            setHintTextColor(Color.parseColor("#7886A0"))
+            setTextColor(Color.parseColor("#F0F6FF"))
+            textSize = 14f
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT
+            background = rounded(Color.parseColor("#141A2B"), 999, Color.parseColor("#263252"))
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+        }
+        searchRow.addView(searchInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val findBtn = text("Найти", 13f, "#0B0E17", true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(Color.parseColor("#22D3EE"), 999)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            setOnClickListener { runSearch() }
+        }
+        searchRow.addView(
+            findBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8)
+            }
+        )
+        content.addView(searchRow, lp(12))
+
+        noticeTv = text("", 12.5f, "#4ADE80").apply { visibility = View.GONE }
+        content.addView(noticeTv, lp(8))
+
+        listContainer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(listContainer, lp(10))
+    }
+
+    fun show() {
+        selectedFriendUid = null
+        root.visibility = View.VISIBLE
+        root.scrollTo(0, 0)
+        root.animate().cancel()
+        root.alpha = 0f
+        root.translationY = dp(12).toFloat()
+        root.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(200L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+        renderList()
+        refresh(manual = false)
+    }
+
+    fun close() {
+        selectedFriendUid = null
+        root.visibility = View.GONE
+        onClose()
+    }
+
+    fun refreshSilentBackground() {
+        val s = getSession() ?: return
+        pool.execute {
+            val res = FirebaseClient.fetchFriendsList(s)
+            handler.post {
+                if (res is ApiResult.Ok) {
+                    setSession(res.value.first)
+                    friendsList = res.value.second
+                    onPendingCountChanged(friendsList.count { it.status == "pending_in" })
+                    if (isShown) renderList()
+                }
+            }
+        }
+    }
+
+    fun refresh(manual: Boolean) {
+        val s = getSession() ?: run {
+            if (manual) toast("Войдите в аккаунт")
+            return
+        }
+        if (busy) return
+        busy = true
+        if (manual) setNotice("Обновление списка друзей...", false)
+        pool.execute {
+            val res = FirebaseClient.fetchFriendsList(s)
+            handler.post {
+                busy = false
+                when (res) {
+                    is ApiResult.Ok -> {
+                        setSession(res.value.first)
+                        friendsList = res.value.second
+                        onPendingCountChanged(friendsList.count { it.status == "pending_in" })
+                        if (manual) setNotice("Список друзей обновлён", false) else noticeTv.visibility = View.GONE
+                        renderList()
+                    }
+                    is ApiResult.Err -> {
+                        if (manual) setNotice(res.message, true)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun runSearch() {
+        val s = getSession() ?: run { toast("Войдите в аккаунт"); return }
+        val q = searchInput.text.toString().trim()
+        if (q.isEmpty()) {
+            searchResults = emptyList()
+            noticeTv.visibility = View.GONE
+            renderList()
+            return
+        }
+        busy = true
+        setNotice("Поиск пользователей...", false)
+        pool.execute {
+            val res = FirebaseClient.searchUsersForFriends(s, q)
+            handler.post {
+                busy = false
+                when (res) {
+                    is ApiResult.Ok -> {
+                        setSession(res.value.first)
+                        searchResults = res.value.second
+                        if (searchResults.isEmpty()) {
+                            setNotice("Пользователи не найдены", true)
+                        } else {
+                            noticeTv.visibility = View.GONE
+                        }
+                        renderList()
+                    }
+                    is ApiResult.Err -> setNotice(res.message, true)
+                }
+            }
+        }
+    }
+
+    private fun runAction(targetUid: String, action: String) {
+        val s = getSession() ?: return
+        busy = true
+        pool.execute {
+            val res = when (action) {
+                "send" -> FirebaseClient.sendFriendRequest(s, targetUid)
+                "accept" -> FirebaseClient.acceptFriendRequest(s, targetUid)
+                else -> FirebaseClient.removeFriendOrRequest(s, targetUid)
+            }
+            handler.post {
+                busy = false
+                when (res) {
+                    is ApiResult.Ok -> {
+                        setSession(res.value)
+                        val msg = when (action) {
+                            "send" -> "Заявка в друзья отправлена!"
+                            "accept" -> "Заявка принята!"
+                            else -> "Удалено из списка друзей"
+                        }
+                        setNotice(msg, false)
+                        refresh(manual = false)
+                    }
+                    is ApiResult.Err -> setNotice(res.message, true)
+                }
+            }
+        }
+    }
+
+    private fun setNotice(msg: String, isErr: Boolean) {
+        noticeTv.text = msg
+        noticeTv.setTextColor(Color.parseColor(if (isErr) "#F87171" else "#4ADE80"))
+        noticeTv.visibility = View.VISIBLE
+    }
+
+    private fun renderList() {
+        listContainer.removeAllViews()
+        val selUid = selectedFriendUid
+        if (selUid != null) {
+            val friend = friendsList.firstOrNull { it.uid == selUid }
+            if (friend != null) {
+                backBtn.text = "← К друзьям"
+                val crown = if (friend.isPremium) " 👑" else ""
+                headerTitleTv.text = "Список: ${friend.displayName()}$crown"
+                renderFriendWatchingList(friend)
+                return
+            } else {
+                selectedFriendUid = null
+            }
+        }
+
+        backBtn.text = "← Назад"
+        headerTitleTv.text = "👥 Друзья и активность"
+
+        // 1. Search Results
+        if (searchResults.isNotEmpty()) {
+            listContainer.addView(text("🔎 Результаты поиска", 13.5f, "#22D3EE", true), lp(4))
+            for (u in searchResults) {
+                listContainer.addView(buildSearchRow(u), lp(8))
+            }
+        }
+
+        // 2. Incoming Requests
+        val incoming = friendsList.filter { it.status == "pending_in" }
+        if (incoming.isNotEmpty()) {
+            listContainer.addView(text("📩 Входящие заявки (${incoming.size})", 13.5f, "#4ADE80", true), lp(12))
+            for (f in incoming) {
+                listContainer.addView(buildIncomingRow(f), lp(8))
+            }
+        }
+
+        // 3. Accepted Friends
+        val accepted = friendsList.filter { it.status == "accepted" }
+        listContainer.addView(text("✦ Мои друзья (${accepted.size})", 14f, "#F0F6FF", true), lp(14))
+        if (accepted.isEmpty()) {
+            listContainer.addView(
+                text("У вас пока нет друзей. Найдите друзей по нику или Email выше!", 13f, "#8A98B4"),
+                lp(8)
+            )
+        } else {
+            for ((idx, f) in accepted.withIndex()) {
+                val card = buildAcceptedCard(f)
+                listContainer.addView(card, lp(10))
+                animateCardIn(card, idx)
+            }
+        }
+
+        // 4. Outgoing Requests
+        val outgoing = friendsList.filter { it.status == "pending_out" }
+        if (outgoing.isNotEmpty()) {
+            listContainer.addView(text("⏳ Исходящие заявки (${outgoing.size})", 13f, "#8A98B4", true), lp(14))
+            for (f in outgoing) {
+                listContainer.addView(buildOutgoingRow(f), lp(6))
+            }
+        }
+    }
+
+    private fun animateCardIn(v: View, idx: Int) {
+        v.alpha = 0f
+        v.translationY = dp(8).toFloat()
+        v.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setStartDelay((idx.coerceAtMost(6) * 28).toLong())
+            .setDuration(200L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+    }
+
+    private fun buildAvatar(f: FriendProfile, sizeDp: Int, borderHex: String): ImageView {
+        return ImageView(activity).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = rounded(Color.parseColor("#1D2640"), 14, Color.parseColor(borderHex))
+            clipRounded(this, 14)
+            val bmp = ProfileStore.decodeAvatar(f.avatarB64)
+            if (bmp != null) setImageBitmap(bmp) else setImageResource(R.drawable.ic_header_logo)
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)).apply { marginEnd = dp(10) }
+        }
+    }
+
+    private fun buildSearchRow(u: FriendProfile): LinearLayout {
+        val existing = friendsList.firstOrNull { it.uid == u.uid }?.status
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.parseColor("#141A2B"), 14, Color.parseColor("#263252"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            addView(buildAvatar(u, 40, if (u.isPremium) "#9B51E0" else "#22D3EE"))
+            val col = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val crown = if (u.isPremium) " 👑" else ""
+            col.addView(text("${u.displayName()}$crown", 14f, "#F0F6FF", true).apply {
+                isSingleLine = true; ellipsize = TextUtils.TruncateAt.END
+            })
+            if (u.email.isNotBlank()) {
+                col.addView(text(u.email, 11.5f, "#8A98B4").apply {
+                    isSingleLine = true; ellipsize = TextUtils.TruncateAt.END
+                })
+            }
+            addView(col)
+            when (existing) {
+                "accepted" -> addView(text("✓ Друг", 12f, "#4ADE80", true))
+                "pending_out" -> addView(text("⏳ Отправлено", 11.5f, "#8A98B4"))
+                "pending_in" -> addView(text("Принять", 12f, "#0B0E17", true).apply {
+                    background = rounded(Color.parseColor("#4ADE80"), 999)
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    setOnClickListener { runAction(u.uid, "accept") }
+                })
+                else -> addView(text("+ Добавить", 12f, "#0B0E17", true).apply {
+                    background = rounded(Color.parseColor("#22D3EE"), 999)
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    setOnClickListener { runAction(u.uid, "send") }
+                })
+            }
+        }
+    }
+
+    private fun buildIncomingRow(f: FriendProfile): LinearLayout {
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#141A2B"), 14, Color.parseColor("#4ADE80"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            val top = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            top.addView(buildAvatar(f, 40, "#4ADE80"))
+            val col = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val crown = if (f.isPremium) " 👑" else ""
+            col.addView(text("${f.displayName()}$crown", 14.5f, "#F0F6FF", true))
+            if (f.email.isNotBlank()) col.addView(text(f.email, 11.5f, "#8A98B4"))
+            top.addView(col)
+            addView(top)
+
+            val btns = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = lp(8)
+            }
+            btns.addView(text("Принять", 12.5f, "#0B0E17", true).apply {
+                gravity = Gravity.CENTER
+                background = rounded(Color.parseColor("#4ADE80"), 999)
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                setOnClickListener { runAction(f.uid, "accept") }
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+            btns.addView(text("Отклонить", 12.5f, "#F87171", true).apply {
+                gravity = Gravity.CENTER
+                background = rounded(Color.parseColor("#2D1824"), 999, Color.parseColor("#5C2D3A"))
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                setOnClickListener { runAction(f.uid, "remove") }
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
+            addView(btns)
+        }
+    }
+
+    private fun buildOutgoingRow(f: FriendProfile): LinearLayout {
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.parseColor("#141A2B"), 12, Color.parseColor("#263252"))
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            addView(text(f.displayName(), 13.5f, "#DCE6FA").apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(text("Отменить", 11.5f, "#F87171").apply {
+                background = rounded(Color.parseColor("#2D1824"), 999)
+                setPadding(dp(10), dp(5), dp(10), dp(5))
+                setOnClickListener { runAction(f.uid, "remove") }
+            })
+        }
+    }
+
+    private fun buildAcceptedCard(f: FriendProfile): LinearLayout {
+        val online = f.isOnlineRecently()
+        val borderHex = when {
+            online && f.currentWatching != null -> "#4ADE80"
+            f.isPremium -> "#9B51E0"
+            else -> "#263252"
+        }
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#141A2B"), 16, Color.parseColor(borderHex))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+
+            // Top profile row
+            val top = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            top.addView(buildAvatar(f, 46, borderHex))
+            val infoCol = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val crown = if (f.isPremium) " 👑" else ""
+            infoCol.addView(text("${f.displayName()}$crown", 15f, "#F0F6FF", true).apply {
+                isSingleLine = true; ellipsize = TextUtils.TruncateAt.END
+            })
+            val statusTxt = if (online) "● В сети" else "● Не в сети"
+            infoCol.addView(text(statusTxt, 11.5f, if (online) "#4ADE80" else "#7E8DA8"))
+            top.addView(infoCol)
+            addView(top)
+
+            // Current watching sub-card
+            val cw = f.currentWatching
+            if (cw != null) {
+                val cwBox = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = rounded(Color.parseColor("#0F1626"), 12, Color.parseColor("#2A5E48"))
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                }
+                val poster = ImageView(activity).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = rounded(Color.parseColor("#1C2438"), 8)
+                    clipRounded(this, 8)
+                    layoutParams = LinearLayout.LayoutParams(dp(40), dp(56)).apply { marginEnd = dp(10) }
+                }
+                ImageLoader.loadInto(
+                    context = activity,
+                    url = cw.posterUrl.ifBlank { null },
+                    imageView = poster,
+                    maxWidthPx = 180,
+                    shikimoriId = cw.shikimoriId.takeIf { it > 0L },
+                    isThumb = true,
+                    title = cw.title
+                )
+                cwBox.addView(poster)
+                val cwCol = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                cwCol.addView(text("▶ Смотрит сейчас", 11f, "#4ADE80", true))
+                cwCol.addView(text(cw.title, 13.5f, "#F0F6FF", true).apply {
+                    maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+                })
+                val epTxt = when {
+                    cw.episodesTotal > 0 -> "Серия ${cw.episode} / ${cw.episodesTotal}"
+                    cw.episode > 0 -> "Серия ${cw.episode}"
+                    else -> "В процессе просмотра"
+                }
+                cwCol.addView(text(epTxt, 12f, "#22D3EE"))
+                cwBox.addView(cwCol)
+                addView(cwBox, lp(10))
+            }
+
+            // Action buttons row
+            val actions = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val listBtn = text("📋 Список друга (${f.watchingList.size})", 12.5f, "#22D3EE", true).apply {
+                gravity = Gravity.CENTER
+                background = rounded(Color.parseColor("#102436"), 999, Color.parseColor("#22D3EE"))
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                setOnClickListener {
+                    selectedFriendUid = f.uid
+                    renderList()
+                }
+            }
+            val removeBtn = text("Удалить", 12f, "#F87171").apply {
+                gravity = Gravity.CENTER
+                background = rounded(Color.parseColor("#2D1824"), 999, Color.parseColor("#5C2D3A"))
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                setOnClickListener { runAction(f.uid, "remove") }
+            }
+            actions.addView(listBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+            actions.addView(removeBtn)
+            addView(actions, lp(10))
+        }
+    }
+
+    private fun renderFriendWatchingList(friend: FriendProfile) {
+        if (friend.watchingList.isEmpty()) {
+            listContainer.addView(text("У друга пока нет тайтлов во вкладке «Смотрю».", 13.5f, "#8A98B4"), lp(10))
+            return
+        }
+        for ((idx, item) in friend.watchingList.withIndex()) {
+            val card = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = rounded(Color.parseColor("#141A2B"), 14, Color.parseColor("#263252"))
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+            }
+            val poster = ImageView(activity).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = rounded(Color.parseColor("#1C2438"), 8)
+                clipRounded(this, 8)
+                layoutParams = LinearLayout.LayoutParams(dp(44), dp(62)).apply { marginEnd = dp(10) }
+            }
+            ImageLoader.loadInto(
+                context = activity,
+                url = item.posterUrl.ifBlank { null },
+                imageView = poster,
+                maxWidthPx = 180,
+                shikimoriId = item.shikimoriId.takeIf { it > 0L },
+                isThumb = true,
+                title = item.title
+            )
+            card.addView(poster)
+
+            val col = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                }
+            }
+            col.addView(text(item.title, 14f, "#F0F6FF", true).apply {
+                maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+            })
+            val epTxt = if (item.episodesTotal > 0) "Серия ${item.currentEpisode} / ${item.episodesTotal}" else "Серия ${item.currentEpisode}"
+            col.addView(text(epTxt, 12f, "#22D3EE"), lp(3))
+            card.addView(col)
+
+            val addBtn = text("+ В планах", 12f, "#0B0E17", true).apply {
+                background = rounded(Color.parseColor("#22D3EE"), 999)
+                setPadding(dp(11), dp(7), dp(11), dp(7))
+                setOnClickListener { onAddPlanned(item) }
+            }
+            card.addView(addBtn)
+            listContainer.addView(card, lp(8))
+            animateCardIn(card, idx)
+        }
+    }
+}

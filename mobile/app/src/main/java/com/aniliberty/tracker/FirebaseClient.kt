@@ -59,7 +59,7 @@ object FirebaseClient {
     private const val KEY_ID_TOKEN = "id_token"
     private const val KEY_REFRESH_TOKEN = "refresh_token"
     private const val KEY_EXPIRES_AT = "expires_at_unix"
-    private const val USER_AGENT = "LainyAnimeTracker/1.7.13"
+    private const val USER_AGENT = "LainyAnimeTracker/1.8.0"
 
     fun loadSession(context: Context): AuthSession? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -448,14 +448,21 @@ object FirebaseClient {
         }
     }
 
-    /** Writes only the given own-profile fields (nickname / avatar / email) using updateMask. */
+    /** Writes only the given own-profile fields (nickname / nickname_lower / avatar / email) using updateMask. */
     fun pushProfileFields(session: AuthSession, strings: Map<String, String>): ApiResult<AuthSession> {
-        val allowed = setOf("nickname", "avatar", "email")
-        val safe = strings.filterKeys { it in allowed }
-        if (safe.isEmpty()) return ApiResult.Ok(session)
-        val mask = safe.keys.joinToString("&") { "updateMask.fieldPaths=$it" }
+        val allowed = setOf("nickname", "nickname_lower", "avatar", "avatar_url", "email")
+        val mutable = LinkedHashMap<String, String>()
+        for ((k, v) in strings) {
+            if (k in allowed) mutable[k] = v
+        }
+        val nick = mutable["nickname"]
+        if (nick != null) {
+            mutable["nickname_lower"] = nick.trim().lowercase()
+        }
+        if (mutable.isEmpty()) return ApiResult.Ok(session)
+        val mask = mutable.keys.joinToString("&") { "updateMask.fieldPaths=$it" }
         val fields = JSONObject()
-        for ((k, v) in safe) fields.put(k, JSONObject().put("stringValue", v))
+        for ((k, v) in mutable) fields.put(k, JSONObject().put("stringValue", v))
         val payload = JSONObject().put("fields", fields).toString()
         val (s, resp) = when (val r = authed(session, "${docUrlFor(session.userId)}?$mask", "PATCH", payload)) {
             is ApiResult.Ok -> r.value
@@ -549,4 +556,391 @@ object FirebaseClient {
             ApiResult.Err("Некорректный ответ платёжного сервиса: ${e.message}")
         }
     }
+
+    // ---------------------------------------------------------------- friends & public watching status (v1.8.0)
+
+    private fun friendDocUrl(uid: String, friendUid: String) =
+        "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents/users/$uid/friends/$friendUid"
+
+    private fun friendsColUrl(uid: String) =
+        "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents/users/$uid/friends?pageSize=100"
+
+    private fun buildWatchingItems(entries: List<WatchedEntry>): List<FriendWatchingItem> {
+        return entries
+            .filter { normalizeStatus(it.status) == STATUS_WATCHING }
+            .take(10)
+            .map { e ->
+                FriendWatchingItem(
+                    title = e.title,
+                    currentEpisode = e.currentEpisode,
+                    episodesTotal = e.effectiveTotalEpisodes(),
+                    posterUrl = e.posterUrl ?: e.thumbUrl ?: "",
+                    shikimoriId = e.shikimoriId ?: 0L,
+                    animeId = e.id,
+                    source = e.source.jsonValue
+                )
+            }
+    }
+
+    fun pushPublicStatus(
+        session: AuthSession,
+        profile: UserProfile,
+        entries: List<WatchedEntry>,
+        explicitCurrent: CurrentWatchingInfo? = null
+    ): ApiResult<AuthSession> {
+        val now = nowUnix()
+        val watchingItems = buildWatchingItems(entries)
+        val current = explicitCurrent ?: watchingItems.firstOrNull()?.let { w ->
+            CurrentWatchingInfo(
+                title = w.title,
+                episode = w.currentEpisode,
+                episodesTotal = w.episodesTotal,
+                posterUrl = w.posterUrl,
+                updatedAt = now,
+                shikimoriId = w.shikimoriId,
+                animeId = w.animeId,
+                source = w.source
+            )
+        }
+
+        val mask = ArrayList<String>().apply {
+            add("email")
+            add("is_premium")
+            add("last_seen")
+            add("current_watching")
+            add("watching_list")
+        }
+        val fields = JSONObject().apply {
+            put("email", JSONObject().put("stringValue", session.email.trim().lowercase()))
+            val nick = profile.nickname.trim()
+            if (nick.isNotEmpty()) {
+                mask.add("nickname")
+                mask.add("nickname_lower")
+                put("nickname", JSONObject().put("stringValue", nick))
+                put("nickname_lower", JSONObject().put("stringValue", nick.lowercase()))
+            }
+            put("is_premium", JSONObject().put("booleanValue", profile.isActive()))
+            put("last_seen", JSONObject().put("integerValue", now.toString()))
+            if (current != null) {
+                put("current_watching", JSONObject().put("mapValue", JSONObject().put("fields", JSONObject().apply {
+                    put("title", JSONObject().put("stringValue", current.title))
+                    put("episode", JSONObject().put("integerValue", current.episode.toString()))
+                    put("episodes_total", JSONObject().put("integerValue", current.episodesTotal.toString()))
+                    put("poster_url", JSONObject().put("stringValue", current.posterUrl))
+                    put("updated_at", JSONObject().put("integerValue", (if (current.updatedAt > 0L) current.updatedAt else now).toString()))
+                    put("shikimori_id", JSONObject().put("integerValue", current.shikimoriId.toString()))
+                    put("anime_id", JSONObject().put("integerValue", current.animeId.toString()))
+                    put("source", JSONObject().put("stringValue", current.source))
+                })))
+            } else {
+                put("current_watching", JSONObject().put("nullValue", JSONObject.NULL))
+            }
+            val arrVals = org.json.JSONArray()
+            for (w in watchingItems) {
+                arrVals.put(JSONObject().put("mapValue", JSONObject().put("fields", JSONObject().apply {
+                    put("title", JSONObject().put("stringValue", w.title))
+                    put("current_episode", JSONObject().put("integerValue", w.currentEpisode.toString()))
+                    put("episodes_total", JSONObject().put("integerValue", w.episodesTotal.toString()))
+                    put("poster_url", JSONObject().put("stringValue", w.posterUrl))
+                    put("shikimori_id", JSONObject().put("integerValue", w.shikimoriId.toString()))
+                    put("anime_id", JSONObject().put("integerValue", w.animeId.toString()))
+                    put("source", JSONObject().put("stringValue", w.source))
+                })))
+            }
+            put("watching_list", JSONObject().put("arrayValue", JSONObject().put("values", arrVals)))
+        }
+
+        val query = mask.joinToString("&") { "updateMask.fieldPaths=$it" }
+        val payload = JSONObject().put("fields", fields).toString()
+        val (s, resp) = when (val r = authed(session, "${docUrlFor(session.userId)}?$query", "PATCH", payload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return ApiResult.Ok(s)
+    }
+
+    private fun parseFriendUserDoc(uid: String, fields: JSONObject?, status: String, createdAt: Long): FriendProfile {
+        fun str(o: JSONObject?, k: String) = o?.optJSONObject(k)?.optString("stringValue", "") ?: ""
+        fun long(o: JSONObject?, k: String) = o?.optJSONObject(k)?.optString("integerValue", "0")?.toLongOrNull() ?: 0L
+        fun bool(o: JSONObject?, k: String) = o?.optJSONObject(k)?.optBoolean("booleanValue", false) ?: false
+
+        val prof = parseProfile(fields)
+        val isPrem = bool(fields, "is_premium") || prof.isActive()
+        val cwFields = fields?.optJSONObject("current_watching")?.optJSONObject("mapValue")?.optJSONObject("fields")
+        val cwTitle = str(cwFields, "title")
+        val currentWatching = if (cwTitle.isNotBlank()) {
+            CurrentWatchingInfo(
+                title = cwTitle,
+                episode = long(cwFields, "episode").toInt(),
+                episodesTotal = long(cwFields, "episodes_total").toInt(),
+                posterUrl = str(cwFields, "poster_url"),
+                updatedAt = long(cwFields, "updated_at"),
+                shikimoriId = long(cwFields, "shikimori_id"),
+                animeId = long(cwFields, "anime_id"),
+                source = str(cwFields, "source").ifBlank { "AniLiberty" }
+            )
+        } else null
+
+        val watchingList = ArrayList<FriendWatchingItem>()
+        val vals = fields?.optJSONObject("watching_list")?.optJSONObject("arrayValue")?.optJSONArray("values")
+        if (vals != null) {
+            for (i in 0 until vals.length()) {
+                val f = vals.optJSONObject(i)?.optJSONObject("mapValue")?.optJSONObject("fields") ?: continue
+                val t = str(f, "title")
+                if (t.isNotBlank()) {
+                    watchingList.add(
+                        FriendWatchingItem(
+                            title = t,
+                            currentEpisode = long(f, "current_episode").toInt(),
+                            episodesTotal = long(f, "episodes_total").toInt(),
+                            posterUrl = str(f, "poster_url"),
+                            shikimoriId = long(f, "shikimori_id"),
+                            animeId = long(f, "anime_id"),
+                            source = str(f, "source").ifBlank { "AniLiberty" }
+                        )
+                    )
+                }
+            }
+        }
+
+        val lastSeen = long(fields, "last_seen").let { if (it > 0L) it else long(fields, "updated_at") }
+        return FriendProfile(
+            uid = uid,
+            nickname = prof.nickname,
+            email = str(fields, "email"),
+            avatarB64 = prof.avatarB64,
+            avatarUrl = str(fields, "avatar_url"),
+            isPremium = isPrem,
+            tier = prof.effectiveTier(),
+            lastSeen = lastSeen,
+            status = status,
+            createdAt = createdAt,
+            currentWatching = currentWatching,
+            watchingList = watchingList
+        )
+    }
+
+    fun searchUsersForFriends(session: AuthSession, rawQuery: String): ApiResult<Pair<AuthSession, List<FriendProfile>>> {
+        val q = rawQuery.trim().lowercase()
+        if (q.isEmpty()) return ApiResult.Ok(session to emptyList())
+        val url = "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents:runQuery"
+
+        fun runQuery(whereObj: JSONObject, sess: AuthSession): ApiResult<Pair<AuthSession, List<FriendProfile>>> {
+            val query = JSONObject().put(
+                "structuredQuery", JSONObject()
+                    .put("from", org.json.JSONArray().put(JSONObject().put("collectionId", "users")))
+                    .put("where", whereObj)
+                    .put("limit", 15)
+            ).toString()
+            val (s, resp) = when (val r = authed(sess, url, "POST", query)) {
+                is ApiResult.Ok -> r.value
+                is ApiResult.Err -> return r
+            }
+            if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+            val out = ArrayList<FriendProfile>()
+            try {
+                val arr = org.json.JSONArray(resp.second)
+                for (i in 0 until arr.length()) {
+                    val doc = arr.optJSONObject(i)?.optJSONObject("document") ?: continue
+                    val uid = doc.optString("name", "").substringAfterLast('/')
+                    if (uid.isBlank() || uid == s.userId) continue
+                    out.add(parseFriendUserDoc(uid, doc.optJSONObject("fields"), "", 0L))
+                }
+            } catch (e: Exception) {
+                return ApiResult.Err("Ошибка разбора поиска: ${e.message}")
+            }
+            return ApiResult.Ok(s to out)
+        }
+
+        val whereClause = if (q.contains("@")) {
+            JSONObject().put(
+                "fieldFilter", JSONObject()
+                    .put("field", JSONObject().put("fieldPath", "email"))
+                    .put("op", "EQUAL")
+                    .put("value", JSONObject().put("stringValue", q))
+            )
+        } else {
+            JSONObject().put(
+                "compositeFilter", JSONObject()
+                    .put("op", "AND")
+                    .put("filters", org.json.JSONArray().apply {
+                        put(JSONObject().put("fieldFilter", JSONObject()
+                            .put("field", JSONObject().put("fieldPath", "nickname_lower"))
+                            .put("op", "GREATER_THAN_OR_EQUAL")
+                            .put("value", JSONObject().put("stringValue", q))))
+                        put(JSONObject().put("fieldFilter", JSONObject()
+                            .put("field", JSONObject().put("fieldPath", "nickname_lower"))
+                            .put("op", "LESS_THAN_OR_EQUAL")
+                            .put("value", JSONObject().put("stringValue", "$q\uf8ff"))))
+                    })
+            )
+        }
+
+        val first = runQuery(whereClause, session)
+        if (first is ApiResult.Err) return first
+        val (s1, list1) = (first as ApiResult.Ok).value
+        if (list1.isNotEmpty() || q.contains("@")) return ApiResult.Ok(s1 to list1)
+
+        // Fallback exact nickname match for accounts without nickname_lower
+        val fbWhere = JSONObject().put(
+            "fieldFilter", JSONObject()
+                .put("field", JSONObject().put("fieldPath", "nickname"))
+                .put("op", "EQUAL")
+                .put("value", JSONObject().put("stringValue", rawQuery.trim()))
+        )
+        return runQuery(fbWhere, s1)
+    }
+
+    fun fetchFriendsList(session: AuthSession): ApiResult<Pair<AuthSession, List<FriendProfile>>> {
+        val (s0, resp) = when (val r = authed(session, friendsColUrl(session.userId), "GET")) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first == 404) return ApiResult.Ok(s0 to emptyList())
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+
+        var active = s0
+        val relations = ArrayList<Triple<String, String, Long>>()
+        try {
+            val docs = JSONObject(resp.second).optJSONArray("documents")
+            if (docs != null) {
+                for (i in 0 until docs.length()) {
+                    val doc = docs.optJSONObject(i) ?: continue
+                    val fuid = doc.optString("name", "").substringAfterLast('/')
+                    if (fuid.isBlank()) continue
+                    val fields = doc.optJSONObject("fields")
+                    val st = fields?.optJSONObject("status")?.optString("stringValue", "accepted") ?: "accepted"
+                    val created = fields?.optJSONObject("created_at")?.optString("integerValue", "0")?.toLongOrNull() ?: 0L
+                    relations.add(Triple(fuid, st, created))
+                }
+            }
+        } catch (e: Exception) {
+            return ApiResult.Err("Ошибка разбора списка друзей: ${e.message}")
+        }
+
+        val out = ArrayList<FriendProfile>(relations.size)
+        for ((fuid, st, created) in relations) {
+            val uRes = authed(active, docUrlFor(fuid), "GET")
+            if (uRes is ApiResult.Ok) {
+                active = uRes.value.first
+                val (uCode, uBody) = uRes.value.second
+                if (uCode < 400) {
+                    try {
+                        val fields = JSONObject(uBody).optJSONObject("fields")
+                        out.add(parseFriendUserDoc(fuid, fields, st, created))
+                        continue
+                    } catch (_: Exception) {}
+                }
+            }
+            out.add(FriendProfile(uid = fuid, status = st, createdAt = created))
+        }
+
+        out.sortWith(compareBy<FriendProfile> {
+            when (it.status) {
+                "pending_in" -> 0
+                "accepted" -> 1
+                "pending_out" -> 2
+                else -> 3
+            }
+        }.thenByDescending { it.lastSeen })
+
+        return ApiResult.Ok(active to out)
+    }
+
+    fun sendFriendRequest(session: AuthSession, targetUid: String): ApiResult<AuthSession> {
+        if (targetUid == session.userId) return ApiResult.Err("Нельзя добавить себя в друзья.")
+        val now = nowUnix()
+        val outPayload = JSONObject().put("fields", JSONObject()
+            .put("status", JSONObject().put("stringValue", "pending_out"))
+            .put("created_at", JSONObject().put("integerValue", now.toString()))).toString()
+        val (s1, r1) = when (val r = authed(session, friendDocUrl(session.userId, targetUid), "PATCH", outPayload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (r1.first >= 400) return ApiResult.Err(translateFirebaseError(r1.second))
+
+        val inPayload = JSONObject().put("fields", JSONObject()
+            .put("status", JSONObject().put("stringValue", "pending_in"))
+            .put("created_at", JSONObject().put("integerValue", now.toString()))).toString()
+        val (s2, r2) = when (val r = authed(s1, friendDocUrl(targetUid, s1.userId), "PATCH", inPayload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (r2.first >= 400) return ApiResult.Err(translateFirebaseError(r2.second))
+        return ApiResult.Ok(s2)
+    }
+
+    fun acceptFriendRequest(session: AuthSession, friendUid: String): ApiResult<AuthSession> {
+        val now = nowUnix()
+        val payload = JSONObject().put("fields", JSONObject()
+            .put("status", JSONObject().put("stringValue", "accepted"))
+            .put("created_at", JSONObject().put("integerValue", now.toString()))).toString()
+        val (s1, r1) = when (val r = authed(session, friendDocUrl(session.userId, friendUid), "PATCH", payload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (r1.first >= 400) return ApiResult.Err(translateFirebaseError(r1.second))
+
+        val (s2, r2) = when (val r = authed(s1, friendDocUrl(friendUid, s1.userId), "PATCH", payload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (r2.first >= 400) return ApiResult.Err(translateFirebaseError(r2.second))
+        return ApiResult.Ok(s2)
+    }
+
+    fun removeFriendOrRequest(session: AuthSession, friendUid: String): ApiResult<AuthSession> {
+        val (s1, r1) = when (val r = authed(session, friendDocUrl(session.userId, friendUid), "DELETE")) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (r1.first >= 400 && r1.first != 404) return ApiResult.Err(translateFirebaseError(r1.second))
+
+        val (s2, r2) = when (val r = authed(s1, friendDocUrl(friendUid, s1.userId), "DELETE")) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (r2.first >= 400 && r2.first != 404) return ApiResult.Err(translateFirebaseError(r2.second))
+        return ApiResult.Ok(s2)
+    }
+}
+
+data class CurrentWatchingInfo(
+    val title: String = "",
+    val episode: Int = 0,
+    val episodesTotal: Int = 0,
+    val posterUrl: String = "",
+    val updatedAt: Long = 0L,
+    val shikimoriId: Long = 0L,
+    val animeId: Long = 0L,
+    val source: String = "AniLiberty"
+)
+
+data class FriendWatchingItem(
+    val title: String = "",
+    val currentEpisode: Int = 0,
+    val episodesTotal: Int = 0,
+    val posterUrl: String = "",
+    val shikimoriId: Long = 0L,
+    val animeId: Long = 0L,
+    val source: String = "AniLiberty"
+)
+
+data class FriendProfile(
+    val uid: String = "",
+    val nickname: String = "",
+    val email: String = "",
+    val avatarB64: String = "",
+    val avatarUrl: String = "",
+    val isPremium: Boolean = false,
+    val tier: String = "free",
+    val lastSeen: Long = 0L,
+    val status: String = "",
+    val createdAt: Long = 0L,
+    val currentWatching: CurrentWatchingInfo? = null,
+    val watchingList: List<FriendWatchingItem> = emptyList()
+) {
+    fun displayName(): String = nickname.trim().ifEmpty { email.trim().ifEmpty { uid } }
+    fun isOnlineRecently(): Boolean = lastSeen > 0L && (nowUnix() - lastSeen) <= 900L
 }

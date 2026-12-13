@@ -125,7 +125,7 @@ class ProfileScreen(
     private val pickAvatar: () -> Unit
 ) {
     companion object {
-        const val TELEGRAM_BOT_USERNAME = "lainy_pay_bot"
+        const val MINIAPP_URL = "https://lainy1.github.io/lainy-anime-tracker/miniapp/"
     }
 
     private data class Plan(val key: String, val title: String, val price: String, val oldPrice: String?, val badge: String?, val days: Int)
@@ -173,14 +173,23 @@ class ProfileScreen(
 
     private fun gradient(r: Int) = GradientDrawable(
         GradientDrawable.Orientation.LEFT_RIGHT,
-        intArrayOf(Color.parseColor("#38BDF8"), Color.parseColor("#A855F7"))
+        intArrayOf(Color.parseColor("#22D3EE"), Color.parseColor("#9B51E0"))
     ).apply { cornerRadius = dp(r).toFloat() }
+
+    private fun clipRounded(view: View, radiusDp: Int) {
+        view.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(v: View, outline: Outline) {
+                outline.setRoundRect(0, 0, v.width, v.height, dp(radiusDp).toFloat())
+            }
+        }
+        view.clipToOutline = true
+    }
 
     private fun toast(msg: String) = Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
 
     init {
         root = ScrollView(activity).apply {
-            setBackgroundColor(Color.parseColor("#0B0F19"))
+            setBackgroundColor(Color.parseColor("#0B0E17"))
             isFillViewport = true
             visibility = View.GONE
         }
@@ -204,95 +213,112 @@ class ProfileScreen(
         content.removeAllViews()
 
         val topRow = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
-        topRow.addView(text("← Назад", 13f, "#D7E0F0").apply {
-            background = rounded(Color.parseColor("#161E33"), 8, Color.parseColor("#232E4A"))
-            setPadding(dp(12), dp(7), dp(12), dp(7))
+        topRow.addView(text("← Назад", 13f, "#DCE6FA", true).apply {
+            background = rounded(Color.parseColor("#141A2B"), 999, Color.parseColor("#263252"))
+            setPadding(dp(14), dp(7), dp(14), dp(7))
             setOnClickListener { close() }
         })
         topRow.addView(View(activity), LinearLayout.LayoutParams(0, 0, 1f))
-        topRow.addView(text("Аккаунт / Облако", 12.5f, "#38BDF8").apply {
-            background = rounded(Color.parseColor("#121829"), 8, Color.parseColor("#38BDF8"))
-            setPadding(dp(10), dp(7), dp(10), dp(7))
+        topRow.addView(text("Аккаунт / Облако", 12.5f, "#22D3EE", true).apply {
+            background = rounded(Color.parseColor("#141A2B"), 999, Color.parseColor("#22D3EE"))
+            setPadding(dp(12), dp(7), dp(12), dp(7))
             setOnClickListener { onAccount() }
         })
         content.addView(topRow, lp())
 
-        content.addView(text("Профиль", 22f, "#F0F6FF", true), lp(12))
+        content.addView(text("👤 Профиль и подписка", 21f, "#F0F6FF", true), lp(12))
 
-        // Avatar
+        // Desktop-style user header card: fixed 80dp square avatar (16dp radius) + right column
+        val userCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.parseColor("#141A2B"), 16, Color.parseColor("#9B51E0"))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
         avatarView = ImageView(activity).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = rounded(Color.parseColor("#161E33"), 48, Color.parseColor("#A855F7"), 2)
-            circleOutline(this)
+            background = rounded(Color.parseColor("#1D2640"), 16, Color.parseColor("#9B51E0"), 1)
+            clipRounded(this, 16)
             setOnClickListener { pickAvatar() }
         }
-        content.addView(avatarView, LinearLayout.LayoutParams(dp(96), dp(96)).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            topMargin = dp(14)
+        userCard.addView(avatarView, LinearLayout.LayoutParams(dp(80), dp(80)).apply {
+            marginEnd = dp(12)
         })
-        content.addView(text("Нажмите на аватар, чтобы изменить", 11f, "#7E8DA8").apply { gravity = Gravity.CENTER_HORIZONTAL }, lp(6))
 
-        // Nickname
+        val rightCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        emailText = text("", 12f, "#94A3B8").apply {
+            isSingleLine = true
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        rightCol.addView(emailText)
+
         nickEdit = EditText(activity).apply {
-            hint = "Никнейм"
-            setHintTextColor(Color.parseColor("#78808E"))
-            setTextColor(Color.parseColor("#F0F4FA"))
-            textSize = 15f
+            hint = "Ваш никнейм"
+            setHintTextColor(Color.parseColor("#7886A0"))
+            setTextColor(Color.parseColor("#F0F6FF"))
+            textSize = 14f
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT
             filters = arrayOf(android.text.InputFilter.LengthFilter(24))
-            background = rounded(Color.parseColor("#121829"), 10, Color.parseColor("#232E4A"))
-            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = rounded(Color.parseColor("#0F1422"), 12, Color.parseColor("#263252"))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
         }
         val nickRow = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
         nickRow.addView(nickEdit, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        nickRow.addView(text("Сохранить", 13f, "#0B0F19", true).apply {
-            background = gradient(10)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
+        nickRow.addView(text("Сохранить", 12f, "#0B0E17", true).apply {
+            background = rounded(Color.parseColor("#22D3EE"), 999)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
             setOnClickListener { saveNickname() }
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
-        content.addView(nickRow, lp(14))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(6) })
+        rightCol.addView(nickRow, lp(6))
 
-        emailText = text("", 12.5f, "#9AA5B8").apply {
-            isSingleLine = true
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }
-        content.addView(emailText, lp(8))
+        rightCol.addView(text("📷 Загрузить аватар", 11.5f, "#DCE6FA").apply {
+            background = rounded(Color.parseColor("#0F1422"), 999, Color.parseColor("#263252"))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setOnClickListener { pickAvatar() }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) })
+
+        userCard.addView(rightCol)
+        content.addView(userCard, lp(12))
 
         // Subscription info card
         val infoCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(Color.parseColor("#161E33"), 12, Color.parseColor("#232E4A"))
+            background = rounded(Color.parseColor("#141A2B"), 14, Color.parseColor("#263252"))
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         tierText = text("", 16f, "#F0F6FF", true)
         expiryText = text("", 12.5f, "#B9C4D7")
         infoCard.addView(tierText)
         infoCard.addView(expiryText, lp(4))
-        content.addView(infoCard, lp(14))
+        content.addView(infoCard, lp(12))
 
         // Plans
-        content.addView(text("Тарифы", 16f, "#F0F6FF", true), lp(18))
+        content.addView(text("✦ Подписка Premium (без рекламы в плеере)", 15f, "#F0F6FF", true), lp(16))
         planRow = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         content.addView(planRow, lp(8))
         renderPlans()
 
-        payBtn = text("Оформить / Продлить в Telegram", 15f, "#0B0F19", true).apply {
+        payBtn = text("✨ Оформить / Продлить в Telegram", 14.5f, "#0B0E17", true).apply {
             gravity = Gravity.CENTER
-            background = gradient(12)
+            background = gradient(999)
             setPadding(dp(14), dp(13), dp(14), dp(13))
             setOnClickListener { startPayment() }
         }
-        content.addView(payBtn, lp(10))
+        content.addView(payBtn, lp(12))
 
-        checkBtn = text("Проверить статус подписки", 13.5f, "#38BDF8").apply {
+        checkBtn = text("🔄 Проверить статус подписки", 13.5f, "#22D3EE", true).apply {
             gravity = Gravity.CENTER
-            background = rounded(Color.parseColor("#121829"), 12, Color.parseColor("#38BDF8"))
+            background = rounded(Color.parseColor("#141A2B"), 999, Color.parseColor("#22D3EE"))
             setPadding(dp(14), dp(10), dp(14), dp(10))
             setOnClickListener { refresh(manual = true) }
         }
         content.addView(checkBtn, lp(8))
-        payStatus = text("", 12.5f, "#9AA5B8").apply { gravity = Gravity.CENTER_HORIZONTAL }
+        payStatus = text("", 12.5f, "#94A3B8").apply { gravity = Gravity.CENTER_HORIZONTAL }
         content.addView(payStatus, lp(8))
 
         adminBox = null
@@ -304,10 +330,10 @@ class ProfileScreen(
         planCardBgs.clear()
         planCardViews.clear()
         var rowLayout: LinearLayout? = null
-        val bgOff = Color.parseColor("#121829")
-        val bgOn = Color.parseColor("#1A2440")
-        val strokeOff = Color.parseColor("#232E4A")
-        val strokeOn = Color.parseColor("#38BDF8")
+        val bgOff = Color.parseColor("#141A2B")
+        val bgOn = Color.parseColor("#1A2642")
+        val strokeOff = Color.parseColor("#263252")
+        val strokeOn = Color.parseColor("#22D3EE")
 
         for ((i, p) in plans.withIndex()) {
             if (i % 2 == 0) {
@@ -316,36 +342,37 @@ class ProfileScreen(
             }
             val sel = i == selectedPlan
             val cardBg = rounded(
-                if (sel) bgOn else bgOff, 12,
+                if (sel) bgOn else bgOff, 14,
                 if (sel) strokeOn else strokeOff, if (sel) 2 else 1
             )
             planCardBgs.add(cardBg)
             val card = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
+                gravity = Gravity.CENTER
                 background = cardBg
-                setPadding(dp(8), dp(12), dp(8), dp(12))
+                setPadding(dp(10), dp(10), dp(10), dp(10))
                 setOnClickListener { animatePlanSelection(i) }
             }
             planCardViews.add(card)
-            card.addView(text(p.title, 14f, "#B9C4D7", true).apply { gravity = Gravity.CENTER })
+            card.addView(text(p.title, 14f, "#CBD5E1", true).apply { gravity = Gravity.CENTER })
             if (p.oldPrice != null) {
-                card.addView(text(p.oldPrice, 12f, "#7E8DA8").apply {
+                card.addView(text(p.oldPrice, 11.5f, "#7E8DA8").apply {
                     paintFlags = paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
                     gravity = Gravity.CENTER
-                }, lp(4))
+                }, lp(2))
             }
-            card.addView(text(p.price, 19f, "#F0F6FF", true).apply { gravity = Gravity.CENTER }, lp(if (p.oldPrice == null) 6 else 0))
+            card.addView(text(p.price, 18.5f, "#F0F6FF", true).apply { gravity = Gravity.CENTER }, lp(if (p.oldPrice == null) 4 else 1))
             if (p.badge != null) {
-                card.addView(text(p.badge, 11.5f, "#FFFFFF", true).apply {
+                card.addView(text(p.badge, 11f, "#FFFFFF", true).apply {
                     background = GradientDrawable(
                         GradientDrawable.Orientation.LEFT_RIGHT,
-                        intArrayOf(Color.parseColor("#A855F7"), Color.parseColor("#EC4899"))
-                    ).apply { cornerRadius = dp(6).toFloat() }
+                        intArrayOf(Color.parseColor("#9B51E0"), Color.parseColor("#EC4899"))
+                    ).apply { cornerRadius = dp(999).toFloat() }
                     setPadding(dp(8), dp(2), dp(8), dp(2))
-                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(5) })
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
             }
-            val params = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            // Fixed identical height (120 dp) for all 4 tariff cards in 2x2 grid
+            val params = LinearLayout.LayoutParams(0, dp(120), 1f).apply {
                 if (i % 2 == 0) marginEnd = dp(4) else marginStart = dp(4)
             }
             rowLayout!!.addView(card, params)
@@ -356,10 +383,10 @@ class ProfileScreen(
         if (newIdx == selectedPlan || newIdx !in planCardBgs.indices) return
         val oldIdx = selectedPlan
         selectedPlan = newIdx
-        val bgOff = Color.parseColor("#121829")
-        val bgOn = Color.parseColor("#1A2440")
-        val strokeOff = Color.parseColor("#232E4A")
-        val strokeOn = Color.parseColor("#38BDF8")
+        val bgOff = Color.parseColor("#141A2B")
+        val bgOn = Color.parseColor("#1A2642")
+        val strokeOff = Color.parseColor("#263252")
+        val strokeOn = Color.parseColor("#22D3EE")
         val eval = android.animation.ArgbEvaluator()
 
         val anim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
@@ -504,17 +531,17 @@ class ProfileScreen(
         }
         val plan = plans[selectedPlan].key
         val before = getProfile()
-        val url = "https://t.me/$TELEGRAM_BOT_USERNAME?startapp=pay_${s.userId}_$plan"
+        val url = "${MINIAPP_URL}?startapp=pay_${s.userId}_$plan"
         try {
             activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-            payStatus.setTextColor(Color.parseColor("#9AA5B8"))
-            payStatus.text = "Открыт Telegram Mini App (@$TELEGRAM_BOT_USERNAME). Статус обновится автоматически."
+            payStatus.setTextColor(Color.parseColor("#94A3B8"))
+            payStatus.text = "Открыта страница оплаты Mini App. Статус обновится автоматически."
             pollBaseExpiry = if (before.isActive()) before.expiresAt else 0L
             pollBaseTier = before.effectiveTier()
             startPolling()
         } catch (_: Exception) {
-            payStatus.setTextColor(Color.parseColor("#E17878"))
-            payStatus.text = "Не удалось открыть Telegram. Установите Telegram или откройте @$TELEGRAM_BOT_USERNAME."
+            payStatus.setTextColor(Color.parseColor("#F87171"))
+            payStatus.text = "Не удалось открыть ссылку оплаты."
         }
     }
 
@@ -590,18 +617,18 @@ class ProfileScreen(
     private fun buildAdminPanel(): LinearLayout {
         val box = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(Color.parseColor("#161E33"), 12, Color.parseColor("#EC4899"))
+            background = rounded(Color.parseColor("#141A2B"), 14, Color.parseColor("#9B51E0"))
             setPadding(dp(14), dp(12), dp(14), dp(14))
         }
         box.addView(text("👑 Админ-панель: Выдача подписки", 15f, "#F0F6FF", true))
         val emailEdit = EditText(activity).apply {
             hint = "Email пользователя"
-            setHintTextColor(Color.parseColor("#78808E"))
-            setTextColor(Color.parseColor("#F0F4FA"))
+            setHintTextColor(Color.parseColor("#7886A0"))
+            setTextColor(Color.parseColor("#F0F6FF"))
             textSize = 14f
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
-            background = rounded(Color.parseColor("#0B0F19"), 8, Color.parseColor("#232E4A"))
+            background = rounded(Color.parseColor("#0F1422"), 12, Color.parseColor("#263252"))
             setPadding(dp(10), dp(8), dp(10), dp(8))
         }
         box.addView(emailEdit, lp(10))
@@ -613,18 +640,19 @@ class ProfileScreen(
         fun paintChips() {
             for ((i, c) in adminChips.withIndex()) {
                 val sel = i == adminDaysIdx
-                c.background = rounded(Color.parseColor(if (sel) "#2A1B4D" else "#121829"), 8, Color.parseColor(if (sel) "#A855F7" else "#232E4A"))
+                c.background = rounded(Color.parseColor(if (sel) "#2A1B4D" else "#0F1422"), 999, Color.parseColor(if (sel) "#9B51E0" else "#263252"))
                 c.setTextColor(Color.parseColor(if (sel) "#F5E9FF" else "#B9C4D7"))
             }
         }
         for ((i, l) in labels.withIndex()) {
-            val c = text(l, 11.5f, "#B9C4D7").apply {
+            val c = text(l, 11f, "#B9C4D7", true).apply {
                 gravity = Gravity.CENTER
-                setPadding(dp(4), dp(8), dp(4), dp(8))
+                isSingleLine = true
+                setPadding(dp(3), dp(8), dp(3), dp(8))
                 setOnClickListener { adminDaysIdx = i; paintChips() }
             }
             adminChips.add(c)
-            chipsRow.addView(c, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            chipsRow.addView(c, LinearLayout.LayoutParams(0, dp(34), 1f).apply {
                 if (i > 0) marginStart = dp(4)
             })
         }

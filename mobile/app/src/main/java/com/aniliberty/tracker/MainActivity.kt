@@ -49,6 +49,7 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
@@ -109,6 +110,8 @@ class MainActivity : Activity() {
     private lateinit var countBadge: TextView
     private lateinit var updateBtn: TextView
     private lateinit var cloudBtn: TextView
+    private lateinit var friendsBtn: TextView
+    private lateinit var importExportBtn: TextView
     private lateinit var syncNowBtn: TextView
     private lateinit var cloudStatusText: TextView
     private lateinit var searchInput: EditText
@@ -175,6 +178,8 @@ class MainActivity : Activity() {
     private lateinit var watchedAdapter: WatchedAdapter
     private var userProfile: UserProfile = UserProfile()
     private lateinit var profileScreen: ProfileScreen
+    private lateinit var friendsScreen: FriendsScreen
+    private var pendingFriendRequests: Int = 0
     private lateinit var headerAvatarView: ImageView
     private lateinit var detailMarkEpsBtn: TextView
 
@@ -184,8 +189,8 @@ class MainActivity : Activity() {
         private const val REQ_EXPORT_JSON = 1003
         private const val REQ_IMPORT_JSON = 1004
         private const val REQ_PICK_AVATAR = 1005
-        private const val APP_VERSION = "v1.7.13"
-        private const val APP_VERSION_NUM = "1.7.13"
+        private const val APP_VERSION = "v1.8.0"
+        private const val APP_VERSION_NUM = "1.8.0"
         private const val GITHUB_OWNER = "Lainy1"
         private const val GITHUB_REPO = "lainy-anime-tracker"
         private const val PLAYER_VAST_TAG_URL = "https://lainy1.github.io/lainy-anime-tracker/vast.xml"
@@ -214,6 +219,8 @@ class MainActivity : Activity() {
         if (session != null) {
             runAutoSyncCycle(silent = true)
             profileScreen.refresh(manual = false)
+            friendsScreen.refreshSilentBackground()
+            pushPublicStatusAsync(null)
         }
         startOngoingCheck()
         checkGithubUpdates()
@@ -305,6 +312,7 @@ class MainActivity : Activity() {
     private fun handleBackPress() {
         when {
             customVideoView != null -> hideCustomVideoView()
+            ::friendsScreen.isInitialized && friendsScreen.isShown -> friendsScreen.close()
             ::profileScreen.isInitialized && profileScreen.isShown -> profileScreen.close()
             detailView.visibility == View.VISIBLE -> closeDetail()
             else -> @Suppress("DEPRECATION") super.onBackPressed()
@@ -388,7 +396,7 @@ class MainActivity : Activity() {
 
     private fun buildUi() {
         rootContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0F19"))
+            setBackgroundColor(Color.parseColor("#0B0E17"))
             descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
             setOnApplyWindowInsetsListener { v, insets ->
                 if (customVideoView != null) {
@@ -449,7 +457,7 @@ class MainActivity : Activity() {
 
         headerAvatarView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = roundedBg(Color.parseColor("#161E33"), 14, Color.parseColor("#38BDF8"))
+            background = roundedBg(Color.parseColor("#141A2B"), 14, Color.parseColor("#9B51E0"))
             circleOutline(this)
             layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(8) }
             visibility = View.GONE
@@ -458,10 +466,11 @@ class MainActivity : Activity() {
 
         countBadge = TextView(this).apply {
             text = "✦ Всего: 0"
-            textSize = 12f
-            setTextColor(Color.parseColor("#38BDF8"))
-            background = roundedBg(Color.parseColor("#121829"), 8, Color.parseColor("#38BDF8"))
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#22D3EE"))
+            background = roundedBg(Color.parseColor("#141A2B"), 999, Color.parseColor("#22D3EE"))
+            setPadding(dp(11), dp(5), dp(11), dp(5))
         }
 
         topRow.addView(logoView)
@@ -470,7 +479,7 @@ class MainActivity : Activity() {
         topRow.addView(countBadge)
         homeView.addView(topRow)
 
-        // Action buttons row (scrollable horizontally for small screens)
+        // Compact adaptive desktop-style header bar (scrolls cleanly on 360-412dp without clipping)
         val actionsScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
@@ -483,78 +492,66 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        updateBtn = makeChipButton("⬆ Обновить", "#00E5FF", "#0B0D13") {}
+        updateBtn = makeChipButton("⬆ Обновить", "#22D3EE", "#0B0E17") {}
         updateBtn.setTypeface(null, Typeface.BOLD)
         updateBtn.visibility = View.GONE
 
-        cloudBtn = makeChipButton("✨ Войти / Облако", "#1E1638", "#F5C8FF") {
+        cloudBtn = makeChipButton("✨ Войти / Облако", "#1D1433", "#F0DBFF") {
             openProfileOrAuth()
+        }.apply {
+            background = roundedBg(Color.parseColor("#1D1433"), 999, Color.parseColor("#9B51E0"))
+            setTypeface(null, Typeface.BOLD)
         }
-        syncNowBtn = makeChipButton("↻ Синхр.", "#142C3A", "#00E5FF") {
-            runAutoSyncCycle(silent = false)
-        }
-        syncNowBtn.visibility = View.GONE
 
-        val exportBtn = makeChipButton("Сохранить в .txt", "#161B2A", "#DCE6FA") {
-            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TITLE, "anime_list.txt")
-            }
-            startActivityForResult(intent, REQ_EXPORT_TXT)
+        friendsBtn = makeChipButton("👥 Друзья", "#141A2B", "#D7E8FF") {
+            openFriendsOrAuth()
+        }.apply {
+            background = roundedBg(Color.parseColor("#141A2B"), 999, Color.parseColor("#22D3EE"))
+            setTypeface(null, Typeface.BOLD)
         }
-        val importBtn = makeChipButton("Загрузить из .txt", "#161B2A", "#DCE6FA") {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "text/plain"
-            }
-            startActivityForResult(intent, REQ_IMPORT_TXT)
+
+        syncNowBtn = TextView(this).apply {
+            text = "↻"
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#22D3EE"))
+            background = roundedBg(Color.parseColor("#141A2B"), 999, Color.parseColor("#22D3EE"))
+            setOnClickListener { runAutoSyncCycle(silent = false) }
+            visibility = View.GONE
         }
-        val exportJsonBtn = makeChipButton("Бэкап .json", "#161B2A", "#DCE6FA") {
-            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "application/json"
-                putExtra(Intent.EXTRA_TITLE, "lainy_anime_backup_${Storage.todayYmdUtc()}.json")
-            }
-            startActivityForResult(intent, REQ_EXPORT_JSON)
-        }
-        val importJsonBtn = makeChipButton("Восст. .json", "#161B2A", "#DCE6FA") {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "*/*"
-                putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain", "application/octet-stream"))
-            }
-            startActivityForResult(intent, REQ_IMPORT_JSON)
-        }
-        val shikiImportBtn = makeChipButton("🌸 Импорт со Shikimori", "#142C3A", "#00E5FF") {
-            showShikimoriImportDialog()
+
+        importExportBtn = makeChipButton("📦 Импорт / Экспорт ▾", "#141A2B", "#DCE6FA") {
+            showImportExportMenu(importExportBtn)
+        }.apply {
+            background = roundedBg(Color.parseColor("#141A2B"), 999, Color.parseColor("#263252"))
         }
 
         actionsRow.addView(updateBtn, marginEndParams(dp(6)))
         actionsRow.addView(cloudBtn, marginEndParams(dp(6)))
-        actionsRow.addView(syncNowBtn, marginEndParams(dp(6)))
-        actionsRow.addView(exportBtn, marginEndParams(dp(6)))
-        actionsRow.addView(importBtn, marginEndParams(dp(6)))
-        actionsRow.addView(exportJsonBtn, marginEndParams(dp(6)))
-        actionsRow.addView(importJsonBtn, marginEndParams(dp(6)))
-        actionsRow.addView(shikiImportBtn)
+        actionsRow.addView(friendsBtn, marginEndParams(dp(6)))
+        actionsRow.addView(
+            syncNowBtn,
+            LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(6) }
+        )
+        actionsRow.addView(importExportBtn)
         actionsScroll.addView(actionsRow)
         homeView.addView(actionsScroll)
 
         cloudStatusText = TextView(this).apply {
             textSize = 11.5f
-            setTextColor(Color.parseColor("#78E1A5"))
+            setTextColor(Color.parseColor("#4ADE80"))
             visibility = View.GONE
-            setPadding(0, dp(4), 0, 0)
+            setPadding(dp(2), dp(5), 0, 0)
         }
         homeView.addView(cloudStatusText)
 
-        // Search Bar (in static header outside dynamic list views)
+        // Search Bar (pill-shaped desktop style)
         val searchBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(Color.parseColor("#1C202A"), 8, Color.parseColor("#384154"))
-            setPadding(dp(12), dp(4), dp(8), dp(4))
+            background = roundedBg(Color.parseColor("#141A2B"), 999, Color.parseColor("#263252"))
+            setPadding(dp(14), dp(4), dp(10), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -801,9 +798,27 @@ class MainActivity : Activity() {
             }
         )
 
+        // --- FRIENDS SCREEN ---
+        friendsScreen = FriendsScreen(
+            activity = this,
+            pool = bgPool,
+            getSession = { session },
+            setSession = { s ->
+                session = s
+                FirebaseClient.saveSession(this, s)
+            },
+            onAddPlanned = { item -> addFriendAnimeToPlanned(item) },
+            onPendingCountChanged = { cnt ->
+                pendingFriendRequests = cnt
+                updateCloudHeader()
+            },
+            onClose = {}
+        )
+
         rootContainer.addView(homeView)
         rootContainer.addView(detailView)
         rootContainer.addView(profileScreen.root)
+        rootContainer.addView(friendsScreen.root)
         setContentView(rootContainer)
     }
 
@@ -813,6 +828,105 @@ class MainActivity : Activity() {
             profileScreen.refresh(manual = false)
         } else {
             showAuthDialog()
+        }
+    }
+
+    private fun openFriendsOrAuth() {
+        if (session != null) {
+            friendsScreen.show()
+        } else {
+            showAuthDialog()
+        }
+    }
+
+    private fun showImportExportMenu(anchor: View) {
+        val menu = PopupMenu(this, anchor)
+        menu.menu.add(0, 1, 0, "🌸 Импорт со Shikimori")
+        menu.menu.add(0, 2, 1, "💾 Полный бэкап (.json)")
+        menu.menu.add(0, 3, 2, "📂 Восстановить из .json")
+        menu.menu.add(0, 4, 3, "Сохранить в .txt")
+        menu.menu.add(0, 5, 4, "Загрузить из .txt")
+        menu.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> showShikimoriImportDialog()
+                2 -> {
+                    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "application/json"
+                        putExtra(Intent.EXTRA_TITLE, "lainy_anime_backup_${Storage.todayYmdUtc()}.json")
+                    }
+                    startActivityForResult(intent, REQ_EXPORT_JSON)
+                }
+                3 -> {
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain", "application/octet-stream"))
+                    }
+                    startActivityForResult(intent, REQ_IMPORT_JSON)
+                }
+                4 -> {
+                    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TITLE, "anime_list.txt")
+                    }
+                    startActivityForResult(intent, REQ_EXPORT_TXT)
+                }
+                5 -> {
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "text/plain"
+                    }
+                    startActivityForResult(intent, REQ_IMPORT_TXT)
+                }
+            }
+            true
+        }
+        menu.show()
+    }
+
+    private fun addFriendAnimeToPlanned(item: FriendWatchingItem) {
+        val key = Storage.normalizeTitleKey(item.title)
+        if (watched.any {
+                (item.shikimoriId > 0L && it.shikimoriId == item.shikimoriId) ||
+                    Storage.normalizeTitleKey(it.title) == key
+            }
+        ) {
+            showToast("«${item.title}» уже есть в вашем списке")
+            return
+        }
+        val src = if (item.source.equals("Shikimori", ignoreCase = true)) AnimeSource.Shikimori else AnimeSource.AniLiberty
+        watched.add(
+            WatchedEntry(
+                id = item.animeId,
+                source = src,
+                title = item.title,
+                episodesTotal = item.episodesTotal.takeIf { it > 0 },
+                totalEpisodes = item.episodesTotal,
+                posterUrl = item.posterUrl.ifBlank { null },
+                thumbUrl = item.posterUrl.ifBlank { null },
+                shikimoriId = item.shikimoriId.takeIf { it > 0L },
+                status = STATUS_PLANNED
+            )
+        )
+        persistAndSync()
+        refreshWatchedUi()
+        showToast("Добавлено в «В планах»: ${item.title}")
+    }
+
+    private fun pushPublicStatusAsync(explicitCurrent: CurrentWatchingInfo?) {
+        val s = session ?: return
+        val pr = userProfile
+        val snap = watched.toList()
+        bgPool.execute {
+            val res = FirebaseClient.pushPublicStatus(s, pr, snap, explicitCurrent)
+            if (res is ApiResult.Ok) {
+                mainHandler.post {
+                    session = res.value
+                    FirebaseClient.saveSession(this, res.value)
+                }
+            }
         }
     }
 
@@ -1421,6 +1535,19 @@ class MainActivity : Activity() {
         val eng = release.englishTitle?.takeIf { it.isNotBlank() && it != release.displayTitle() }
         detailEngTitle.text = eng ?: ""
         detailEngTitle.visibility = if (eng != null) View.VISIBLE else View.GONE
+
+        pushPublicStatusAsync(
+            CurrentWatchingInfo(
+                title = release.displayTitle(),
+                episode = pendingResumeEpisode ?: 1,
+                episodesTotal = release.episodesTotal ?: 0,
+                posterUrl = release.posterUrl ?: release.thumbUrl ?: "",
+                updatedAt = nowUnix(),
+                shikimoriId = release.effectiveShikimoriId() ?: 0L,
+                animeId = release.id,
+                source = release.source.jsonValue
+            )
+        )
 
         ImageLoader.loadInto(
             this,
@@ -3712,22 +3839,22 @@ class MainActivity : Activity() {
             val active = activeTab == tab
             val isAccentTab = tab == HomeTab.Stats || tab == HomeTab.Calendar
             val bg = if (active) {
-                if (isAccentTab) "#2A163E" else "#142C3A"
-            } else "#161B2A"
+                if (isAccentTab) "#26153D" else "#10283B"
+            } else "#141A2B"
             val stroke = if (active) {
-                if (isAccentTab) "#D500F9" else "#00E5FF"
-            } else "#303A54"
+                if (isAccentTab) "#9B51E0" else "#22D3EE"
+            } else "#263252"
             val fg = if (active) {
-                if (isAccentTab) "#F5CDFF" else "#A0F8FF"
-            } else "#AFBCD4"
+                if (isAccentTab) "#F3DCFF" else "#A5F3FC"
+            } else "#9EB0CE"
 
             val tv = TextView(this).apply {
                 text = label
                 textSize = 12f
                 setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
                 setTextColor(Color.parseColor(fg))
-                background = roundedBg(Color.parseColor(bg), 7, Color.parseColor(stroke))
-                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = roundedBg(Color.parseColor(bg), 999, Color.parseColor(stroke))
+                setPadding(dp(12), dp(6), dp(12), dp(6))
                 setOnClickListener {
                     if (activeTab != tab) {
                         activeTab = tab
@@ -4241,31 +4368,40 @@ class MainActivity : Activity() {
     private fun pushCloudSnapshotAsync() {
         val activeSession = session ?: return
         val snapshot = watched.toList()
+        val profSnap = userProfile
         val pushTs = maxOf(localUpdatedAt, nowUnix())
         cloudBusy = true
         cloudStatusText.visibility = View.VISIBLE
-        cloudStatusText.setTextColor(Color.parseColor("#A0B9E6"))
+        cloudStatusText.setTextColor(Color.parseColor("#94A3B8"))
         cloudStatusText.text = "Сохранение в облако..."
 
         bgPool.execute {
             val res = FirebaseClient.pushCloudWatched(activeSession, snapshot, pushTs)
+            val finalRes = when (res) {
+                is ApiResult.Ok -> {
+                    val pub = FirebaseClient.pushPublicStatus(res.value.first, profSnap, snapshot, null)
+                    val s2 = if (pub is ApiResult.Ok) pub.value else res.value.first
+                    ApiResult.Ok(s2 to res.value.second)
+                }
+                is ApiResult.Err -> res
+            }
             mainHandler.post {
                 cloudBusy = false
-                when (res) {
+                when (finalRes) {
                     is ApiResult.Ok -> {
-                        val (newSess, pushedAt) = res.value
+                        val (newSess, pushedAt) = finalRes.value
                         session = newSess
                         FirebaseClient.saveSession(this, newSess)
                         if (pushedAt >= localUpdatedAt) {
                             isDirty = false
                         }
                         Storage.saveSyncMeta(this, localUpdatedAt, nowUnix())
-                        cloudStatusText.setTextColor(Color.parseColor("#00E5FF"))
-                        cloudStatusText.text = "Автосинхронизация • ${currentHhMm()}"
+                        cloudStatusText.setTextColor(Color.parseColor("#4ADE80"))
+                        cloudStatusText.text = "● Автосинхронизация • ${currentHhMm()}"
                     }
                     is ApiResult.Err -> {
-                        cloudStatusText.setTextColor(Color.parseColor("#E17878"))
-                        cloudStatusText.text = "Офлайн (${res.message})"
+                        cloudStatusText.setTextColor(Color.parseColor("#F87171"))
+                        cloudStatusText.text = "Офлайн (${finalRes.message})"
                     }
                 }
             }
@@ -4462,18 +4598,28 @@ class MainActivity : Activity() {
         if (s != null) {
             val nick = userProfile.nickname.trim().ifEmpty { s.email }
             val badge = when (userProfile.effectiveTier()) {
-                "premium" -> " ✦"
-                "special" -> " 👑"
+                "premium", "special" -> " 👑"
                 else -> ""
             }
             cloudBtn.text = "👤 $nick$badge"
             cloudBtn.background = roundedBg(
-                Color.parseColor("#121829"),
-                8,
-                Color.parseColor(if (userProfile.isActive()) "#A855F7" else "#38BDF8")
+                Color.parseColor("#141A2B"),
+                999,
+                Color.parseColor("#9B51E0")
             )
-            cloudBtn.setTextColor(Color.parseColor("#E6F2FF"))
+            cloudBtn.setTextColor(Color.parseColor("#F0F6FF"))
             syncNowBtn.visibility = View.VISIBLE
+
+            if (pendingFriendRequests > 0) {
+                friendsBtn.text = "👥 Друзья ($pendingFriendRequests)"
+                friendsBtn.background = roundedBg(Color.parseColor("#141A2B"), 999, Color.parseColor("#4ADE80"))
+                friendsBtn.setTextColor(Color.parseColor("#4ADE80"))
+            } else {
+                friendsBtn.text = "👥 Друзья"
+                friendsBtn.background = roundedBg(Color.parseColor("#141A2B"), 999, Color.parseColor("#22D3EE"))
+                friendsBtn.setTextColor(Color.parseColor("#D7E8FF"))
+            }
+
             val bmp = ProfileStore.decodeAvatar(userProfile.avatarB64)
             if (bmp != null) {
                 headerAvatarView.setImageBitmap(bmp)
@@ -4484,8 +4630,11 @@ class MainActivity : Activity() {
             }
         } else {
             cloudBtn.text = "✨ Войти / Облако"
-            cloudBtn.background = roundedBg(Color.parseColor("#1E1638"), 8, Color.parseColor("#A855F7"))
-            cloudBtn.setTextColor(Color.parseColor("#F5C8FF"))
+            cloudBtn.background = roundedBg(Color.parseColor("#1D1433"), 999, Color.parseColor("#9B51E0"))
+            cloudBtn.setTextColor(Color.parseColor("#F0DBFF"))
+            friendsBtn.text = "👥 Друзья"
+            friendsBtn.background = roundedBg(Color.parseColor("#141A2B"), 999, Color.parseColor("#263252"))
+            friendsBtn.setTextColor(Color.parseColor("#9EB0CE"))
             syncNowBtn.visibility = View.GONE
             cloudStatusText.visibility = View.GONE
             headerAvatarView.visibility = View.GONE
@@ -4732,10 +4881,10 @@ class MainActivity : Activity() {
     private fun makeChipButton(label: String, bgHex: String, fgHex: String, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
-            textSize = 12.5f
+            textSize = 12f
             setTextColor(Color.parseColor(fgHex))
-            background = roundedBg(Color.parseColor(bgHex), 6)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = roundedBg(Color.parseColor(bgHex), 999, Color.parseColor("#263252"))
+            setPadding(dp(11), dp(6), dp(11), dp(6))
             setOnClickListener { onClick() }
         }
     }
@@ -4857,10 +5006,56 @@ class MainActivity : Activity() {
         override fun getItem(position: Int): WatchedRow = flatRows[position]
         override fun getItemId(position: Int): Long = position.toLong()
 
+        private fun clipPoster(v: View, radiusDp: Int) {
+            v.outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(radiusDp).toFloat())
+                }
+            }
+            v.clipToOutline = true
+        }
+
+        private fun incrementEpisode(origIdx: Int) {
+            if (origIdx !in watched.indices) return
+            val cur = watched[origIdx]
+            val tot = cur.effectiveTotalEpisodes()
+            val nextEp = if (tot > 0) (cur.currentEpisode + 1).coerceAtMost(tot) else cur.currentEpisode + 1
+            val nextWatchedEps = (cur.watchedEpisodes + nextEp).distinct().sorted()
+            val finished = tot > 0 && nextEp >= tot
+            val updated = cur.copy(
+                currentEpisode = nextEp,
+                status = if (finished) STATUS_WATCHED else STATUS_WATCHING,
+                hasNewEpisode = false,
+                watchedEpisodes = nextWatchedEps
+            )
+            watched[origIdx] = updated
+            persistAndSync()
+            refreshWatchedUi()
+            pushPublicStatusAsync(
+                CurrentWatchingInfo(
+                    title = updated.title,
+                    episode = nextEp,
+                    episodesTotal = tot,
+                    posterUrl = updated.posterUrl ?: updated.thumbUrl ?: "",
+                    updatedAt = nowUnix(),
+                    shikimoriId = updated.shikimoriId ?: 0L,
+                    animeId = updated.id,
+                    source = updated.source.jsonValue
+                )
+            )
+            if (finished) {
+                showToast("Сезон завершён! Перенесено в «Просмотрено»")
+            }
+        }
+
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
             val rowContainer: LinearLayout
+            val posterIv: ImageView
             val titleTv: TextView
             val badgesRow: LinearLayout
+            val progTrack: FrameLayout
+            val progFill: View
+            val plusOneBtn: TextView
             val delBtn: TextView
 
             if (convertView == null) {
@@ -4869,6 +5064,14 @@ class MainActivity : Activity() {
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(10), dp(9), dp(10), dp(9))
                 }
+                posterIv = ImageView(this@MainActivity).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = roundedBg(Color.parseColor("#1D2640"), 8)
+                    clipPoster(this, 8)
+                    layoutParams = LinearLayout.LayoutParams(dp(42), dp(60)).apply {
+                        marginEnd = dp(10)
+                    }
+                }
                 val leftCol = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -4876,8 +5079,7 @@ class MainActivity : Activity() {
                     }
                 }
                 titleTv = TextView(this@MainActivity).apply {
-                    maxLines = 1
-                    isSingleLine = true
+                    maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
                 }
                 badgesRow = LinearLayout(this@MainActivity).apply {
@@ -4889,14 +5091,46 @@ class MainActivity : Activity() {
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply { topMargin = dp(4) }
                 }
+                progTrack = FrameLayout(this@MainActivity).apply {
+                    background = roundedBg(Color.parseColor("#1E293B"), 999)
+                    visibility = View.GONE
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        dp(4)
+                    ).apply { topMargin = dp(5) }
+                }
+                progFill = View(this@MainActivity).apply {
+                    background = roundedBg(Color.parseColor("#22D3EE"), 999)
+                    layoutParams = FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT)
+                }
+                progTrack.addView(progFill)
                 leftCol.addView(titleTv)
                 leftCol.addView(badgesRow)
+                leftCol.addView(progTrack)
 
-                delBtn = TextView(this@MainActivity).apply {
-                    text = "Удалить"
+                val rightActions = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                plusOneBtn = TextView(this@MainActivity).apply {
+                    text = "+1"
                     textSize = 12f
-                    setTextColor(Color.parseColor("#E17878"))
-                    background = roundedBg(Color.parseColor("#301E22"), 5)
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#0B0E17"))
+                    background = roundedBg(Color.parseColor("#22D3EE"), 999)
+                    setPadding(dp(10), dp(5), dp(10), dp(5))
+                    visibility = View.GONE
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(6) }
+                }
+                delBtn = TextView(this@MainActivity).apply {
+                    text = "✕"
+                    textSize = 12.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#F87171"))
+                    background = roundedBg(Color.parseColor("#2D1824"), 999, Color.parseColor("#5C2D3A"))
                     setPadding(dp(9), dp(5), dp(9), dp(5))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -4904,84 +5138,123 @@ class MainActivity : Activity() {
                         0f
                     )
                 }
+                rightActions.addView(plusOneBtn)
+                rightActions.addView(delBtn)
+
+                rowContainer.addView(posterIv)
                 rowContainer.addView(leftCol)
-                rowContainer.addView(delBtn)
-                rowContainer.tag = arrayOf(titleTv, badgesRow, delBtn)
+                rowContainer.addView(rightActions)
+                rowContainer.tag = arrayOf(posterIv, titleTv, badgesRow, progTrack, progFill, plusOneBtn, delBtn)
             } else {
                 rowContainer = convertView as LinearLayout
                 val h = rowContainer.tag as Array<*>
-                titleTv = h[0] as TextView
-                badgesRow = h[1] as LinearLayout
-                delBtn = h[2] as TextView
+                posterIv = h[0] as ImageView
+                titleTv = h[1] as TextView
+                badgesRow = h[2] as LinearLayout
+                progTrack = h[3] as FrameLayout
+                progFill = h[4] as View
+                plusOneBtn = h[5] as TextView
+                delBtn = h[6] as TextView
             }
 
-            fun bindEntryBadges(entry: WatchedEntry) {
+            fun bindEntryMeta(entry: WatchedEntry, origIdx: Int) {
+                posterIv.visibility = View.VISIBLE
+                ImageLoader.loadInto(
+                    context = this@MainActivity,
+                    url = entry.posterUrl ?: entry.thumbUrl,
+                    imageView = posterIv,
+                    maxWidthPx = 180,
+                    shikimoriId = entry.shikimoriId,
+                    isThumb = true,
+                    title = entry.title
+                )
+                posterIv.setOnClickListener { openDetail(entry.toAnimeRelease()) }
+
                 badgesRow.removeAllViews()
                 val normSt = normalizeStatus(entry.status)
+                val tot = entry.effectiveTotalEpisodes()
                 if (entry.hasNewEpisode) {
                     badgesRow.addView(TextView(this@MainActivity).apply {
                         text = "Новая серия!"
-                        textSize = 10.5f
+                        textSize = 10f
                         setTypeface(null, Typeface.BOLD)
-                        setTextColor(Color.parseColor("#00E5FF"))
-                        background = roundedBg(Color.parseColor("#38102E"), 4, Color.parseColor("#00E5FF"))
-                        setPadding(dp(6), dp(2), dp(6), dp(2))
+                        setTextColor(Color.parseColor("#22D3EE"))
+                        background = roundedBg(Color.parseColor("#10283B"), 999, Color.parseColor("#22D3EE"))
+                        setPadding(dp(7), dp(2), dp(7), dp(2))
                     }, marginEndParams(dp(5)))
                 }
                 if (normSt == STATUS_WATCHING) {
-                    val tot = entry.effectiveTotalEpisodes()
                     if (entry.currentEpisode > 0 || tot > 0) {
                         val epText = if (tot > 0) "Серия ${entry.currentEpisode} / $tot" else "Серия ${entry.currentEpisode}"
                         badgesRow.addView(TextView(this@MainActivity).apply {
                             text = epText
                             textSize = 10.5f
-                            setTextColor(Color.parseColor("#AFD7FF"))
-                            background = roundedBg(Color.parseColor("#182234"), 4, Color.parseColor("#30486E"))
-                            setPadding(dp(6), dp(2), dp(6), dp(2))
+                            setTextColor(Color.parseColor("#A5F3FC"))
+                            background = roundedBg(Color.parseColor("#102436"), 999, Color.parseColor("#22D3EE"))
+                            setPadding(dp(7), dp(2), dp(7), dp(2))
                         }, marginEndParams(dp(5)))
                     }
+                    plusOneBtn.visibility = View.VISIBLE
+                    plusOneBtn.setOnClickListener { incrementEpisode(origIdx) }
+                } else {
+                    plusOneBtn.visibility = View.GONE
                 }
                 if (entry.rating in 1..10) {
                     badgesRow.addView(TextView(this@MainActivity).apply {
                         text = "★ ${entry.rating}"
                         textSize = 10.5f
                         setTypeface(null, Typeface.BOLD)
-                        setTextColor(Color.parseColor("#FFD750"))
-                        background = roundedBg(Color.parseColor("#2E2814"), 4)
-                        setPadding(dp(6), dp(2), dp(6), dp(2))
+                        setTextColor(Color.parseColor("#FACC15"))
+                        background = roundedBg(Color.parseColor("#2E2610"), 999)
+                        setPadding(dp(7), dp(2), dp(7), dp(2))
                     }, marginEndParams(dp(5)))
                 }
                 if (activeTab == HomeTab.All) {
                     val (bgHex, fgHex) = when (normSt) {
-                        STATUS_WATCHING -> "#102E3A" to "#00E5FF"
-                        STATUS_PLANNED -> "#2A1840" to "#DCA0FF"
-                        STATUS_DROPPED -> "#381A20" to "#EB8282"
-                        else -> "#162E22" to "#78E1A5"
+                        STATUS_WATCHING -> "#10283B" to "#22D3EE"
+                        STATUS_PLANNED -> "#26153D" to "#D8B4FE"
+                        STATUS_DROPPED -> "#381A24" to "#F87171"
+                        else -> "#122E22" to "#4ADE80"
                     }
                     badgesRow.addView(TextView(this@MainActivity).apply {
                         text = statusLabel(normSt)
-                        textSize = 10.5f
+                        textSize = 10f
                         setTextColor(Color.parseColor(fgHex))
-                        background = roundedBg(Color.parseColor(bgHex), 4)
-                        setPadding(dp(6), dp(2), dp(6), dp(2))
+                        background = roundedBg(Color.parseColor(bgHex), 999)
+                        setPadding(dp(7), dp(2), dp(7), dp(2))
                     }, marginEndParams(dp(5)))
                 }
                 badgesRow.visibility = if (badgesRow.childCount > 0) View.VISIBLE else View.GONE
+
+                // Progress bar for episodes
+                if (tot > 0 && (normSt == STATUS_WATCHING || entry.currentEpisode > 0)) {
+                    val frac = (entry.currentEpisode.toFloat() / tot.toFloat()).coerceIn(0f, 1f)
+                    progTrack.visibility = View.VISIBLE
+                    progTrack.post {
+                        val w = (progTrack.width * frac).toInt().coerceAtLeast(if (frac > 0f) dp(4) else 0)
+                        val lp = progFill.layoutParams
+                        if (lp.width != w) {
+                            lp.width = w
+                            progFill.layoutParams = lp
+                        }
+                    }
+                } else {
+                    progTrack.visibility = View.GONE
+                }
             }
 
             when (val item = getItem(position)) {
                 is WatchedRow.Single -> {
-                    val bgHex = if (item.groupIdx % 2 == 0) "#1A1E27" else "#161A22"
-                    rowContainer.background = roundedBg(Color.parseColor(bgHex), 6)
+                    rowContainer.background = roundedBg(Color.parseColor("#141A2B"), 14, Color.parseColor("#263252"))
                     (rowContainer.layoutParams as? ViewGroup.MarginLayoutParams)?.leftMargin = 0
                     rowContainer.setPadding(dp(10), dp(9), dp(10), dp(9))
 
                     titleTv.text = "${item.groupIdx + 1}. ${item.entry.title}"
                     titleTv.textSize = 14.5f
-                    titleTv.setTypeface(null, Typeface.NORMAL)
-                    titleTv.setTextColor(Color.parseColor("#E6EBF5"))
+                    titleTv.setTypeface(null, Typeface.BOLD)
+                    titleTv.setTextColor(Color.parseColor("#F0F6FF"))
                     titleTv.setOnClickListener { openDetail(item.entry.toAnimeRelease()) }
-                    bindEntryBadges(item.entry)
+                    bindEntryMeta(item.entry, item.origIdx)
 
                     delBtn.setOnClickListener {
                         watched.removeAt(item.origIdx)
@@ -4990,16 +5263,18 @@ class MainActivity : Activity() {
                     }
                 }
                 is WatchedRow.Folder -> {
-                    val bgHex = if (item.groupIdx % 2 == 0) "#1A1E27" else "#161A22"
-                    rowContainer.background = roundedBg(Color.parseColor(bgHex), 6)
-                    rowContainer.setPadding(dp(10), dp(9), dp(10), dp(9))
+                    rowContainer.background = roundedBg(Color.parseColor("#141A2B"), 14, Color.parseColor("#9B51E0"))
+                    rowContainer.setPadding(dp(12), dp(10), dp(10), dp(10))
+                    posterIv.visibility = View.GONE
                     badgesRow.visibility = View.GONE
+                    progTrack.visibility = View.GONE
+                    plusOneBtn.visibility = View.GONE
 
                     val arrow = if (item.isOpen) "▼" else "▶"
                     titleTv.text = "${item.groupIdx + 1}. $arrow ${item.group.title} (${item.group.items.size})"
                     titleTv.textSize = 14.5f
                     titleTv.setTypeface(null, Typeface.BOLD)
-                    titleTv.setTextColor(Color.parseColor("#ECF0FA"))
+                    titleTv.setTextColor(Color.parseColor("#F0F6FF"))
                     titleTv.setOnClickListener {
                         if (!openFolders.remove(item.group.key)) {
                             openFolders.add(item.group.key)
@@ -5017,15 +5292,15 @@ class MainActivity : Activity() {
                     }
                 }
                 is WatchedRow.Child -> {
-                    rowContainer.background = roundedBg(Color.parseColor("#141820"), 6, Color.parseColor("#262D3A"))
-                    rowContainer.setPadding(dp(22), dp(8), dp(10), dp(8))
+                    rowContainer.background = roundedBg(Color.parseColor("#0F1422"), 12, Color.parseColor("#263252"))
+                    rowContainer.setPadding(dp(18), dp(8), dp(10), dp(8))
 
                     titleTv.text = "• ${item.entry.title}"
                     titleTv.textSize = 13.5f
-                    titleTv.setTypeface(null, Typeface.NORMAL)
-                    titleTv.setTextColor(Color.parseColor("#D2DAE8"))
+                    titleTv.setTypeface(null, Typeface.BOLD)
+                    titleTv.setTextColor(Color.parseColor("#DCE6FA"))
                     titleTv.setOnClickListener { openDetail(item.entry.toAnimeRelease()) }
-                    bindEntryBadges(item.entry)
+                    bindEntryMeta(item.entry, item.origIdx)
 
                     delBtn.setOnClickListener {
                         watched.removeAt(item.origIdx)
