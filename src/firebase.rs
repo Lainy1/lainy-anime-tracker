@@ -9,7 +9,8 @@ use crate::firebase_config::FirebaseConfig;
 use crate::models::WatchedEntry;
 use crate::storage;
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.8.0";
+const USER_AGENT: &str = "LainyAnimeTracker/1.8.1";
+pub const CLOUD_BACKEND_URL: &str = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthSession {
@@ -443,6 +444,151 @@ pub fn push_cloud_watched(
 // ===================== v1.7.0: profile, subscription, admin =====================
 
 pub const ADMIN_EMAIL: &str = "aleksandrlapoha53@gmail.com";
+
+pub fn is_admin_email(email: &str) -> bool {
+    email.trim().eq_ignore_ascii_case(ADMIN_EMAIL)
+}
+
+#[derive(Debug, Clone)]
+pub enum AdminGrantError {
+    TokenExpired(String),
+    Failed(String),
+}
+
+fn extract_cloud_error(body: &str, status: u16) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(msg) = v.get("error").and_then(|x| x.as_str()) {
+            if !msg.trim().is_empty() {
+                return msg.trim().to_string();
+            }
+        }
+    }
+    format!("Сервер вернул ошибку (HTTP {status})")
+}
+
+/// POST ?route=api/2fa/send -> returns verified admin UID
+pub fn send_admin_2fa_code(email: &str, uid: &str, action: &str) -> Result<String, String> {
+    let url = format!("{CLOUD_BACKEND_URL}?route=api/2fa/send");
+    let payload = json!({
+        "email": email.trim().to_lowercase(),
+        "uid": uid.trim(),
+        "action": action,
+    })
+    .to_string();
+    let (status, body) = read_ureq_response(
+        agent()
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&payload),
+    )?;
+    if status >= 400 {
+        return Err(extract_cloud_error(&body, status));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка ответа 2FA: {e}"))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(extract_cloud_error(&body, status));
+    }
+    let resolved_uid = v
+        .get("uid")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(uid)
+        .to_string();
+    Ok(resolved_uid)
+}
+
+/// POST ?route=api/2fa/verify -> returns session_2fa_token
+pub fn verify_admin_2fa_code(uid: &str, email: &str, code: &str) -> Result<String, String> {
+    let url = format!("{CLOUD_BACKEND_URL}?route=api/2fa/verify");
+    let payload = json!({
+        "uid": uid.trim(),
+        "email": email.trim().to_lowercase(),
+        "code": code.trim(),
+    })
+    .to_string();
+    let (status, body) = read_ureq_response(
+        agent()
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&payload),
+    )?;
+    if status >= 400 {
+        return Err(extract_cloud_error(&body, status));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка ответа 2FA: {e}"))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(extract_cloud_error(&body, status));
+    }
+    let token = v
+        .get("token")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Сервер не вернул session_2fa_token".to_string())?
+        .to_string();
+    Ok(token)
+}
+
+/// POST ?route=api/admin/grant -> grant or revoke subscription using session_2fa_token
+pub fn admin_grant_via_cloud(
+    session_2fa_token: &str,
+    target_email: &str,
+    grant: bool,
+    days: u64,
+    permanent: bool,
+) -> Result<String, AdminGrantError> {
+    let url = format!("{CLOUD_BACKEND_URL}?route=api/admin/grant");
+    let clean_email = target_email.trim().to_lowercase();
+    let payload = if grant {
+        json!({
+            "session_2fa_token": session_2fa_token,
+            "email": clean_email,
+            "action": "grant",
+            "tier": "special",
+            "days": days,
+            "permanent": permanent,
+        })
+    } else {
+        json!({
+            "session_2fa_token": session_2fa_token,
+            "email": clean_email,
+            "action": "revoke",
+        })
+    }
+    .to_string();
+
+    let (status, body) = read_ureq_response(
+        agent()
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .set("X-2FA-Token", session_2fa_token)
+            .send_string(&payload),
+    )
+    .map_err(AdminGrantError::Failed)?;
+
+    if status == 401 {
+        return Err(AdminGrantError::TokenExpired(extract_cloud_error(&body, status)));
+    }
+    if status >= 400 {
+        return Err(AdminGrantError::Failed(extract_cloud_error(&body, status)));
+    }
+    let v: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| AdminGrantError::Failed(format!("Ошибка ответа сервера: {e}")))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(AdminGrantError::Failed(extract_cloud_error(&body, status)));
+    }
+    if grant {
+        let label = if permanent {
+            "Навсегда".to_string()
+        } else {
+            format!("{days} дн.")
+        };
+        Ok(format!("Выдан «Специальный» ({label}) для {clean_email}"))
+    } else {
+        Ok(format!("Подписка отозвана у {clean_email}"))
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProfileData {

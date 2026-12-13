@@ -37,14 +37,14 @@
         <div class="hero-logo-wrap">
           <img src="assets/icon.png" alt="Логотип Lainy Anime Tracker" class="hero-logo" width="128" height="128" />
         </div>
-        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.8.0</div>
+        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.8.1</div>
         <h1>Lainy Anime Tracker</h1>
         <p class="hero-subtitle">
           Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с неоновым дизайном, системой друзей, личным профилем, встроенным онлайн-плеером и автосинхронизацией прогресса
         </p>
 
         <div class="download-actions">
-          <a id="btn-win" class="btn btn-primary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v1.8.0" target="_blank" rel="noopener">
+          <a id="btn-win" class="btn btn-primary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v1.8.1" target="_blank" rel="noopener">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path d="M3 5.5L10.5 4.4V11.5H3V5.5ZM11.5 4.2L21 2.8V11.5H11.5V4.2ZM3 12.5H10.5V19.6L3 18.5V12.5ZM11.5 12.5H21V21.2L11.5 19.8V12.5Z"/>
             </svg>
@@ -54,7 +54,7 @@
             </span>
           </a>
 
-          <a id="btn-android" class="btn btn-secondary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v1.8.0" target="_blank" rel="noopener">
+          <a id="btn-android" class="btn btn-secondary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v1.8.1" target="_blank" rel="noopener">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path d="M17.6 9.48L19.44 6.3C19.54 6.12 19.48 5.89 19.3 5.79C19.12 5.69 18.89 5.75 18.79 5.93L16.92 9.16C15.46 8.5 13.79 8.12 12 8.12C10.21 8.12 8.54 8.5 7.08 9.16L5.21 5.93C5.11 5.75 4.88 5.69 4.7 5.79C4.52 5.89 4.46 6.12 4.56 6.3L6.4 9.48C3.3 11.16 1.19 14.3 1 18H23C22.81 14.3 20.7 11.16 17.6 9.48ZM7.5 15C6.81 15 6.25 14.44 6.25 13.75C6.25 13.06 6.81 12.5 7.5 12.5C8.19 12.5 8.75 13.06 8.75 13.75C8.75 14.44 8.19 15 7.5 15ZM16.5 15C15.81 15 15.25 14.44 15.25 13.75C15.25 13.06 15.81 12.5 16.5 12.5C17.19 12.5 17.75 13.06 17.75 13.75C17.75 14.44 17.19 15 16.5 15Z"/>
             </svg>
@@ -112,17 +112,16 @@
 
     <section id="changelog" class="section">
       <div class="container">
-        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.8.0</h2>
+        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.8.1</h2>
         <div class="card changelog-card">
           <div class="changelog-head">
-            <span class="changelog-tag">v1.8.0</span>
-            <span class="changelog-sub">Система друзей со статусом «Смотрит сейчас», полный перенос дизайна на Android и ровные карточки тарифов</span>
+            <span class="changelog-tag">v1.8.1</span>
+            <span class="changelog-sub">Двухфакторная авторизация (2FA) через Telegram для администратора и защищённая серверная выдача подписок</span>
           </div>
           <ul class="changelog-list">
-            <li><strong>Система друзей и статус «Что смотрит друг» (Windows и Android):</strong> поиск друзей по нику или Email, отправка и принятие заявок, бейдж входящих заявок, отображение текущего аниме и серии друга в реальном времени, а также просмотр вкладки «Смотрю» друга с быстрым добавлением в «В планах».</li>
-            <li><strong>Полный перенос дизайна ПК на Android:</strong> единая тёмная неоновая палитра (<code>#0B0E17</code> / <code>#141A2B</code>, обводки <code>#9B51E0</code>, <code>#22D3EE</code>, <code>#4ADE80</code>), компактная шапка с профилем, кнопкой друзей, выпадающим меню <code>Импорт / Экспорт ▾</code>, обновлённые карточки аниме с постерами, прогресс-баром и кнопкой <code>+1</code> серии.</li>
-            <li><strong>Исправлена высота карточек тарифов в Android:</strong> все 4 карточки тарифов (1 мес, 3 мес, 6 мес, 1 год) имеют строго одинаковую высоту и плавную анимацию выбора; кнопка оформления ведёт на Telegram Mini App.</li>
-            <li><strong>Обновлены сборки Windows (<code>.exe</code>) и Android (<code>.apk</code>):</strong> актуальная версия <code>v1.8.0</code> с новой фирменной иконкой-сквирклом.</li>
+            <li><strong>Двухфакторная авторизация (2FA) через Telegram (Windows и Android):</strong> после входа по Email/паролю для аккаунта администратора открывается модальное окно <strong>«Подтверждение входа (2FA)»</strong> с вводом одноразового 6-значного кода из Telegram (действует 3 минуты, до 3 попыток) и сохранением <code>session_2fa_token</code> в памяти текущей сессии.</li>
+            <li><strong>Защищённая выдача и отзыв подписок через Яндекс Облако:</strong> админ-панель в обоих клиентах переведена на серверный маршрут <code>?route=api/admin/grant</code> с обязательной проверкой <code>session_2fa_token</code> и автоматическим повторным запросом 2FA-кода при истечении токена.</li>
+            <li><strong>Обновлены сборки Windows (<code>.exe</code>) и Android (<code>.apk</code>):</strong> актуальная версия <code>v1.8.1</code> с новой фирменной иконкой-сквирклом.</li>
           </ul>
         </div>
       </div>

@@ -30,8 +30,8 @@ use models::{
     RelatedAnime, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const APP_VERSION: &str = "v1.8.0";
-const APP_VERSION_NUM: &str = "1.8.0";
+const APP_VERSION: &str = "v1.8.1";
+const APP_VERSION_NUM: &str = "1.8.1";
 const GITHUB_OWNER: &str = "Lainy1";
 const GITHUB_REPO: &str = "lainy-anime-tracker";
 const TELEGRAM_BOT_USERNAME: &str = "lainy_pay_bot";
@@ -257,7 +257,27 @@ enum ProfileMsg {
     Loaded(Result<(AuthSession, firebase::ProfileData), String>),
     Saved(Result<AuthSession, String>),
     PaymentCreated(Result<(String, String), String>),
-    AdminResult(Result<(AuthSession, String), String>),
+    AdminResult(Result<String, firebase::AdminGrantError>),
+}
+
+struct Pending2FALogin {
+    session: AuthSession,
+    cloud_entries: Option<Vec<WatchedEntry>>,
+    cloud_updated_at: u64,
+    from_startup: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingAdminGrant {
+    target_email: String,
+    grant: bool,
+    days: u64,
+    permanent: bool,
+}
+
+enum TwoFaMsg {
+    CodeSent(Result<String, String>),
+    Verified(Result<String, String>),
 }
 
 enum FriendsMsg {
@@ -420,6 +440,20 @@ struct AniLibertyApp {
     friends_tx: Sender<FriendsMsg>,
     friends_rx: Receiver<FriendsMsg>,
     last_friends_refresh: Instant,
+
+    // v1.8.1: Admin Telegram 2FA (session_2fa_token kept strictly in memory)
+    admin_2fa_token: Option<String>,
+    show_2fa_modal: bool,
+    two_fa_code_buf: String,
+    two_fa_busy: bool,
+    two_fa_notice: Option<(String, bool)>,
+    two_fa_action: String,
+    two_fa_uid: String,
+    two_fa_email: String,
+    pending_2fa_login: Option<Pending2FALogin>,
+    pending_admin_grant: Option<PendingAdminGrant>,
+    two_fa_tx: Sender<TwoFaMsg>,
+    two_fa_rx: Receiver<TwoFaMsg>,
 }
 
 impl AniLibertyApp {
@@ -442,6 +476,7 @@ impl AniLibertyApp {
         let (calendar_tx, calendar_rx) = mpsc::channel();
         let (profile_tx, profile_rx) = mpsc::channel();
         let (friends_tx, friends_rx) = mpsc::channel();
+        let (two_fa_tx, two_fa_rx) = mpsc::channel();
         let (poster_queue_tx, poster_queue_rx) = mpsc::channel::<PosterJob>();
 
         // 4-worker bounded pool for poster downloads (prevents rate-limit bursts in Calendar/Home)
@@ -492,7 +527,26 @@ impl AniLibertyApp {
         });
 
         let firebase_cfg = FirebaseConfig::load(&storage::data_dir());
-        let session = firebase::load_session();
+        let loaded_session = firebase::load_session();
+        let (session, pending_2fa_login, startup_2fa_uid, startup_2fa_email) = match loaded_session {
+            Some(s) if firebase::is_admin_email(&s.email) => {
+                let uid = s.user_id.clone();
+                let email = s.email.clone();
+                (
+                    None,
+                    Some(Pending2FALogin {
+                        session: s,
+                        cloud_entries: None,
+                        cloud_updated_at: 0,
+                        from_startup: true,
+                    }),
+                    uid,
+                    email,
+                )
+            }
+            other => (other, None, String::new(), String::new()),
+        };
+        let need_startup_2fa = pending_2fa_login.is_some();
         let profile = firebase::load_profile_cache();
         let profile_nick_buf = profile.nickname.clone();
         let avatar_tex = load_avatar_texture(&cc.egui_ctx, &profile.avatar);
@@ -631,9 +685,23 @@ impl AniLibertyApp {
             friends_tx,
             friends_rx,
             last_friends_refresh: Instant::now() - Duration::from_secs(120),
+            admin_2fa_token: None,
+            show_2fa_modal: need_startup_2fa,
+            two_fa_code_buf: String::new(),
+            two_fa_busy: false,
+            two_fa_notice: None,
+            two_fa_action: "login".to_string(),
+            two_fa_uid: startup_2fa_uid,
+            two_fa_email: startup_2fa_email,
+            pending_2fa_login,
+            pending_admin_grant: None,
+            two_fa_tx,
+            two_fa_rx,
         };
 
-        if app.session.is_some() && app.firebase_cfg.is_configured() {
+        if need_startup_2fa {
+            app.send_2fa_code_async(&cc.egui_ctx, "login");
+        } else if app.session.is_some() && app.firebase_cfg.is_configured() {
             app.auto_sync_async(&cc.egui_ctx);
             app.refresh_profile_async(&cc.egui_ctx);
             app.refresh_friends_async(&cc.egui_ctx);
@@ -1034,15 +1102,72 @@ impl AniLibertyApp {
                     self.profile_busy = false;
                     self.profile_notice = Some((err, true));
                 }
-                ProfileMsg::AdminResult(Ok((fresh_sess, info))) => {
-                    let _ = firebase::save_session(&fresh_sess);
-                    self.session = Some(fresh_sess);
+                ProfileMsg::AdminResult(Ok(info)) => {
                     self.admin_busy = false;
+                    self.pending_admin_grant = None;
                     self.admin_notice = Some((info, false));
                 }
-                ProfileMsg::AdminResult(Err(err)) => {
+                ProfileMsg::AdminResult(Err(firebase::AdminGrantError::TokenExpired(err))) => {
                     self.admin_busy = false;
+                    self.admin_2fa_token = None;
+                    self.admin_notice = Some((
+                        format!("{err} Запрашиваем новый 2FA-код в Telegram..."),
+                        true,
+                    ));
+                    self.open_2fa_for_admin_grant(ctx);
+                }
+                ProfileMsg::AdminResult(Err(firebase::AdminGrantError::Failed(err))) => {
+                    self.admin_busy = false;
+                    self.pending_admin_grant = None;
                     self.admin_notice = Some((err, true));
+                }
+            }
+        }
+
+        while let Ok(msg) = self.two_fa_rx.try_recv() {
+            match msg {
+                TwoFaMsg::CodeSent(Ok(resolved_uid)) => {
+                    self.two_fa_busy = false;
+                    if !resolved_uid.is_empty() {
+                        self.two_fa_uid = resolved_uid;
+                    }
+                    self.two_fa_notice = Some((
+                        "6-значный код отправлен в Telegram (действует 3 минуты).".to_string(),
+                        false,
+                    ));
+                }
+                TwoFaMsg::CodeSent(Err(err)) => {
+                    self.two_fa_busy = false;
+                    self.two_fa_notice = Some((err, true));
+                }
+                TwoFaMsg::Verified(Ok(token)) => {
+                    self.two_fa_busy = false;
+                    self.admin_2fa_token = Some(token);
+                    self.show_2fa_modal = false;
+                    self.two_fa_code_buf.clear();
+                    self.two_fa_notice = None;
+
+                    if let Some(pending) = self.pending_2fa_login.take() {
+                        self.complete_login_session(
+                            ctx,
+                            pending.session,
+                            pending.cloud_entries,
+                            pending.cloud_updated_at,
+                            pending.from_startup,
+                        );
+                        self.toast = Some((
+                            "2FA подтверждена. Добро пожаловать!".to_string(),
+                            Instant::now() + Duration::from_secs(3),
+                        ));
+                    }
+
+                    if let Some(req) = self.pending_admin_grant.clone() {
+                        self.execute_admin_grant_with_token(ctx, req);
+                    }
+                }
+                TwoFaMsg::Verified(Err(err)) => {
+                    self.two_fa_busy = false;
+                    self.two_fa_notice = Some((err, true));
                 }
             }
         }
@@ -1151,40 +1276,29 @@ impl AniLibertyApp {
                 } => {
                     self.auth_busy = false;
                     self.auth_password.clear();
-                    self.auth_notice = Some(("Вход выполнен успешно".to_string(), false));
-                    let _ = firebase::save_session(&session);
-                    self.session = Some(session);
-                    self.refresh_profile_async(ctx);
-                    self.push_profile_email_async(ctx);
-
-                    match cloud_entries {
-                        Some(items) if !items.is_empty() => {
-                            self.watched = storage::sanitize_and_dedup_watched(items);
-                            let _ = storage::save_watched(&self.watched);
-                            self.sync_note_buffer_from_watched();
-                            self.local_updated_at = cloud_updated_at.max(firebase::now_unix());
-                            self.is_dirty = false;
-                            self.dirty_push_deadline = None;
-                            storage::save_sync_meta(&storage::SyncMeta {
-                                local_updated_at: self.local_updated_at,
-                                last_synced_at: firebase::now_unix(),
-                            });
-                            let hhmm = local_hh_mm();
-                            self.last_sync_hhmm = Some(hhmm.clone());
-                            self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
-                            if !self.ongoing_check_started {
-                                self.start_ongoing_check(ctx);
-                            }
-                        }
-                        _ => {
-                            if !self.watched.is_empty() {
-                                self.push_cloud_async(ctx);
-                            } else {
-                                let hhmm = local_hh_mm();
-                                self.last_sync_hhmm = Some(hhmm.clone());
-                                self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
-                            }
-                        }
+                    if firebase::is_admin_email(&session.email) {
+                        self.show_auth_window = false;
+                        self.auth_notice = None;
+                        self.two_fa_uid = session.user_id.clone();
+                        self.two_fa_email = session.email.clone();
+                        self.two_fa_code_buf.clear();
+                        self.two_fa_notice = None;
+                        self.pending_2fa_login = Some(Pending2FALogin {
+                            session,
+                            cloud_entries,
+                            cloud_updated_at,
+                            from_startup: false,
+                        });
+                        self.show_2fa_modal = true;
+                        self.send_2fa_code_async(ctx, "login");
+                    } else {
+                        self.complete_login_session(
+                            ctx,
+                            session,
+                            cloud_entries,
+                            cloud_updated_at,
+                            false,
+                        );
                     }
                 }
                 FirebaseMsg::AuthError(err) => {
@@ -2274,11 +2388,162 @@ impl AniLibertyApp {
         });
     }
 
+    fn complete_login_session(
+        &mut self,
+        ctx: &egui::Context,
+        session: AuthSession,
+        cloud_entries: Option<Vec<WatchedEntry>>,
+        cloud_updated_at: u64,
+        from_startup: bool,
+    ) {
+        self.auth_notice = Some(("Вход выполнен успешно".to_string(), false));
+        let _ = firebase::save_session(&session);
+        self.session = Some(session);
+
+        if from_startup {
+            if self.firebase_cfg.is_configured() {
+                self.auto_sync_async(ctx);
+                self.refresh_profile_async(ctx);
+                self.refresh_friends_async(ctx);
+                self.sync_public_status_async(ctx, None);
+            }
+            return;
+        }
+
+        self.refresh_profile_async(ctx);
+        self.push_profile_email_async(ctx);
+        self.refresh_friends_async(ctx);
+
+        match cloud_entries {
+            Some(items) if !items.is_empty() => {
+                self.watched = storage::sanitize_and_dedup_watched(items);
+                let _ = storage::save_watched(&self.watched);
+                self.sync_note_buffer_from_watched();
+                self.local_updated_at = cloud_updated_at.max(firebase::now_unix());
+                self.is_dirty = false;
+                self.dirty_push_deadline = None;
+                storage::save_sync_meta(&storage::SyncMeta {
+                    local_updated_at: self.local_updated_at,
+                    last_synced_at: firebase::now_unix(),
+                });
+                let hhmm = local_hh_mm();
+                self.last_sync_hhmm = Some(hhmm.clone());
+                self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
+                if !self.ongoing_check_started {
+                    self.start_ongoing_check(ctx);
+                }
+            }
+            _ => {
+                if !self.watched.is_empty() {
+                    self.push_cloud_async(ctx);
+                } else {
+                    let hhmm = local_hh_mm();
+                    self.last_sync_hhmm = Some(hhmm.clone());
+                    self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
+                }
+            }
+        }
+    }
+
+    fn send_2fa_code_async(&mut self, ctx: &egui::Context, action: &str) {
+        self.two_fa_action = action.to_string();
+        self.two_fa_busy = true;
+        self.two_fa_notice = Some(("Отправка 2FA-кода в Telegram...".to_string(), false));
+        let email = if !self.two_fa_email.is_empty() {
+            self.two_fa_email.clone()
+        } else if let Some(ref s) = self.session {
+            s.email.clone()
+        } else {
+            firebase::ADMIN_EMAIL.to_string()
+        };
+        let uid = if !self.two_fa_uid.is_empty() {
+            self.two_fa_uid.clone()
+        } else if let Some(ref s) = self.session {
+            s.user_id.clone()
+        } else {
+            String::new()
+        };
+        let act = action.to_string();
+        let tx = self.two_fa_tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let res = firebase::send_admin_2fa_code(&email, &uid, &act);
+            let _ = tx.send(TwoFaMsg::CodeSent(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn verify_2fa_code_async(&mut self, ctx: &egui::Context) {
+        let code = self.two_fa_code_buf.trim().to_string();
+        if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+            self.two_fa_notice = Some(("Введите 6-значный цифровой код из Telegram.".to_string(), true));
+            return;
+        }
+        self.two_fa_busy = true;
+        self.two_fa_notice = Some(("Проверка кода...".to_string(), false));
+        let uid = if !self.two_fa_uid.is_empty() {
+            self.two_fa_uid.clone()
+        } else if let Some(ref s) = self.session {
+            s.user_id.clone()
+        } else {
+            String::new()
+        };
+        let email = if !self.two_fa_email.is_empty() {
+            self.two_fa_email.clone()
+        } else {
+            firebase::ADMIN_EMAIL.to_string()
+        };
+        let tx = self.two_fa_tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let res = firebase::verify_admin_2fa_code(&uid, &email, &code);
+            let _ = tx.send(TwoFaMsg::Verified(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn open_2fa_for_admin_grant(&mut self, ctx: &egui::Context) {
+        if let Some(ref s) = self.session {
+            self.two_fa_uid = s.user_id.clone();
+            self.two_fa_email = s.email.clone();
+        }
+        self.two_fa_code_buf.clear();
+        self.show_2fa_modal = true;
+        self.send_2fa_code_async(ctx, "admin_grant");
+    }
+
+    fn execute_admin_grant_with_token(&mut self, ctx: &egui::Context, req: PendingAdminGrant) {
+        let Some(token) = self.admin_2fa_token.clone() else {
+            self.pending_admin_grant = Some(req);
+            self.open_2fa_for_admin_grant(ctx);
+            return;
+        };
+        self.admin_busy = true;
+        self.admin_notice = None;
+        let tx = self.profile_tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let res = firebase::admin_grant_via_cloud(
+                &token,
+                &req.target_email,
+                req.grant,
+                req.days,
+                req.permanent,
+            );
+            let _ = tx.send(ProfileMsg::AdminResult(res));
+            ctx_c.request_repaint();
+        });
+    }
+
     fn logout(&mut self) {
         firebase::clear_session();
         storage::clear_watched_cache();
         storage::clear_sync_meta();
         self.session = None;
+        self.admin_2fa_token = None;
+        self.pending_2fa_login = None;
+        self.pending_admin_grant = None;
+        self.show_2fa_modal = false;
         self.watched.clear();
         self.open_folders.clear();
         self.cloud_status = None;
@@ -4889,6 +5154,162 @@ impl AniLibertyApp {
         self.show_auth_window = open;
     }
 
+    fn render_2fa_modal(&mut self, ctx: &egui::Context) {
+        let (alpha, dy) = modal_anim(ctx, "modal_2fa", self.show_2fa_modal);
+        if !self.show_2fa_modal {
+            return;
+        }
+        let is_login_gate = self.pending_2fa_login.is_some();
+        let mut do_verify = false;
+        let mut do_resend = false;
+        let mut do_cancel = false;
+
+        egui::Window::new("🔐 Подтверждение входа (2FA)")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, dy))
+            .fixed_size(Vec2::new(400.0, 240.0))
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(scale_alpha(Color32::from_rgba_unmultiplied(16, 19, 30, 250), alpha))
+                    .stroke(Stroke::new(1.5, scale_alpha(Color32::from_rgb(168, 85, 247), alpha)))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(egui::Margin::same(18.0)),
+            )
+            .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                let subtitle = if is_login_gate {
+                    "Для входа в аккаунт администратора введите 6-значный код, отправленный в Telegram."
+                } else {
+                    "Для выполнения действия администратора введите 6-значный код из Telegram."
+                };
+                ui.label(
+                    RichText::new(subtitle)
+                        .size(13.0)
+                        .color(Color32::from_rgb(203, 213, 225)),
+                );
+                ui.add_space(10.0);
+
+                ui.label(
+                    RichText::new("Код из Telegram (6 цифр):")
+                        .size(13.0)
+                        .strong()
+                        .color(Color32::from_rgb(232, 180, 255)),
+                );
+                ui.add_space(4.0);
+                let code_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.two_fa_code_buf)
+                        .hint_text("123456")
+                        .desired_width(f32::INFINITY)
+                        .font(egui::FontId::monospace(18.0)),
+                );
+                // Keep digits only, max 6 chars
+                self.two_fa_code_buf.retain(|c| c.is_ascii_digit());
+                if self.two_fa_code_buf.len() > 6 {
+                    self.two_fa_code_buf.truncate(6);
+                }
+                if code_resp.clicked() || code_resp.gained_focus() {
+                    self.request_host_focus = true;
+                }
+                if code_resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && !self.two_fa_busy
+                {
+                    do_verify = true;
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.two_fa_busy,
+                            egui::Button::new(
+                                RichText::new("Подтвердить")
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(138, 60, 215))
+                            .rounding(Rounding::same(8.0)),
+                        )
+                        .clicked()
+                    {
+                        do_verify = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.two_fa_busy,
+                            egui::Button::new(
+                                RichText::new("Отправить код повторно")
+                                    .color(Color32::from_rgb(125, 211, 252)),
+                            )
+                            .fill(Color32::from_rgb(24, 34, 56))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+                            .rounding(Rounding::same(8.0)),
+                        )
+                        .clicked()
+                    {
+                        do_resend = true;
+                    }
+                    let cancel_label = if is_login_gate { "Выйти" } else { "Отмена" };
+                    if ui
+                        .add_enabled(
+                            !self.two_fa_busy,
+                            egui::Button::new(
+                                RichText::new(cancel_label)
+                                    .color(Color32::from_rgb(240, 145, 145)),
+                            )
+                            .fill(Color32::from_rgb(56, 26, 36))
+                            .rounding(Rounding::same(8.0)),
+                        )
+                        .clicked()
+                    {
+                        do_cancel = true;
+                    }
+                });
+
+                if self.two_fa_busy {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Связь с сервером 2FA...");
+                    });
+                }
+
+                if let Some((msg, is_err)) = &self.two_fa_notice {
+                    ui.add_space(8.0);
+                    let color = if *is_err {
+                        Color32::from_rgb(248, 113, 113)
+                    } else {
+                        Color32::from_rgb(120, 225, 165)
+                    };
+                    ui.label(RichText::new(msg).size(12.5).color(color));
+                }
+            });
+
+        if do_verify {
+            self.verify_2fa_code_async(ctx);
+        }
+        if do_resend {
+            let act = if is_login_gate { "login" } else { "admin_grant" };
+            self.send_2fa_code_async(ctx, act);
+        }
+        if do_cancel {
+            self.show_2fa_modal = false;
+            self.two_fa_code_buf.clear();
+            self.two_fa_notice = None;
+            if is_login_gate {
+                self.pending_2fa_login = None;
+                firebase::clear_session();
+                self.session = None;
+                self.admin_2fa_token = None;
+                self.auth_notice = Some(("Вход администратора отменён.".to_string(), true));
+            } else {
+                self.pending_admin_grant = None;
+                self.admin_busy = false;
+            }
+        }
+    }
+
     fn render_shiki_import_modal(&mut self, ctx: &egui::Context) {
         let (alpha, dy) = modal_anim(ctx, "modal_shiki", self.show_shiki_import_modal);
         if !self.show_shiki_import_modal {
@@ -5146,56 +5567,42 @@ impl AniLibertyApp {
         let Some(session) = self.session.clone() else {
             return;
         };
+        if !firebase::is_admin_email(&session.email) {
+            self.admin_notice = Some(("Доступ запрещён.".to_string(), true));
+            return;
+        }
         let target_email = self.admin_email_buf.trim().to_lowercase();
         if target_email.is_empty() || !target_email.contains('@') {
             self.admin_notice = Some(("Введите корректный Email пользователя.".to_string(), true));
             return;
         }
-        self.admin_busy = true;
-        self.admin_notice = None;
-        let cfg = self.firebase_cfg.clone();
-        let dur_idx = self.admin_duration_idx;
-        let tx = self.profile_tx.clone();
-        let ctx_c = ctx.clone();
-        thread::spawn(move || {
-            let res = (|| -> Result<(AuthSession, String), String> {
-                let (sess2, uid_opt) = firebase::lookup_uid_by_email(&cfg, &session, &target_email)?;
-                let Some(uid) = uid_opt else {
-                    return Err(format!(
-                        "Пользователь {target_email} не найден в Firestore (нужен хотя бы 1 вход в v1.7.0)."
-                    ));
-                };
-                if grant {
-                    let (days, permanent) = match dur_idx {
-                        0 => (30u64, false),
-                        1 => (90u64, false),
-                        2 => (180u64, false),
-                        3 => (365u64, false),
-                        _ => (0u64, true),
-                    };
-                    let expires = if permanent {
-                        0
-                    } else {
-                        firebase::now_unix() + days * 86400
-                    };
-                    let sess3 = firebase::admin_set_subscription(
-                        &cfg, &sess2, &uid, "special", expires, permanent,
-                    )?;
-                    let label = if permanent {
-                        "Навсегда".to_string()
-                    } else {
-                        format!("{days} дн.")
-                    };
-                    Ok((sess3, format!("Выдан «Специальный» ({label}) для {target_email}")))
-                } else {
-                    let sess3 =
-                        firebase::admin_set_subscription(&cfg, &sess2, &uid, "free", 0, false)?;
-                    Ok((sess3, format!("Подписка отозвана у {target_email}")))
-                }
-            })();
-            let _ = tx.send(ProfileMsg::AdminResult(res));
-            ctx_c.request_repaint();
-        });
+        let (days, permanent) = if grant {
+            match self.admin_duration_idx {
+                0 => (30u64, false),
+                1 => (90u64, false),
+                2 => (180u64, false),
+                3 => (365u64, false),
+                _ => (0u64, true),
+            }
+        } else {
+            (0u64, false)
+        };
+        let req = PendingAdminGrant {
+            target_email,
+            grant,
+            days,
+            permanent,
+        };
+        self.pending_admin_grant = Some(req.clone());
+        if self.admin_2fa_token.is_none() {
+            self.admin_notice = Some((
+                "Требуется 2FA-подтверждение. Отправляем код в Telegram...".to_string(),
+                false,
+            ));
+            self.open_2fa_for_admin_grant(ctx);
+        } else {
+            self.execute_admin_grant_with_token(ctx, req);
+        }
     }
 
     fn render_profile_modal(&mut self, ctx: &egui::Context) {
@@ -5707,6 +6114,10 @@ impl AniLibertyApp {
             firebase::clear_session();
             firebase::clear_profile_cache();
             self.session = None;
+            self.admin_2fa_token = None;
+            self.pending_2fa_login = None;
+            self.pending_admin_grant = None;
+            self.show_2fa_modal = false;
             self.profile = firebase::ProfileData::default();
             self.avatar_tex = None;
             self.show_profile_window = false;
@@ -6718,7 +7129,31 @@ fn format_unix_date(unix_secs: u64) -> String {
 impl eframe::App for AniLibertyApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_background(ctx);
+        let locked_by_2fa_login = self.pending_2fa_login.is_some() && self.show_2fa_modal;
+
+        if locked_by_2fa_login {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(11, 15, 25))
+                        .inner_margin(egui::Margin::same(18.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("🔐 Требуется подтверждение входа администратора (2FA)")
+                                .size(16.0)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    });
+                });
+            self.render_2fa_modal(ctx);
+            self.sync_player_webview(ctx, frame, None);
+            return;
+        }
+
         self.render_auth_modal(ctx);
+        self.render_2fa_modal(ctx);
         self.render_profile_modal(ctx);
         self.render_friends_modal(ctx);
         self.render_mark_episodes_modal(ctx);
@@ -7002,6 +7437,7 @@ impl AniLibertyApp {
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if is_minimized
             || self.show_auth_window
+            || self.show_2fa_modal
             || self.show_profile_window
             || self.show_mark_window
             || self.show_refresh_modal
