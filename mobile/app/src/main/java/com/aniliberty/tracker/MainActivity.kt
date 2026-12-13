@@ -184,11 +184,11 @@ class MainActivity : Activity() {
         private const val REQ_EXPORT_JSON = 1003
         private const val REQ_IMPORT_JSON = 1004
         private const val REQ_PICK_AVATAR = 1005
-        private const val APP_VERSION = "v1.7.0"
-        private const val APP_VERSION_NUM = "1.7.0"
+        private const val APP_VERSION = "v1.7.10"
+        private const val APP_VERSION_NUM = "1.7.10"
         private const val GITHUB_OWNER = "Lainy1"
         private const val GITHUB_REPO = "lainy-anime-tracker"
-        private const val PLAYER_VAST_TAG_URL = "https://sashalainy.github.io/lainy-anime-tracker/vast.xml"
+        private const val PLAYER_VAST_TAG_URL = "https://lainy1.github.io/lainy-anime-tracker/vast.xml"
         private const val AUTO_SYNC_INTERVAL_MS = 300_000L
     }
 
