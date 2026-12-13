@@ -30,8 +30,8 @@ use models::{
     STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const APP_VERSION: &str = "v1.4.0";
-const APP_VERSION_NUM: &str = "1.4.0";
+const APP_VERSION: &str = "v1.5.0";
+const APP_VERSION_NUM: &str = "1.5.0";
 const GITHUB_OWNER: &str = "Lainy1";
 const GITHUB_REPO: &str = "lainy-anime-tracker";
 
@@ -140,6 +140,8 @@ struct PlayerIpcEvent {
     #[serde(default)]
     voice: Option<String>,
     #[serde(default)]
+    save_dub: bool,
+    #[serde(default)]
     browser_url: Option<String>,
 }
 
@@ -235,6 +237,8 @@ struct AniLibertyApp {
     player_webview: Option<wry::WebView>,
     player_webview_failed: bool,
     is_player_fullscreen: bool,
+    is_always_on_top: bool,
+    esc_was_down: bool,
     last_webview_bounds: Option<(i32, i32, u32, u32)>,
     ipc_tx: Sender<String>,
     ipc_rx: Receiver<String>,
@@ -250,6 +254,12 @@ struct AniLibertyApp {
     al_episodes_error: Option<String>,
     pending_resume_episode: Option<u32>,
     pending_resume_sec: u32,
+
+    // Detail note input state
+    current_note_buffer: String,
+    current_note_dirty: bool,
+    note_save_deadline: Option<Instant>,
+    request_host_focus: bool,
 }
 
 impl AniLibertyApp {
@@ -346,6 +356,8 @@ impl AniLibertyApp {
             player_webview: None,
             player_webview_failed: false,
             is_player_fullscreen: false,
+            is_always_on_top: false,
+            esc_was_down: false,
             last_webview_bounds: None,
             ipc_tx,
             ipc_rx,
@@ -361,6 +373,10 @@ impl AniLibertyApp {
             al_episodes_error: None,
             pending_resume_episode: None,
             pending_resume_sec: 0,
+            current_note_buffer: String::new(),
+            current_note_dirty: false,
+            note_save_deadline: None,
+            request_host_focus: false,
         };
 
         if app.session.is_some() && app.firebase_cfg.is_configured() {
@@ -536,8 +552,8 @@ impl AniLibertyApp {
                 "toggle_fullscreen" => self.set_player_fullscreen(ctx, !self.is_player_fullscreen),
                 other => {
                     if let Ok(ev) = serde_json::from_str::<PlayerIpcEvent>(other) {
-                        if let Some(url) = ev.browser_url.filter(|u| !u.trim().is_empty()) {
-                            self.active_browser_url = Some(url);
+                        if let Some(url) = ev.browser_url.as_deref().filter(|u| !u.trim().is_empty()) {
+                            self.active_browser_url = Some(url.to_string());
                         }
                         match ev.kind.as_str() {
                             "progress" => {
@@ -550,9 +566,18 @@ impl AniLibertyApp {
                                 self.record_player_progress(ctx, ev.episode, 0, false);
                             }
                             "voice_change" => {
-                                let _ = &ev.voice;
+                                if ev.save_dub {
+                                    if let Some(voice_name) = ev.voice.clone().filter(|v| !v.trim().is_empty()) {
+                                        self.set_entry_preferred_dub(ctx, voice_name);
+                                    }
+                                }
                                 if ev.episode > 0 {
                                     self.record_player_progress(ctx, ev.episode, ev.time, false);
+                                }
+                            }
+                            "open_external" => {
+                                if let Some(url) = ev.browser_url.filter(|u| !u.trim().is_empty()) {
+                                    open_in_browser(&url);
                                 }
                             }
                             _ => {}
@@ -595,8 +620,25 @@ impl AniLibertyApp {
             }
         }
 
-        if self.is_player_fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.set_player_fullscreen(ctx, false);
+        let esc_async_now = is_escape_pressed_for_this_process();
+        let esc_async_edge = esc_async_now && !self.esc_was_down;
+        self.esc_was_down = esc_async_now;
+
+        if self.is_player_fullscreen {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || esc_async_edge {
+                self.set_player_fullscreen(ctx, false);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+
+        if let Some(deadline) = self.note_save_deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                self.flush_current_note(ctx);
+            } else {
+                ctx.request_repaint_after(deadline - now);
+            }
         }
 
         if let Some((_, until)) = &self.toast {
@@ -620,8 +662,9 @@ impl AniLibertyApp {
 
                     match cloud_entries {
                         Some(items) if !items.is_empty() => {
-                            self.watched = items;
+                            self.watched = storage::sanitize_and_dedup_watched(items);
                             let _ = storage::save_watched(&self.watched);
+                            self.sync_note_buffer_from_watched();
                             self.local_updated_at = cloud_updated_at.max(firebase::now_unix());
                             self.is_dirty = false;
                             self.dirty_push_deadline = None;
@@ -666,8 +709,9 @@ impl AniLibertyApp {
 
                     match cloud_entries {
                         Some(items) if !items.is_empty() => {
-                            self.watched = items;
+                            self.watched = storage::sanitize_and_dedup_watched(items);
                             let _ = storage::save_watched(&self.watched);
+                            self.sync_note_buffer_from_watched();
                             self.local_updated_at = cloud_updated_at.max(firebase::now_unix());
                             self.is_dirty = false;
                             self.dirty_push_deadline = None;
@@ -699,8 +743,9 @@ impl AniLibertyApp {
                     self.cloud_busy = false;
                     let _ = firebase::save_session(&session);
                     self.session = Some(session);
-                    self.watched = cloud_entries;
+                    self.watched = storage::sanitize_and_dedup_watched(cloud_entries);
                     let _ = storage::save_watched(&self.watched);
+                    self.sync_note_buffer_from_watched();
                     self.local_updated_at = cloud_updated_at;
                     self.is_dirty = false;
                     self.dirty_push_deadline = None;
@@ -966,7 +1011,88 @@ impl AniLibertyApp {
         }
     }
 
-    fn open_detail(&mut self, ctx: &egui::Context, release: AnimeRelease) {
+    fn sync_note_buffer_from_watched(&mut self) {
+        if self.current_note_dirty {
+            return;
+        }
+        if let Screen::Detail(ref release) = self.screen {
+            let r_clone = release.clone();
+            self.current_note_buffer = self
+                .find_watched_index(&r_clone)
+                .map(|i| self.watched[i].note.clone())
+                .unwrap_or_default();
+        }
+    }
+
+    fn flush_current_note(&mut self, ctx: &egui::Context) {
+        if !self.current_note_dirty {
+            return;
+        }
+        self.current_note_dirty = false;
+        self.note_save_deadline = None;
+        if let Screen::Detail(ref release) = self.screen {
+            let r_clone = release.clone();
+            let note = self.current_note_buffer.clone();
+            self.set_entry_note(ctx, &r_clone, note);
+        }
+    }
+
+    fn set_entry_preferred_dub(&mut self, ctx: &egui::Context, dub: String) {
+        let release = match &self.screen {
+            Screen::Detail(r) => r.clone(),
+            Screen::Home => return,
+        };
+        let clean_dub = dub.trim().to_string();
+        if clean_dub.is_empty() {
+            return;
+        }
+        let idx = if let Some(i) = self.find_watched_index(&release) {
+            i
+        } else {
+            self.watched
+                .push(WatchedEntry::from_release_with_status(&release, STATUS_WATCHING));
+            self.watched.len() - 1
+        };
+        if self.watched[idx].preferred_dub != clean_dub {
+            self.watched[idx].preferred_dub = clean_dub;
+            self.mark_dirty_and_save(ctx);
+        }
+    }
+
+    fn toggle_always_on_top(&mut self, ctx: &egui::Context) {
+        self.is_always_on_top = !self.is_always_on_top;
+        let level = if self.is_always_on_top {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+        let min_size = if self.is_always_on_top {
+            Vec2::new(420.0, 280.0)
+        } else {
+            Vec2::new(760.0, 580.0)
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_size));
+        self.last_webview_bounds = None;
+        self.toast = Some((
+            if self.is_always_on_top {
+                "Режим «Поверх всех окон» включён".to_string()
+            } else {
+                "Режим «Поверх всех окон» выключен".to_string()
+            },
+            Instant::now() + Duration::from_secs(2),
+        ));
+    }
+
+    fn open_detail(&mut self, ctx: &egui::Context, mut release: AnimeRelease) {
+        self.flush_current_note(ctx);
+        if let Some(Some(meta)) = self
+            .fetched_metadata
+            .get(&detail_cache_key(&release))
+            .cloned()
+        {
+            apply_metadata_to_release(&mut release, &meta);
+        }
         self.detail_session_token += 1;
         self.player_loaded_token = None;
         self.player_sources_dirty = true;
@@ -979,6 +1105,9 @@ impl AniLibertyApp {
         self.last_webview_bounds = None;
         self.pending_resume_episode = None;
         self.pending_resume_sec = 0;
+        self.current_note_dirty = false;
+        self.note_save_deadline = None;
+        self.current_note_buffer = String::new();
 
         if let Some(idx) = self.find_watched_index(&release) {
             if self.watched[idx].has_new_episode {
@@ -989,12 +1118,14 @@ impl AniLibertyApp {
                 self.pending_resume_episode = Some(self.watched[idx].current_episode);
                 self.pending_resume_sec = self.watched[idx].timestamp_sec;
             }
+            self.current_note_buffer = self.watched[idx].note.clone();
         }
 
         self.screen = Screen::Detail(release);
     }
 
     fn close_detail(&mut self, ctx: &egui::Context) {
+        self.flush_current_note(ctx);
         if self.is_player_fullscreen {
             self.set_player_fullscreen(ctx, false);
         }
@@ -1006,6 +1137,9 @@ impl AniLibertyApp {
         self.player_loaded_token = None;
         self.player_sources_dirty = false;
         self.active_browser_url = None;
+        self.current_note_buffer.clear();
+        self.current_note_dirty = false;
+        self.note_save_deadline = None;
         self.screen = Screen::Home;
     }
 
@@ -1411,20 +1545,40 @@ impl AniLibertyApp {
         }
     }
 
+    fn grouped_entries_for_tab(&self, tab: HomeTab) -> Vec<storage::WatchedGroup> {
+        let filtered: Vec<(usize, WatchedEntry)> = self
+            .watched
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| match tab {
+                HomeTab::All => true,
+                HomeTab::Watching => normalize_status(&w.status) == STATUS_WATCHING,
+                HomeTab::Planned => normalize_status(&w.status) == STATUS_PLANNED,
+                HomeTab::Watched => normalize_status(&w.status) == STATUS_WATCHED,
+                HomeTab::Dropped => normalize_status(&w.status) == STATUS_DROPPED,
+                HomeTab::Stats => false,
+            })
+            .map(|(i, w)| (i, w.clone()))
+            .collect();
+        storage::group_watched_indexed(&filtered)
+    }
+
     fn render_home(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let total_count = self.watched.len();
-        let mut watching_count = 0usize;
-        let mut planned_count = 0usize;
-        let mut watched_count = 0usize;
-        let mut dropped_count = 0usize;
-        for w in &self.watched {
-            match normalize_status(&w.status).as_str() {
-                STATUS_WATCHING => watching_count += 1,
-                STATUS_PLANNED => planned_count += 1,
-                STATUS_DROPPED => dropped_count += 1,
-                _ => watched_count += 1,
-            }
-        }
+        let all_count = self.grouped_entries_for_tab(HomeTab::All).len();
+        let watching_count = self.grouped_entries_for_tab(HomeTab::Watching).len();
+        let planned_count = self.grouped_entries_for_tab(HomeTab::Planned).len();
+        let watched_count = self.grouped_entries_for_tab(HomeTab::Watched).len();
+        let dropped_count = self.grouped_entries_for_tab(HomeTab::Dropped).len();
+
+        let active_groups = if self.home_tab == HomeTab::Stats {
+            Vec::new()
+        } else {
+            self.grouped_entries_for_tab(self.home_tab)
+        };
+        let total_count = match self.home_tab {
+            HomeTab::All | HomeTab::Stats => all_count,
+            _ => active_groups.len(),
+        };
 
         ui.horizontal(|ui| {
             if let Some(logo) = &self.app_logo {
@@ -1627,6 +1781,9 @@ impl AniLibertyApp {
                             .desired_width(input_w);
 
                         let response = ui.add(text_edit);
+                        if response.clicked() || response.gained_focus() {
+                            self.request_host_focus = true;
+                        }
                         if response.changed() {
                             search_changed = true;
                         }
@@ -1718,7 +1875,7 @@ impl AniLibertyApp {
         // Status Tabs + Stats button
         ui.horizontal_wrapped(|ui| {
             let tabs = [
-                (HomeTab::All, format!("Все ({total_count})")),
+                (HomeTab::All, format!("Все ({all_count})")),
                 (HomeTab::Watching, format!("Смотрю ({watching_count})")),
                 (HomeTab::Planned, format!("В планах ({planned_count})")),
                 (HomeTab::Watched, format!("Просмотрено ({watched_count})")),
@@ -1772,22 +1929,7 @@ impl AniLibertyApp {
             return;
         }
 
-        let filtered: Vec<(usize, WatchedEntry)> = self
-            .watched
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| match self.home_tab {
-                HomeTab::All => true,
-                HomeTab::Watching => normalize_status(&w.status) == STATUS_WATCHING,
-                HomeTab::Planned => normalize_status(&w.status) == STATUS_PLANNED,
-                HomeTab::Watched => normalize_status(&w.status) == STATUS_WATCHED,
-                HomeTab::Dropped => normalize_status(&w.status) == STATUS_DROPPED,
-                HomeTab::Stats => false,
-            })
-            .map(|(i, w)| (i, w.clone()))
-            .collect();
-
-        if filtered.is_empty() {
+        if active_groups.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.28);
                 let empty_msg = if self.watched.is_empty() {
@@ -1812,7 +1954,7 @@ impl AniLibertyApp {
             return;
         }
 
-        let groups = storage::group_watched_indexed(&filtered);
+        let groups = active_groups;
         let show_status_pill = self.home_tab == HomeTab::All;
         let mut open_release: Option<AnimeRelease> = None;
         let mut remove_indices: Vec<usize> = Vec::new();
@@ -1928,10 +2070,11 @@ impl AniLibertyApp {
     }
 
     fn render_stats(&self, ui: &mut egui::Ui) {
-        let mut watching = 0usize;
-        let mut planned = 0usize;
-        let mut watched = 0usize;
-        let mut dropped = 0usize;
+        let total_titles = self.grouped_entries_for_tab(HomeTab::All).len();
+        let watching = self.grouped_entries_for_tab(HomeTab::Watching).len();
+        let planned = self.grouped_entries_for_tab(HomeTab::Planned).len();
+        let watched = self.grouped_entries_for_tab(HomeTab::Watched).len();
+        let dropped = self.grouped_entries_for_tab(HomeTab::Dropped).len();
         let mut total_episodes = 0u64;
         let mut genre_counts: HashMap<String, usize> = HashMap::new();
 
@@ -1939,7 +2082,6 @@ impl AniLibertyApp {
             let st = normalize_status(&entry.status);
             match st.as_str() {
                 STATUS_WATCHING => {
-                    watching += 1;
                     total_episodes += entry.current_episode as u64;
                     for g in &entry.genres {
                         let trimmed = g.trim();
@@ -1948,10 +2090,8 @@ impl AniLibertyApp {
                         }
                     }
                 }
-                STATUS_PLANNED => planned += 1,
-                STATUS_DROPPED => dropped += 1,
+                STATUS_PLANNED | STATUS_DROPPED => {}
                 _ => {
-                    watched += 1;
                     let ep = entry.effective_total_episodes();
                     let counted = if ep > 0 { ep } else { entry.current_episode };
                     total_episodes += counted as u64;
@@ -1964,8 +2104,6 @@ impl AniLibertyApp {
                 }
             }
         }
-
-        let total_titles = self.watched.len();
         let total_minutes = total_episodes * 24;
         let total_hours = total_minutes as f64 / 60.0;
         let total_days = total_hours / 24.0;
@@ -2279,6 +2417,10 @@ impl AniLibertyApp {
     ) -> Option<egui::Rect> {
         let mut go_back = false;
         let mut refresh_meta_clicked = false;
+        let mut trailer_clicked = false;
+        let mut toggle_aot_clicked = false;
+        let has_trailer = release.trailer_url.is_some() || release.trailer_watch_url.is_some();
+
         ui.horizontal(|ui| {
             let back_clicked = ui
                 .scope(|ui| {
@@ -2315,7 +2457,7 @@ impl AniLibertyApp {
                             .color(Color32::from_rgb(0, 229, 255)),
                         )
                         .fill(Color32::from_rgb(20, 34, 48))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(44, 86, 112)))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 86, 112)))
                         .rounding(Rounding::same(7.0)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2323,11 +2465,57 @@ impl AniLibertyApp {
                 {
                     refresh_meta_clicked = true;
                 }
+
+                if has_trailer {
+                    ui.add_space(6.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("🎬 Трейлер")
+                                    .size(13.0)
+                                    .color(Color32::from_rgb(255, 200, 245)),
+                            )
+                            .fill(Color32::from_rgb(42, 20, 58))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(213, 0, 249)))
+                            .rounding(Rounding::same(7.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        trailer_clicked = true;
+                    }
+                }
             });
         });
 
         if refresh_meta_clicked {
             self.force_refresh_metadata(ctx, &release);
+        }
+        if trailer_clicked {
+            let embed = release
+                .trailer_url
+                .as_deref()
+                .or(release.trailer_watch_url.as_deref());
+            let watch = release
+                .trailer_watch_url
+                .as_deref()
+                .or(release.trailer_url.as_deref());
+            if let Some(embed_url) = embed {
+                if !self.player_webview_failed {
+                    if let Some(wv) = &self.player_webview {
+                        let e_json = serde_json::to_string(embed_url).unwrap_or_else(|_| "\"\"".into());
+                        let w_json = serde_json::to_string(watch.unwrap_or(embed_url))
+                            .unwrap_or_else(|_| "\"\"".into());
+                        let _ = wv.evaluate_script(&format!(
+                            "window.__lainyOpenTrailer && window.__lainyOpenTrailer({e_json}, {w_json});"
+                        ));
+                    } else if let Some(w_url) = watch {
+                        open_in_browser(w_url);
+                    }
+                } else if let Some(w_url) = watch {
+                    open_in_browser(w_url);
+                }
+            }
         }
 
         ui.add_space(10.0);
@@ -2340,7 +2528,8 @@ impl AniLibertyApp {
             .filter(|s| !s.is_empty())
             .is_none();
         let needs_sh_id = release.effective_shikimori_id().is_none();
-        let is_loading_meta = if needs_poster || needs_desc || needs_sh_id {
+        let needs_trailer = !has_trailer;
+        let is_loading_meta = if needs_poster || needs_desc || needs_sh_id || needs_trailer {
             self.ensure_metadata(ctx, &release)
         } else {
             false
@@ -2355,7 +2544,6 @@ impl AniLibertyApp {
         let mut new_status_pick: Option<String> = None;
         let mut remove_clicked = false;
         let mut new_rating_pick: Option<Option<u8>> = None;
-        let mut new_note_val: Option<String> = None;
         let mut player_target: Option<egui::Rect> = None;
 
         let sh_id = release.effective_shikimori_id();
@@ -2374,11 +2562,13 @@ impl AniLibertyApp {
             .clone()
             .or(kodik_fallback_url);
 
-        let total_avail_h = ui.available_height().max(420.0);
+        let total_avail_h = ui.available_height().max(220.0);
+        let compact_aot = self.is_always_on_top && ui.available_width() < 640.0;
         let left_w = 260.0_f32;
 
         ui.horizontal_top(|ui| {
-            // ==================== LEFT COLUMN (fixed width ~260px) ====================
+            // ==================== LEFT COLUMN (fixed width ~260px, hidden in compact PiP/mini mode) ====================
+            if !compact_aot {
             ui.allocate_ui_with_layout(
                 Vec2::new(left_w, total_avail_h),
                 egui::Layout::top_down(egui::Align::LEFT),
@@ -2501,7 +2691,7 @@ impl AniLibertyApp {
                         );
                     }
 
-                    // 3. Version v1.2.0 pinned at the bottom-left corner
+                    // 3. Version pinned at the bottom-left corner
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                         ui.label(
                             RichText::new(APP_VERSION)
@@ -2513,6 +2703,7 @@ impl AniLibertyApp {
             );
 
             ui.add_space(16.0);
+            }
 
             // ==================== RIGHT COLUMN (remaining width, scrollable) ====================
             let right_w = ui.available_width().max(260.0);
@@ -2691,10 +2882,7 @@ impl AniLibertyApp {
 
                             ui.add_space(6.0);
 
-                            let mut note_buf = entry_snapshot
-                                .as_ref()
-                                .map(|e| e.note.clone())
-                                .unwrap_or_default();
+                            let note_id = egui::Id::new(("anime_note_input", detail_cache_key(&release)));
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Заметка:")
@@ -2702,13 +2890,23 @@ impl AniLibertyApp {
                                         .color(Color32::from_rgb(155, 168, 190)),
                                 );
                                 let note_resp = ui.add(
-                                    egui::TextEdit::singleline(&mut note_buf)
-                                        .id(egui::Id::new("detail_note_input"))
+                                    egui::TextEdit::singleline(&mut self.current_note_buffer)
+                                        .id(note_id)
+                                        .interactive(true)
                                         .hint_text("Личная заметка к тайтлу...")
                                         .desired_width((ui.available_width() - 8.0).max(120.0)),
                                 );
+                                if note_resp.clicked() || note_resp.gained_focus() {
+                                    self.request_host_focus = true;
+                                }
                                 if note_resp.changed() {
-                                    new_note_val = Some(note_buf.clone());
+                                    self.current_note_dirty = true;
+                                    self.note_save_deadline =
+                                        Some(Instant::now() + Duration::from_millis(1500));
+                                    ctx.request_repaint_after(Duration::from_millis(1500));
+                                }
+                                if note_resp.lost_focus() && self.current_note_dirty {
+                                    self.flush_current_note(ctx);
                                 }
                             });
 
@@ -2769,7 +2967,7 @@ impl AniLibertyApp {
                             ui.separator();
                             ui.add_space(6.0);
 
-                            // 4. Unified Online Player header (no dropdowns or extra fullscreen button)
+                            // 4. Unified Online Player header
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("▶ Онлайн Плеер")
@@ -2803,6 +3001,41 @@ impl AniLibertyApp {
                                             {
                                                 open_in_browser(url);
                                             }
+                                            ui.add_space(6.0);
+                                        }
+
+                                        let aot_active = self.is_always_on_top;
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("📌 Поверх окон")
+                                                        .size(12.0)
+                                                        .color(if aot_active {
+                                                            Color32::from_rgb(160, 248, 255)
+                                                        } else {
+                                                            Color32::from_rgb(210, 222, 244)
+                                                        }),
+                                                )
+                                                .fill(if aot_active {
+                                                    Color32::from_rgb(20, 44, 58)
+                                                } else {
+                                                    Color32::from_rgb(28, 34, 48)
+                                                })
+                                                .stroke(Stroke::new(
+                                                    1.0_f32,
+                                                    if aot_active {
+                                                        Color32::from_rgb(0, 229, 255)
+                                                    } else {
+                                                        Color32::from_rgb(54, 68, 102)
+                                                    },
+                                                ))
+                                                .rounding(Rounding::same(6.0)),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("Закрепить окно поверх всех окон и разрешить компактный размер")
+                                            .clicked()
+                                        {
+                                            toggle_aot_clicked = true;
                                         }
                                     },
                                 );
@@ -2852,8 +3085,8 @@ impl AniLibertyApp {
         if let Some(rating) = new_rating_pick {
             self.set_entry_rating(ctx, &release, rating);
         }
-        if let Some(note) = new_note_val {
-            self.set_entry_note(ctx, &release, note);
+        if toggle_aot_clicked {
+            self.toggle_always_on_top(ctx);
         }
         if go_back {
             self.close_detail(ctx);
@@ -2934,19 +3167,25 @@ impl AniLibertyApp {
                     });
                 } else {
                     ui.label(RichText::new("Email:").size(13.0));
-                    ui.add(
+                    let em_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.auth_email)
                             .hint_text("name@example.com")
                             .desired_width(f32::INFINITY),
                     );
+                    if em_resp.clicked() || em_resp.gained_focus() {
+                        self.request_host_focus = true;
+                    }
                     ui.add_space(6.0);
                     ui.label(RichText::new("Пароль:").size(13.0));
-                    ui.add(
+                    let pw_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.auth_password)
                             .password(true)
                             .hint_text("Минимум 6 символов")
                             .desired_width(f32::INFINITY),
                     );
+                    if pw_resp.clicked() || pw_resp.gained_focus() {
+                        self.request_host_focus = true;
+                    }
                     ui.add_space(10.0);
 
                     ui.horizontal(|ui| {
@@ -3022,6 +3261,29 @@ impl eframe::App for AniLibertyApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.current_note_dirty {
+            if let Screen::Detail(ref r) = self.screen {
+                let r_clone = r.clone();
+                let note = self.current_note_buffer.clone();
+                let idx = if let Some(i) = self.find_watched_index(&r_clone) {
+                    Some(i)
+                } else if !note.trim().is_empty() {
+                    self.watched.push(WatchedEntry::from(&r_clone));
+                    Some(self.watched.len() - 1)
+                } else {
+                    None
+                };
+                if let Some(i) = idx {
+                    if self.watched[i].note != note {
+                        self.watched[i].note = note;
+                        let _ = storage::save_watched(&self.watched);
+                        self.local_updated_at = firebase::now_unix().max(self.local_updated_at + 1);
+                        self.is_dirty = true;
+                    }
+                }
+            }
+            self.current_note_dirty = false;
+        }
         if self.is_dirty && self.firebase_cfg.is_configured() {
             if let Some(session) = &self.session {
                 let ts = self.local_updated_at.max(firebase::now_unix());
@@ -3101,12 +3363,19 @@ const SUBFRAME_FULLSCREEN_INIT_JS: &str = r#"(function() {
 
 impl AniLibertyApp {
     fn build_player_state_json(&self) -> String {
-        let (sh_id, is_meta_loading) = match &self.screen {
-            Screen::Detail(r) => (
-                r.effective_shikimori_id(),
-                self.loading_details.contains(&detail_cache_key(r)),
-            ),
-            Screen::Home => (None, false),
+        let (sh_id, is_meta_loading, preferred_dub) = match &self.screen {
+            Screen::Detail(r) => {
+                let dub = self
+                    .find_watched_index(r)
+                    .map(|i| self.watched[i].preferred_dub.clone())
+                    .unwrap_or_default();
+                (
+                    r.effective_shikimori_id(),
+                    self.loading_details.contains(&detail_cache_key(r)),
+                    dub,
+                )
+            }
+            Screen::Home => (None, false, String::new()),
         };
 
         let al_eps: Vec<serde_json::Value> = self
@@ -3134,6 +3403,10 @@ impl AniLibertyApp {
                     "hls1080": ep.hls_1080,
                     "hls720": ep.hls_720,
                     "hls480": ep.hls_480,
+                    "openingStart": ep.opening.as_ref().and_then(|t| t.start),
+                    "openingStop": ep.opening.as_ref().and_then(|t| t.stop),
+                    "endingStart": ep.ending.as_ref().and_then(|t| t.start),
+                    "endingStop": ep.ending.as_ref().and_then(|t| t.stop),
                 })
             })
             .collect();
@@ -3175,6 +3448,7 @@ impl AniLibertyApp {
             "token": self.detail_session_token,
             "initialEpisode": self.pending_resume_episode.unwrap_or(1).max(1),
             "initialTimeSec": self.pending_resume_sec,
+            "preferredDub": preferred_dub,
             "loadingAl": self.al_episodes_loading,
             "loadingKodik": loading_kodik,
             "kodikError": kodik_error,
@@ -3285,6 +3559,11 @@ impl AniLibertyApp {
         if let Some(wv) = &self.player_webview {
             let _ = wv.set_visible(true);
         }
+
+        if self.request_host_focus {
+            self.request_host_focus = false;
+            focus_host_window();
+        }
     }
 }
 
@@ -3341,6 +3620,12 @@ fn apply_metadata_to_release(r: &mut AnimeRelease, meta: &FetchedMetadata) {
     }
     if r.genres.is_empty() && !meta.genres.is_empty() {
         r.genres = meta.genres.clone();
+    }
+    if r.trailer_url.is_none() && meta.trailer_url.is_some() {
+        r.trailer_url = meta.trailer_url.clone();
+    }
+    if r.trailer_watch_url.is_none() && meta.trailer_watch_url.is_some() {
+        r.trailer_watch_url = meta.trailer_watch_url.clone();
     }
 }
 
@@ -3433,6 +3718,12 @@ fn overwrite_release_with_metadata(r: &mut AnimeRelease, meta: &FetchedMetadata)
     if !meta.genres.is_empty() {
         r.genres = meta.genres.clone();
     }
+    if meta.trailer_url.is_some() {
+        r.trailer_url = meta.trailer_url.clone();
+    }
+    if meta.trailer_watch_url.is_some() {
+        r.trailer_watch_url = meta.trailer_watch_url.clone();
+    }
 }
 
 fn overwrite_watched_with_metadata(w: &mut WatchedEntry, meta: &FetchedMetadata) -> bool {
@@ -3477,6 +3768,51 @@ fn overwrite_watched_with_metadata(w: &mut WatchedEntry, meta: &FetchedMetadata)
         changed = true;
     }
     changed
+}
+
+#[cfg(target_os = "windows")]
+fn focus_host_window() {
+    extern "system" {
+        fn GetActiveWindow() -> *mut std::ffi::c_void;
+        fn GetFocus() -> *mut std::ffi::c_void;
+        fn SetFocus(hwnd: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    unsafe {
+        let active = GetActiveWindow();
+        if !active.is_null() && GetFocus() != active {
+            SetFocus(active);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn focus_host_window() {}
+
+#[cfg(target_os = "windows")]
+fn is_escape_pressed_for_this_process() -> bool {
+    extern "system" {
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+        fn GetForegroundWindow() -> *mut std::ffi::c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut std::ffi::c_void, lpdw_process_id: *mut u32)
+            -> u32;
+    }
+    unsafe {
+        if (GetAsyncKeyState(0x1B) as u16 & 0x8000) == 0 {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, &mut pid);
+        pid == std::process::id()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_escape_pressed_for_this_process() -> bool {
+    false
 }
 
 #[cfg(target_os = "windows")]
@@ -3614,6 +3950,51 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     background: transparent; border: 0; color: #00e5ff; cursor: pointer;
     height: auto; padding: 0 2px; font-size: 13px;
   }}
+  .auto-op-btn {{
+    background: #161d2e; color: #9ab0d6; border: 1px solid #2c3b5c;
+    padding: 0 8px; cursor: pointer; white-space: nowrap; flex-shrink: 0; font-size: 11.5px;
+  }}
+  .auto-op-btn.active {{
+    background: #143648; color: #00e5ff; border-color: #00e5ff; font-weight: 600;
+  }}
+  #skipSegmentBtn {{
+    position: absolute; right: 16px; bottom: 56px; z-index: 22; display: none;
+    height: 34px; padding: 0 14px; border-radius: 8px; cursor: pointer;
+    background: rgba(14, 24, 42, 0.92); color: #00e5ff;
+    border: 1.5px solid #00e5ff; font-weight: 700; font-size: 12.5px;
+    box-shadow: 0 0 16px rgba(0, 229, 255, 0.35);
+  }}
+  #skipSegmentBtn:hover {{
+    background: rgba(0, 229, 255, 0.2);
+  }}
+  #nextEpOverlay {{
+    position: absolute; right: 16px; bottom: 56px; z-index: 23; display: none;
+    align-items: center; gap: 10px; padding: 8px 12px; border-radius: 9px;
+    background: rgba(12, 18, 32, 0.92); border: 1px solid rgba(213, 0, 249, 0.7);
+    color: #eef5ff; font-size: 12.5px; box-shadow: 0 4px 18px rgba(0, 0, 0, 0.55);
+  }}
+  #nextEpNowBtn {{
+    background: #2b1644; color: #f5c8ff; border: 1px solid #d500f9;
+    padding: 0 9px; height: 26px; cursor: pointer; font-weight: 600;
+  }}
+  #nextEpCancelBtn {{
+    background: #232a3d; color: #c7d4ec; border: 1px solid #445376;
+    padding: 0 9px; height: 26px; cursor: pointer;
+  }}
+  #trailerOverlay {{
+    position: absolute; inset: 0; z-index: 30; display: none;
+    flex-direction: column; background: #05070c;
+  }}
+  #trailerHeader {{
+    height: 38px; flex: 0 0 38px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 10px; background: #121728; border-bottom: 1px solid #2b385a;
+  }}
+  #trailerTitle {{
+    font-size: 12.5px; font-weight: 600; color: #f5c8ff;
+  }}
+  #trailerFrame {{
+    flex: 1 1 auto; width: 100%; height: 100%; border: 0; background: #000;
+  }}
 </style>
 <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
 </head>
@@ -3632,10 +4013,27 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       <option value="720">720p</option>
       <option value="480">480p</option>
     </select>
+    <button id="autoSkipOpBtn" class="auto-op-btn" type="button" title="Автоматически пропускать опенинг">Автопропуск OP</button>
   </div>
   <div id="stage">
     <video id="hlsVideo" controls playsinline></video>
     <iframe id="kodikFrame" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="origin"></iframe>
+    <button id="skipSegmentBtn" type="button">Пропустить опенинг ⏭</button>
+    <div id="nextEpOverlay">
+      <span id="nextEpLabel">Следующая серия через 5...</span>
+      <button id="nextEpNowBtn" type="button">Сейчас ⏭</button>
+      <button id="nextEpCancelBtn" type="button">Отмена</button>
+    </div>
+    <div id="trailerOverlay">
+      <div id="trailerHeader">
+        <span id="trailerTitle">🎬 Трейлер</span>
+        <div style="display:flex; gap:6px;">
+          <button id="trailerExternalBtn" class="nav-btn" type="button">В браузере</button>
+          <button id="trailerCloseBtn" class="nav-btn" type="button">✕ Закрыть</button>
+        </div>
+      </div>
+      <iframe id="trailerFrame" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin"></iframe>
+    </div>
     <div id="noticeBanner">
       <span id="noticeText"></span>
       <button id="noticeClose" type="button">✕</button>
@@ -3657,8 +4055,18 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   const prevEpBtn = document.getElementById('prevEpBtn');
   const nextEpBtn = document.getElementById('nextEpBtn');
   const qualitySelect = document.getElementById('qualitySelect');
+  const autoSkipOpBtn = document.getElementById('autoSkipOpBtn');
   const video = document.getElementById('hlsVideo');
   const kodikFrame = document.getElementById('kodikFrame');
+  const skipSegmentBtn = document.getElementById('skipSegmentBtn');
+  const nextEpOverlay = document.getElementById('nextEpOverlay');
+  const nextEpLabel = document.getElementById('nextEpLabel');
+  const nextEpNowBtn = document.getElementById('nextEpNowBtn');
+  const nextEpCancelBtn = document.getElementById('nextEpCancelBtn');
+  const trailerOverlay = document.getElementById('trailerOverlay');
+  const trailerFrame = document.getElementById('trailerFrame');
+  const trailerExternalBtn = document.getElementById('trailerExternalBtn');
+  const trailerCloseBtn = document.getElementById('trailerCloseBtn');
   const statusOverlay = document.getElementById('statusOverlay');
   const statusText = document.getElementById('statusText');
   const retryBtn = document.getElementById('retryBtn');
@@ -3669,6 +4077,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   let voices = [];
   let activeVoiceId = null;
   let activeKind = null;
+  let userSelectedVoice = false;
   let currentEpisode = Math.max(1, Number(state.initialEpisode) || 1);
   let pendingSeekSec = Math.max(0, Number(state.initialTimeSec) || 0);
   let selectedQuality = 1080;
@@ -3681,6 +4090,92 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   let noticeTimer = null;
   let activeStreamKey = '';
   let activeKodikSrc = '';
+  let autoSkipOp = false;
+  try {{ autoSkipOp = localStorage.getItem('lainy_auto_skip_op') === '1'; }} catch (_) {{}}
+  let autoSkippedOpEp = -1;
+  let currentSkipTargetSec = null;
+  let nextEpTimer = null;
+  let nextEpCountdown = 0;
+  let nextEpCancelledForEp = -1;
+  let trailerWatchUrl = '';
+
+  function syncAutoSkipBtn() {{
+    autoSkipOpBtn.classList.toggle('active', autoSkipOp);
+    autoSkipOpBtn.textContent = autoSkipOp ? 'Автопропуск OP: ВКЛ' : 'Автопропуск OP';
+  }}
+  syncAutoSkipBtn();
+  autoSkipOpBtn.addEventListener('click', () => {{
+    autoSkipOp = !autoSkipOp;
+    try {{ localStorage.setItem('lainy_auto_skip_op', autoSkipOp ? '1' : '0'); }} catch (_) {{}}
+    syncAutoSkipBtn();
+  }});
+
+  function hideSkipSegmentBtn() {{
+    currentSkipTargetSec = null;
+    skipSegmentBtn.style.display = 'none';
+  }}
+
+  function cancelAutoNextCountdown(markCancelled) {{
+    if (nextEpTimer) {{
+      clearInterval(nextEpTimer);
+      nextEpTimer = null;
+    }}
+    nextEpCountdown = 0;
+    nextEpOverlay.style.display = 'none';
+    if (markCancelled) {{
+      nextEpCancelledForEp = currentEpisode;
+    }}
+  }}
+
+  function startAutoNextCountdown(startFromSec) {{
+    const maxEp = computeMaxEpisodes();
+    if (currentEpisode >= maxEp || nextEpCancelledForEp === currentEpisode) return;
+    if (nextEpTimer) return;
+    nextEpCountdown = Math.max(1, Math.min(5, Math.ceil(startFromSec || 5)));
+    nextEpLabel.textContent = 'Следующая серия через ' + nextEpCountdown + '...';
+    nextEpOverlay.style.display = 'flex';
+    nextEpTimer = setInterval(() => {{
+      nextEpCountdown -= 1;
+      if (nextEpCountdown <= 0) {{
+        cancelAutoNextCountdown(false);
+        switchEpisode(currentEpisode + 1);
+      }} else {{
+        nextEpLabel.textContent = 'Следующая серия через ' + nextEpCountdown + '...';
+      }}
+    }}, 1000);
+  }}
+
+  nextEpCancelBtn.addEventListener('click', () => cancelAutoNextCountdown(true));
+  nextEpNowBtn.addEventListener('click', () => {{
+    cancelAutoNextCountdown(false);
+    switchEpisode(currentEpisode + 1);
+  }});
+
+  skipSegmentBtn.addEventListener('click', () => {{
+    if (currentSkipTargetSec !== null && Number.isFinite(currentSkipTargetSec)) {{
+      try {{
+        video.currentTime = currentSkipTargetSec;
+      }} catch (_) {{}}
+      hideSkipSegmentBtn();
+    }}
+  }});
+
+  window.__lainyOpenTrailer = function(embedUrl, watchUrl) {{
+    trailerWatchUrl = watchUrl || embedUrl || '';
+    try {{ video.pause(); }} catch (_) {{}}
+    trailerFrame.src = embedUrl || watchUrl || 'about:blank';
+    trailerOverlay.style.display = 'flex';
+  }};
+  window.__lainyCloseTrailer = function() {{
+    trailerOverlay.style.display = 'none';
+    trailerFrame.src = 'about:blank';
+  }};
+  trailerCloseBtn.addEventListener('click', window.__lainyCloseTrailer);
+  trailerExternalBtn.addEventListener('click', () => {{
+    if (trailerWatchUrl) {{
+      sendIpc({{ type: 'open_external', browser_url: trailerWatchUrl }});
+    }}
+  }});
 
   function sendIpc(payload) {{
     try {{
@@ -3747,6 +4242,25 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       }});
     }});
     return list;
+  }}
+
+  function findVoiceByPreferredDub(pref) {{
+    const p = (pref || '').trim().toLowerCase();
+    if (!p) return null;
+    let found = voices.find(v => v.label.trim().toLowerCase() === p);
+    if (found) return found;
+    if (p.indexOf('anilibria') !== -1 && p.indexOf('kodik') === -1) {{
+      found = voices.find(v => v.kind === 'al');
+      if (found) return found;
+    }}
+    const basePref = p.replace(/\s*\(субтитры\)\s*/g, '').replace(/\s*\(kodik\)\s*/g, '').trim();
+    if (basePref) {{
+      found = voices.find(v => {{
+        const vl = v.label.trim().toLowerCase();
+        return vl === basePref || vl.indexOf(basePref) === 0 || basePref.indexOf(vl) === 0;
+      }});
+    }}
+    return found || null;
   }}
 
   function getActiveVoice() {{
@@ -4023,6 +4537,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
         episode: currentEpisode,
         time: 0,
         voice: v.label,
+        save_dub: true,
         browser_url: browserUrl
       }});
     }}
@@ -4032,6 +4547,32 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     voices = buildVoices(state);
     renderVoiceSelect();
     renderEpisodeSelect();
+
+    const prefVoice = !userSelectedVoice ? findVoiceByPreferredDub(state.preferredDub) : null;
+    if (prefVoice) {{
+      if (activeVoiceId !== prefVoice.id) {{
+        if (deferredPickTimer) {{ clearTimeout(deferredPickTimer); deferredPickTimer = null; }}
+        activateVoice(prefVoice.id, {{ userAction: false }});
+      }}
+      return;
+    }}
+
+    if (!userSelectedVoice && (state.preferredDub || '').trim() && (state.loadingAl || state.loadingKodik)) {{
+      const elapsed = Date.now() - openedAtMs;
+      const waitMs = Math.max(0, 3000 - elapsed);
+      if (waitMs > 0) {{
+        showStatus('Восстановление выбранной озвучки...', false);
+        if (!deferredPickTimer) {{
+          deferredPickTimer = setTimeout(() => {{
+            deferredPickTimer = null;
+            state.loadingAl = false;
+            state.loadingKodik = false;
+            evaluateSelection();
+          }}, waitMs);
+        }}
+        return;
+      }}
+    }}
 
     if (activeVoiceId && voices.some(v => v.id === activeVoiceId)) {{
       return;
@@ -4075,7 +4616,8 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     state = nextState;
     voices = buildVoices(state);
     const hasAlNow = voices.some(v => v.kind === 'al');
-    if (!activeVoiceId || (!hadAl && hasAlNow && activeKind !== 'kodik')) {{
+    const prefNow = !userSelectedVoice ? findVoiceByPreferredDub(state.preferredDub) : null;
+    if (!activeVoiceId || (prefNow && activeVoiceId !== prefNow.id) || (!hadAl && hasAlNow && activeKind !== 'kodik')) {{
       evaluateSelection();
     }} else {{
       renderVoiceSelect();
@@ -4085,7 +4627,12 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
 
   voiceSelect.addEventListener('change', () => {{
     if (voiceSelect.value) {{
+      userSelectedVoice = true;
+      const v = voices.find(item => item.id === voiceSelect.value);
+      if (v) state.preferredDub = v.label;
       pendingSeekSec = 0;
+      cancelAutoNextCountdown(false);
+      hideSkipSegmentBtn();
       activateVoice(voiceSelect.value, {{ userAction: true, forceReload: true }});
     }}
   }});
@@ -4096,6 +4643,10 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (clamped === currentEpisode) return;
     currentEpisode = clamped;
     pendingSeekSec = 0;
+    autoSkippedOpEp = -1;
+    nextEpCancelledForEp = -1;
+    cancelAutoNextCountdown(false);
+    hideSkipSegmentBtn();
     renderEpisodeSelect();
     const v = getActiveVoice();
     const bUrl = v && v.kind === 'kodik'
@@ -4147,9 +4698,50 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   video.addEventListener('timeupdate', () => {{
     if (activeKind !== 'al') return;
     const now = Date.now();
+    const t = Number(video.currentTime) || 0;
+    const dur = Number(video.duration) || 0;
     if (now - lastProgressMs >= 10000) {{
       lastProgressMs = now;
-      sendIpc({{ type: 'progress', episode: currentEpisode, time: Math.max(0, Math.floor(video.currentTime || 0)) }});
+      sendIpc({{ type: 'progress', episode: currentEpisode, time: Math.max(0, Math.floor(t)) }});
+    }}
+
+    const epObj = pickAlEpisodeObject(currentEpisode);
+    let shownSkip = false;
+    if (epObj && epObj.openingStart != null && epObj.openingStop != null && epObj.openingStop > epObj.openingStart + 2) {{
+      if (t >= epObj.openingStart && t < epObj.openingStop - 1) {{
+        if (autoSkipOp && autoSkippedOpEp !== currentEpisode) {{
+          autoSkippedOpEp = currentEpisode;
+          try {{ video.currentTime = epObj.openingStop; }} catch (_) {{}}
+          showNotice('Опенинг пропущен');
+          hideSkipSegmentBtn();
+        }} else {{
+          currentSkipTargetSec = epObj.openingStop;
+          skipSegmentBtn.textContent = 'Пропустить опенинг ⏭';
+          skipSegmentBtn.style.display = 'inline-block';
+          shownSkip = true;
+        }}
+      }}
+    }}
+    if (!shownSkip && epObj && epObj.endingStart != null && epObj.endingStop != null && epObj.endingStop > epObj.endingStart + 2) {{
+      if (t >= epObj.endingStart && t < epObj.endingStop - 1) {{
+        currentSkipTargetSec = epObj.endingStop;
+        skipSegmentBtn.textContent = 'Пропустить эндинг ⏭';
+        skipSegmentBtn.style.display = 'inline-block';
+        shownSkip = true;
+      }}
+    }}
+    if (!shownSkip) {{
+      hideSkipSegmentBtn();
+    }}
+
+    if (dur > 15 && !video.paused && !video.ended && currentEpisode < computeMaxEpisodes() && nextEpCancelledForEp !== currentEpisode) {{
+      const rem = dur - t;
+      if (rem > 0.1 && rem <= 5.2) {{
+        nextEpOverlay.style.display = 'flex';
+        nextEpLabel.textContent = 'Следующая серия через ' + Math.max(1, Math.ceil(rem)) + '...';
+      }} else if (!nextEpTimer) {{
+        nextEpOverlay.style.display = 'none';
+      }}
     }}
   }});
 
@@ -4160,8 +4752,17 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   }});
 
   video.addEventListener('ended', () => {{
+    hideSkipSegmentBtn();
     if (activeKind === 'al') {{
       sendIpc({{ type: 'ended', episode: currentEpisode, time: Math.max(0, Math.floor(video.duration || video.currentTime || 0)) }});
+      if (currentEpisode < computeMaxEpisodes() && nextEpCancelledForEp !== currentEpisode) {{
+        if (nextEpOverlay.style.display === 'flex' && !nextEpTimer) {{
+          nextEpOverlay.style.display = 'none';
+          switchEpisode(currentEpisode + 1);
+        }} else {{
+          startAutoNextCountdown(5);
+        }}
+      }}
     }}
   }});
 
@@ -4172,7 +4773,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   document.addEventListener('fullscreenchange', handleDomFsChange, true);
   document.addEventListener('webkitfullscreenchange', handleDomFsChange, true);
 
-  video.addEventListener('dblclick', () => {{
+  function togglePlayerFullscreen() {{
     if (document.fullscreenElement || document.webkitFullscreenElement) {{
       (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {{}});
       sendIpc('exit_fullscreen');
@@ -4180,7 +4781,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       sendIpc('exit_fullscreen');
     }} else {{
       const req = video.requestFullscreen || video.webkitRequestFullscreen;
-      if (req) {{
+      if (activeKind === 'al' && req) {{
         Promise.resolve(req.call(video)).catch(() => {{
           sendIpc('toggle_fullscreen');
         }});
@@ -4188,14 +4789,59 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
         sendIpc('toggle_fullscreen');
       }}
     }}
-  }});
+  }}
+
+  video.addEventListener('dblclick', togglePlayerFullscreen);
+
+  function isEditableTarget(el) {{
+    if (!el) return false;
+    const tag = (el.tagName || '').toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
+  }}
 
   document.addEventListener('keydown', (e) => {{
     if (e.key === 'Escape') {{
+      if (trailerOverlay.style.display === 'flex') {{
+        window.__lainyCloseTrailer();
+        return;
+      }}
       if (document.fullscreenElement || document.webkitFullscreenElement) {{
         (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {{}});
       }}
       sendIpc('exit_fullscreen');
+      return;
+    }}
+    if (e.ctrlKey || e.metaKey || e.altKey || isEditableTarget(document.activeElement)) return;
+    if (e.code === 'Space') {{
+      if (activeKind === 'al') {{
+        e.preventDefault();
+        if (video.paused || video.ended) video.play().catch(() => {{}});
+        else video.pause();
+      }}
+    }} else if (e.code === 'ArrowLeft') {{
+      if (activeKind === 'al') {{
+        e.preventDefault();
+        const step = e.shiftKey ? 15 : 5;
+        video.currentTime = Math.max(0, (Number(video.currentTime) || 0) - step);
+      }}
+    }} else if (e.code === 'ArrowRight') {{
+      if (activeKind === 'al') {{
+        e.preventDefault();
+        const step = e.shiftKey ? 15 : 5;
+        const dur = Number.isFinite(video.duration) ? video.duration : ((Number(video.currentTime) || 0) + step);
+        video.currentTime = Math.min(dur, (Number(video.currentTime) || 0) + step);
+      }}
+    }} else if (e.code === 'KeyF') {{
+      e.preventDefault();
+      togglePlayerFullscreen();
+    }} else if (e.code === 'KeyM') {{
+      if (activeKind === 'al') {{
+        e.preventDefault();
+        video.muted = !video.muted;
+      }}
+    }} else if (e.code === 'KeyN') {{
+      e.preventDefault();
+      switchEpisode(currentEpisode + 1);
     }}
   }}, true);
 
@@ -4240,6 +4886,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       }}
     }} else if (msg.key === 'kodik_player_video_ended') {{
       sendIpc({{ type: 'ended', episode: currentEpisode, time: 0 }});
+      startAutoNextCountdown(5);
     }}
   }});
 

@@ -2,6 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 pub const BASE_URL: &str = "https://aniliberty.top";
 pub const SHIKIMORI_BASE_URL: &str = "https://shikimori.one";
+pub const SHIKIMORI_FALLBACK_URL: &str = "https://shikimori.io";
 
 pub const STATUS_WATCHING: &str = "watching";
 pub const STATUS_PLANNED: &str = "planned";
@@ -121,6 +122,18 @@ pub struct AnimeRelease {
     pub shikimori_id: Option<u64>,
     #[serde(default)]
     pub genres: Vec<String>,
+    #[serde(default)]
+    pub trailer_url: Option<String>,
+    #[serde(default)]
+    pub trailer_watch_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct EpisodeTimeRange {
+    #[serde(default)]
+    pub start: Option<f64>,
+    #[serde(default)]
+    pub stop: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -135,6 +148,10 @@ pub struct AnimeEpisode {
     pub hls_720: Option<String>,
     #[serde(default)]
     pub hls_1080: Option<String>,
+    #[serde(default)]
+    pub opening: Option<EpisodeTimeRange>,
+    #[serde(default)]
+    pub ending: Option<EpisodeTimeRange>,
 }
 
 impl AnimeRelease {
@@ -245,6 +262,8 @@ pub struct WatchedEntry {
     pub rating: Option<u8>,
     #[serde(default, deserialize_with = "deserialize_string_default")]
     pub note: String,
+    #[serde(default, deserialize_with = "deserialize_string_default")]
+    pub preferred_dub: String,
     #[serde(default)]
     pub total_episodes: u32,
     #[serde(default)]
@@ -274,6 +293,7 @@ impl Default for WatchedEntry {
             timestamp_sec: 0,
             rating: None,
             note: String::new(),
+            preferred_dub: String::new(),
             total_episodes: 0,
             known_released_episodes: 0,
             has_new_episode: false,
@@ -361,6 +381,8 @@ impl From<&WatchedEntry> for AnimeRelease {
                 }
             }),
             genres: w.genres.clone(),
+            trailer_url: None,
+            trailer_watch_url: None,
         }
     }
 }
@@ -394,17 +416,24 @@ pub struct ShikimoriAnime {
     pub episodes_aired: Option<u32>,
 }
 
-pub fn normalize_shikimori_url(path: &str) -> String {
-    let fixed = path
-        .replace("https://shikimori.io/", &format!("{SHIKIMORI_BASE_URL}/"))
-        .replace("http://shikimori.io/", &format!("{SHIKIMORI_BASE_URL}/"));
-    if fixed.starts_with("http://") || fixed.starts_with("https://") {
-        fixed
-    } else if fixed.starts_with('/') {
-        format!("{SHIKIMORI_BASE_URL}{fixed}")
+pub fn normalize_shikimori_url_with_base(path: &str, base: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
     } else {
-        format!("{SHIKIMORI_BASE_URL}/{fixed}")
+        let base_clean = base.trim_end_matches('/');
+        if trimmed.starts_with('/') {
+            format!("{base_clean}{trimmed}")
+        } else {
+            format!("{base_clean}/{trimmed}")
+        }
     }
+}
+
+pub fn normalize_shikimori_url(path: &str) -> String {
+    normalize_shikimori_url_with_base(path, SHIKIMORI_BASE_URL)
 }
 
 fn map_shikimori_kind(kind: &str) -> &str {
@@ -419,52 +448,55 @@ fn map_shikimori_kind(kind: &str) -> &str {
     }
 }
 
-impl From<ShikimoriAnime> for AnimeRelease {
-    fn from(s: ShikimoriAnime) -> Self {
-        let main = s
+impl ShikimoriAnime {
+    pub fn into_release_with_base(self, base: &str) -> AnimeRelease {
+        let main = self
             .russian
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| s.name.clone());
+            .unwrap_or_else(|| self.name.clone());
 
-        let year = s
+        let year = self
             .aired_on
             .as_deref()
             .and_then(|d| d.get(0..4))
             .and_then(|y| y.parse::<u32>().ok());
 
-        let kind_label = s
+        let kind_label = self
             .kind
             .as_deref()
             .map(map_shikimori_kind)
             .filter(|k| !k.is_empty())
             .map(str::to_string);
 
-        let poster = s.image.map(|img| Poster {
-            src: img.original.as_deref().map(normalize_shikimori_url),
+        let poster = self.image.map(|img| Poster {
+            src: img
+                .original
+                .as_deref()
+                .map(|p| normalize_shikimori_url_with_base(p, base)),
             preview: img
                 .preview
                 .as_deref()
                 .or(img.original.as_deref())
-                .map(normalize_shikimori_url),
+                .map(|p| normalize_shikimori_url_with_base(p, base)),
             thumbnail: img
                 .preview
                 .as_deref()
                 .or(img.x96.as_deref())
-                .map(normalize_shikimori_url),
+                .map(|p| normalize_shikimori_url_with_base(p, base)),
         });
 
-        Self {
-            id: s.id,
+        AnimeRelease {
+            id: self.id,
             source: AnimeSource::Shikimori,
             name: AnimeName {
                 main,
-                english: if s.name.is_empty() {
+                english: if self.name.is_empty() {
                     None
                 } else {
-                    Some(s.name)
+                    Some(self.name)
                 },
                 alternative: None,
             },
@@ -473,12 +505,20 @@ impl From<ShikimoriAnime> for AnimeRelease {
                 description: Some(k),
             }),
             year,
-            episodes_total: s.episodes.filter(|&e| e > 0),
+            episodes_total: self.episodes.filter(|&e| e > 0),
             age_rating: None,
             description: None,
             poster,
-            shikimori_id: Some(s.id).filter(|&id| id > 0),
+            shikimori_id: Some(self.id).filter(|&id| id > 0),
             genres: Vec::new(),
+            trailer_url: None,
+            trailer_watch_url: None,
         }
+    }
+}
+
+impl From<ShikimoriAnime> for AnimeRelease {
+    fn from(s: ShikimoriAnime) -> Self {
+        s.into_release_with_base(SHIKIMORI_BASE_URL)
     }
 }

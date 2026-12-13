@@ -3,8 +3,10 @@ package com.aniliberty.tracker
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.PictureInPictureParams
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -17,6 +19,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.util.Rational
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -104,12 +107,14 @@ class MainActivity : Activity() {
     private lateinit var watchedListView: ListView
 
     // Detail UI references
+    private lateinit var detailContainer: LinearLayout
     private lateinit var detailPoster: ImageView
     private lateinit var detailTitle: TextView
     private lateinit var detailEngTitle: TextView
     private lateinit var detailChipsRow: LinearLayout
     private lateinit var detailGenresText: TextView
     private lateinit var detailDesc: TextView
+    private lateinit var detailTrailerBtn: TextView
     private lateinit var detailRefreshBtn: TextView
     private lateinit var detailStatusRow: LinearLayout
     private lateinit var detailRatingRow: LinearLayout
@@ -119,7 +124,11 @@ class MainActivity : Activity() {
     // Online Player UI references
     private lateinit var playerContainer: FrameLayout
     private lateinit var detailWebView: WebView
+    private lateinit var playerPipBtn: TextView
     private lateinit var playerOpenBrowserBtn: TextView
+    private var defaultPlayerHeightPx = 0
+    private var isPlayerPlaying = false
+    private var isInPipMode = false
 
     private var currentDetailToken = 0L
     private var isMetaFetching = false
@@ -145,8 +154,8 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_EXPORT_TXT = 1001
         private const val REQ_IMPORT_TXT = 1002
-        private const val APP_VERSION = "v1.4.0"
-        private const val APP_VERSION_NUM = "1.4.0"
+        private const val APP_VERSION = "v1.5.0"
+        private const val APP_VERSION_NUM = "1.5.0"
         private const val GITHUB_OWNER = "Lainy1"
         private const val GITHUB_REPO = "lainy-anime-tracker"
         private const val AUTO_SYNC_INTERVAL_MS = 300_000L
@@ -186,11 +195,69 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        flushPendingDetailNote()
         stopAutoSyncLoop()
         if (isDirty && session != null && !cloudBusy) {
             dirtyPushRunnable?.let { mainHandler.removeCallbacks(it) }
             dirtyPushRunnable = null
             pushCloudSnapshotAsync()
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            ::detailView.isInitialized &&
+            detailView.visibility == View.VISIBLE &&
+            (isPlayerPlaying || customVideoView != null)
+        ) {
+            enterPipMode()
+        }
+    }
+
+    private fun enterPipMode() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        try {
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 9))
+                .build()
+            enterPictureInPictureMode(params)
+        } catch (_: Exception) {
+            showToast("PiP недоступен на этом устройстве")
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipMode = isInPictureInPictureMode
+        if (!::detailContainer.isInitialized || !::playerContainer.isInitialized) return
+
+        for (i in 0 until detailContainer.childCount) {
+            val child = detailContainer.getChildAt(i)
+            if (child !== playerContainer) {
+                child.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
+            }
+        }
+        if (isInPictureInPictureMode) {
+            rootContainer.setPadding(0, 0, 0, 0)
+            detailContainer.setPadding(0, 0, 0, 0)
+            playerContainer.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                resources.displayMetrics.heightPixels.coerceAtLeast(dp(180))
+            )
+            detailView.scrollTo(0, 0)
+            detailWebView.evaluateJavascript("window.__lainySetPipMode && window.__lainySetPipMode(true);", null)
+        } else {
+            detailContainer.setPadding(dp(14), dp(12), dp(14), dp(24))
+            playerContainer.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                defaultPlayerHeightPx.coerceAtLeast(dp(250))
+            ).apply { topMargin = dp(8) }
+            rootContainer.requestApplyInsets()
+            detailWebView.evaluateJavascript("window.__lainySetPipMode && window.__lainySetPipMode(false);", null)
         }
     }
 
@@ -574,6 +641,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(24))
         }
+        detailContainer = container
 
         val topDetailRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -589,11 +657,17 @@ class MainActivity : Activity() {
         val spacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
         }
+        detailTrailerBtn = makeChipButton("🎬 Трейлер", "#2A143A", "#FFC8F5") {
+            openCurrentTrailer()
+        }.apply {
+            visibility = View.GONE
+        }
         detailRefreshBtn = makeChipButton("↻ Обновить данные", "#142230", "#00E5FF") {
             forceRefreshCurrentDetail()
         }
         topDetailRow.addView(backBtn)
         topDetailRow.addView(spacer)
+        topDetailRow.addView(detailTrailerBtn, marginEndParams(dp(6)))
         topDetailRow.addView(detailRefreshBtn)
         container.addView(topDetailRow)
 
@@ -679,12 +753,21 @@ class MainActivity : Activity() {
             highlightColor = Color.parseColor("#4D00E5FF")
             textSize = 13.5f
             isSingleLine = true
+            isEnabled = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             background = roundedBg(Color.parseColor("#181C28"), 8, Color.parseColor("#323B54"))
             setPadding(dp(12), dp(8), dp(12), dp(8))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) }
+        }
+        detailNoteInput.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) {
+                flushPendingDetailNote()
+            }
         }
         detailNoteInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -693,9 +776,12 @@ class MainActivity : Activity() {
                 if (suppressNoteWatcher) return
                 val text = s?.toString() ?: ""
                 noteSaveRunnable?.let { mainHandler.removeCallbacks(it) }
-                val r = Runnable { saveDetailNote(text) }
+                val r = Runnable {
+                    noteSaveRunnable = null
+                    saveDetailNote(text)
+                }
                 noteSaveRunnable = r
-                mainHandler.postDelayed(r, 400L)
+                mainHandler.postDelayed(r, 1200L)
             }
         })
         container.addView(detailNoteInput)
@@ -740,6 +826,11 @@ class MainActivity : Activity() {
             setTextColor(Color.parseColor("#F0F4FA"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        playerPipBtn = makeChipButton("⧉ PiP", "#142C3A", "#00E5FF") {
+            enterPipMode()
+        }.apply {
+            visibility = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) View.VISIBLE else View.GONE
+        }
         playerOpenBrowserBtn = makeChipButton("В браузере", "#1B2234", "#DCE6FA") {
             val url = currentBrowserUrl ?: return@makeChipButton
             try {
@@ -749,11 +840,13 @@ class MainActivity : Activity() {
             }
         }
         playerHeaderRow.addView(playerTitle)
+        playerHeaderRow.addView(playerPipBtn, marginEndParams(dp(6)))
         playerHeaderRow.addView(playerOpenBrowserBtn)
         container.addView(playerHeaderRow)
 
         val playerWidthPx = (resources.displayMetrics.widthPixels - dp(28)).coerceAtLeast(dp(240))
         val playerHeightPx = (playerWidthPx * 9 / 16 + dp(42)).coerceAtLeast(dp(250))
+        defaultPlayerHeightPx = playerHeightPx
         playerContainer = FrameLayout(this).apply {
             background = roundedBg(Color.parseColor("#080A0F"), 8, Color.parseColor("#2A3244"))
             layoutParams = LinearLayout.LayoutParams(
@@ -801,14 +894,36 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
-        fun onVoiceChange(episode: Int, sec: Int, voice: String?, browserUrl: String?) {
+        fun onVoiceChange(episode: Int, sec: Int, voice: String?, browserUrl: String?, saveDub: Boolean) {
             mainHandler.post {
                 if (!browserUrl.isNullOrBlank()) {
                     currentBrowserUrl = browserUrl
                     updateBrowserButtonVisibility()
                 }
+                if (saveDub && !voice.isNullOrBlank()) {
+                    savePreferredDub(voice)
+                }
                 if (episode > 0) {
                     handlePlayerProgress(episode, sec.coerceAtLeast(0), ended = false)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onPlaybackState(playing: Boolean) {
+            mainHandler.post {
+                isPlayerPlaying = playing
+            }
+        }
+
+        @JavascriptInterface
+        fun openExternalUrl(url: String?) {
+            val u = url?.trim()?.takeIf { it.isNotEmpty() } ?: return
+            mainHandler.post {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)))
+                } catch (_: Exception) {
+                    showToast("Не удалось открыть браузер")
                 }
             }
         }
@@ -1053,8 +1168,11 @@ class MainActivity : Activity() {
     }
 
     private fun openDetail(release: AnimeRelease) {
+        flushPendingDetailNote()
+        detailNoteInput.clearFocus()
         val token = ++currentDetailToken
         currentDetail = release
+        isPlayerPlaying = false
         homeView.visibility = View.GONE
         detailView.visibility = View.VISIBLE
         detailView.scrollTo(0, 0)
@@ -1081,6 +1199,13 @@ class MainActivity : Activity() {
                 pendingResumeEpisode = existing.currentEpisode
                 pendingResumeSec = existing.timestampSec
             }
+            suppressNoteWatcher = true
+            detailNoteInput.setText(existing.note)
+            suppressNoteWatcher = false
+        } else {
+            suppressNoteWatcher = true
+            detailNoteInput.setText("")
+            suppressNoteWatcher = false
         }
 
         detailTitle.text = release.displayTitle()
@@ -1090,6 +1215,7 @@ class MainActivity : Activity() {
 
         ImageLoader.loadInto(this, release.posterUrl ?: release.thumbUrl, detailPoster, 500)
         renderDetailMeta(release)
+        updateTrailerButton(release)
 
         // Reset unified player state
         kodikLoading = false
@@ -1104,9 +1230,11 @@ class MainActivity : Activity() {
         val initialShId = release.effectiveShikimoriId()
         val suspectAlMeta = release.id == 0L &&
             (release.posterUrl?.contains("aniliberty", ignoreCase = true) == true)
+        val needsTrailerFetch = release.trailerUrl.isNullOrBlank() && release.trailerWatchUrl.isNullOrBlank()
         val needsMetaFetch = initialShId == null ||
             release.posterUrl.isNullOrBlank() ||
             release.description.isNullOrBlank() ||
+            needsTrailerFetch ||
             suspectAlMeta
         isMetaFetching = needsMetaFetch
 
@@ -1128,6 +1256,23 @@ class MainActivity : Activity() {
 
         updatePlayerUi()
         updateDetailControls()
+    }
+
+    private fun updateTrailerButton(release: AnimeRelease?) {
+        val hasTrailer = release != null && (!release.trailerUrl.isNullOrBlank() || !release.trailerWatchUrl.isNullOrBlank())
+        detailTrailerBtn.visibility = if (hasTrailer) View.VISIBLE else View.GONE
+    }
+
+    private fun openCurrentTrailer() {
+        val rel = currentDetail ?: return
+        val embedUrl = rel.trailerUrl?.takeIf { it.isNotBlank() } ?: rel.trailerWatchUrl?.takeIf { it.isNotBlank() } ?: return
+        val watchUrl = rel.trailerWatchUrl?.takeIf { it.isNotBlank() } ?: embedUrl
+        val qEmbed = JSONObject.quote(embedUrl)
+        val qWatch = JSONObject.quote(watchUrl)
+        detailWebView.evaluateJavascript("window.__lainyOpenTrailer && window.__lainyOpenTrailer($qEmbed, $qWatch);", null)
+        detailView.post {
+            detailView.smoothScrollTo(0, playerContainer.top)
+        }
     }
 
     private fun forceRefreshCurrentDetail() {
@@ -1251,9 +1396,12 @@ class MainActivity : Activity() {
                         year = if (forceOverwrite) (meta.year ?: active.year) else (active.year ?: meta.year),
                         releaseType = if (forceOverwrite) (meta.releaseType ?: active.releaseType) else (active.releaseType ?: meta.releaseType),
                         ageRating = if (forceOverwrite) (meta.ageRating ?: active.ageRating) else (active.ageRating ?: meta.ageRating),
-                        genres = if (forceOverwrite && meta.genres.isNotEmpty()) meta.genres else if (active.genres.isNotEmpty()) active.genres else meta.genres
+                        genres = if (forceOverwrite && meta.genres.isNotEmpty()) meta.genres else if (active.genres.isNotEmpty()) active.genres else meta.genres,
+                        trailerUrl = if (forceOverwrite) (meta.trailerUrl ?: active.trailerUrl) else (active.trailerUrl ?: meta.trailerUrl),
+                        trailerWatchUrl = if (forceOverwrite) (meta.trailerWatchUrl ?: active.trailerWatchUrl) else (active.trailerWatchUrl ?: meta.trailerWatchUrl)
                     )
                     currentDetail = updatedRelease
+                    updateTrailerButton(updatedRelease)
                     if ((forceOverwrite || updatedRelease.posterUrl != active.posterUrl) && !updatedRelease.posterUrl.isNullOrBlank()) {
                         ImageLoader.loadInto(this, updatedRelease.posterUrl, detailPoster, 500)
                     }
@@ -1382,6 +1530,10 @@ class MainActivity : Activity() {
 
     private fun buildUnifiedPlayerStateJson(): String {
         val shId = currentDetail?.effectiveShikimoriId()
+        val preferredDub = currentDetail?.let { rel ->
+            val idx = findWatchedIndex(rel)
+            if (idx >= 0) watched[idx].preferredDub else ""
+        } ?: ""
         val alArr = JSONArray()
         for ((idx, ep) in alEpisodes.withIndex()) {
             val ord = ep.ordinal?.let { Math.round(it).toInt().coerceAtLeast(1) } ?: (idx + 1)
@@ -1396,6 +1548,10 @@ class MainActivity : Activity() {
                     put("hls1080", ep.hls1080 ?: JSONObject.NULL)
                     put("hls720", ep.hls720 ?: JSONObject.NULL)
                     put("hls480", ep.hls480 ?: JSONObject.NULL)
+                    put("openingStart", ep.openingStart ?: JSONObject.NULL)
+                    put("openingStop", ep.openingStop ?: JSONObject.NULL)
+                    put("endingStart", ep.endingStart ?: JSONObject.NULL)
+                    put("endingStop", ep.endingStop ?: JSONObject.NULL)
                 }
             )
         }
@@ -1431,6 +1587,7 @@ class MainActivity : Activity() {
             put("token", currentDetailToken)
             put("initialEpisode", (pendingResumeEpisode ?: 1).coerceAtLeast(1))
             put("initialTimeSec", pendingResumeSec.coerceAtLeast(0))
+            put("preferredDub", preferredDub)
             put("loadingAl", alEpisodesLoading)
             put("loadingKodik", isLoadingKodik)
             put("kodikError", effectiveKodikErr ?: JSONObject.NULL)
@@ -1528,6 +1685,44 @@ class MainActivity : Activity() {
     color: #B8F6FF; border-radius: 6px; padding: 5px 10px; font-size: 11.5px;
   }
   #noticeClose { background: transparent; border: 0; color: #00E5FF; height: auto; padding: 0 4px; font-size: 13px; }
+  .auto-op-btn {
+    background: #161D2E; color: #9AB0D6; border: 1px solid #2C3B5C;
+    padding: 0 7px; white-space: nowrap; flex-shrink: 0; font-size: 11px;
+  }
+  .auto-op-btn.active {
+    background: #143648; color: #00E5FF; border-color: #00E5FF; font-weight: 700;
+  }
+  #skipSegmentBtn {
+    position: absolute; right: 10px; bottom: 48px; z-index: 22; display: none;
+    height: 32px; padding: 0 12px; border-radius: 8px;
+    background: rgba(14, 24, 42, 0.92); color: #00E5FF;
+    border: 1.5px solid #00E5FF; font-weight: 700; font-size: 12px;
+    box-shadow: 0 0 14px rgba(0, 229, 255, 0.35);
+  }
+  #nextEpOverlay {
+    position: absolute; right: 10px; bottom: 48px; z-index: 23; display: none;
+    align-items: center; gap: 8px; padding: 7px 10px; border-radius: 8px;
+    background: rgba(12, 18, 32, 0.92); border: 1px solid rgba(213, 0, 249, 0.7);
+    color: #EEF5FF; font-size: 12px;
+  }
+  #nextEpNowBtn {
+    background: #2B1644; color: #F5C8FF; border: 1px solid #D500F9;
+    padding: 0 8px; height: 26px; font-weight: 600;
+  }
+  #nextEpCancelBtn {
+    background: #232A3D; color: #C7D4EC; border: 1px solid #445376;
+    padding: 0 8px; height: 26px;
+  }
+  #trailerOverlay {
+    position: absolute; inset: 0; z-index: 30; display: none;
+    flex-direction: column; background: #05070C;
+  }
+  #trailerHeader {
+    height: 36px; flex: 0 0 36px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 8px; background: #121728; border-bottom: 1px solid #2B385A;
+  }
+  #trailerTitle { font-size: 12px; font-weight: 700; color: #F5C8FF; }
+  #trailerFrame { flex: 1 1 auto; width: 100%; height: 100%; border: 0; background: #000; }
 </style>
 <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
 </head>
@@ -1543,10 +1738,27 @@ class MainActivity : Activity() {
       <option value="720">720p</option>
       <option value="480">480p</option>
     </select>
+    <button id="autoSkipOpBtn" class="auto-op-btn" type="button">Авто OP</button>
   </div>
   <div id="stage">
     <video id="hlsVideo" controls playsinline></video>
     <iframe id="kodikFrame" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="origin"></iframe>
+    <button id="skipSegmentBtn" type="button">Пропустить опенинг ⏭</button>
+    <div id="nextEpOverlay">
+      <span id="nextEpLabel">Следующая серия через 5...</span>
+      <button id="nextEpNowBtn" type="button">Сейчас ⏭</button>
+      <button id="nextEpCancelBtn" type="button">Отмена</button>
+    </div>
+    <div id="trailerOverlay">
+      <div id="trailerHeader">
+        <span id="trailerTitle">🎬 Трейлер</span>
+        <div style="display:flex; gap:6px;">
+          <button id="trailerExternalBtn" class="nav-btn" type="button">Браузер</button>
+          <button id="trailerCloseBtn" class="nav-btn" type="button">✕ Закрыть</button>
+        </div>
+      </div>
+      <iframe id="trailerFrame" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin"></iframe>
+    </div>
     <div id="noticeBanner">
       <span id="noticeText"></span>
       <button id="noticeClose" type="button">✕</button>
@@ -1560,13 +1772,24 @@ class MainActivity : Activity() {
 <script>
   let state = $safeJson;
   const openedAtMs = Date.now();
+  const topBar = document.getElementById('topBar');
   const voiceSelect = document.getElementById('voiceSelect');
   const episodeSelect = document.getElementById('episodeSelect');
   const prevEpBtn = document.getElementById('prevEpBtn');
   const nextEpBtn = document.getElementById('nextEpBtn');
   const qualitySelect = document.getElementById('qualitySelect');
+  const autoSkipOpBtn = document.getElementById('autoSkipOpBtn');
   const video = document.getElementById('hlsVideo');
   const kodikFrame = document.getElementById('kodikFrame');
+  const skipSegmentBtn = document.getElementById('skipSegmentBtn');
+  const nextEpOverlay = document.getElementById('nextEpOverlay');
+  const nextEpLabel = document.getElementById('nextEpLabel');
+  const nextEpNowBtn = document.getElementById('nextEpNowBtn');
+  const nextEpCancelBtn = document.getElementById('nextEpCancelBtn');
+  const trailerOverlay = document.getElementById('trailerOverlay');
+  const trailerFrame = document.getElementById('trailerFrame');
+  const trailerExternalBtn = document.getElementById('trailerExternalBtn');
+  const trailerCloseBtn = document.getElementById('trailerCloseBtn');
   const statusOverlay = document.getElementById('statusOverlay');
   const statusText = document.getElementById('statusText');
   const retryBtn = document.getElementById('retryBtn');
@@ -1577,6 +1800,7 @@ class MainActivity : Activity() {
   let voices = [];
   let activeVoiceId = null;
   let activeKind = null;
+  let userSelectedVoice = false;
   let currentEpisode = Math.max(1, Number(state.initialEpisode) || 1);
   let pendingSeekSec = Math.max(0, Number(state.initialTimeSec) || 0);
   let selectedQuality = 1080;
@@ -1591,6 +1815,92 @@ class MainActivity : Activity() {
   let noticeTimer = null;
   let activeStreamKey = '';
   let activeKodikSrc = '';
+  let autoSkipOp = false;
+  try { autoSkipOp = localStorage.getItem('lainy_auto_skip_op') === '1'; } catch (_) {}
+  let autoSkippedOpEp = -1;
+  let currentSkipTargetSec = null;
+  let nextEpTimer = null;
+  let nextEpCountdown = 0;
+  let nextEpCancelledForEp = -1;
+  let trailerWatchUrl = '';
+
+  function syncAutoSkipBtn() {
+    autoSkipOpBtn.classList.toggle('active', autoSkipOp);
+    autoSkipOpBtn.textContent = autoSkipOp ? 'Авто OP: ВКЛ' : 'Авто OP';
+  }
+  syncAutoSkipBtn();
+  autoSkipOpBtn.addEventListener('click', () => {
+    autoSkipOp = !autoSkipOp;
+    try { localStorage.setItem('lainy_auto_skip_op', autoSkipOp ? '1' : '0'); } catch (_) {}
+    syncAutoSkipBtn();
+  });
+
+  function hideSkipSegmentBtn() {
+    currentSkipTargetSec = null;
+    skipSegmentBtn.style.display = 'none';
+  }
+
+  function cancelAutoNextCountdown(markCancelled) {
+    if (nextEpTimer) { clearInterval(nextEpTimer); nextEpTimer = null; }
+    nextEpCountdown = 0;
+    nextEpOverlay.style.display = 'none';
+    if (markCancelled) nextEpCancelledForEp = currentEpisode;
+  }
+
+  function startAutoNextCountdown(startFromSec) {
+    const maxEp = computeMaxEpisodes();
+    if (currentEpisode >= maxEp || nextEpCancelledForEp === currentEpisode) return;
+    if (nextEpTimer) return;
+    nextEpCountdown = Math.max(1, Math.min(5, Math.ceil(startFromSec || 5)));
+    nextEpLabel.textContent = 'Следующая серия через ' + nextEpCountdown + '...';
+    nextEpOverlay.style.display = 'flex';
+    nextEpTimer = setInterval(() => {
+      nextEpCountdown -= 1;
+      if (nextEpCountdown <= 0) {
+        cancelAutoNextCountdown(false);
+        switchEpisode(currentEpisode + 1);
+      } else {
+        nextEpLabel.textContent = 'Следующая серия через ' + nextEpCountdown + '...';
+      }
+    }, 1000);
+  }
+
+  nextEpCancelBtn.addEventListener('click', () => cancelAutoNextCountdown(true));
+  nextEpNowBtn.addEventListener('click', () => {
+    cancelAutoNextCountdown(false);
+    switchEpisode(currentEpisode + 1);
+  });
+
+  skipSegmentBtn.addEventListener('click', () => {
+    if (currentSkipTargetSec !== null && Number.isFinite(currentSkipTargetSec)) {
+      try { video.currentTime = currentSkipTargetSec; } catch (_) {}
+      hideSkipSegmentBtn();
+    }
+  });
+
+  window.__lainySetPipMode = function(enabled) {
+    topBar.style.display = enabled ? 'none' : 'flex';
+    if (enabled) {
+      noticeBanner.style.display = 'none';
+    }
+  };
+
+  window.__lainyOpenTrailer = function(embedUrl, watchUrl) {
+    trailerWatchUrl = watchUrl || embedUrl || '';
+    try { video.pause(); } catch (_) {}
+    trailerFrame.src = embedUrl || watchUrl || 'about:blank';
+    trailerOverlay.style.display = 'flex';
+  };
+  window.__lainyCloseTrailer = function() {
+    trailerOverlay.style.display = 'none';
+    trailerFrame.src = 'about:blank';
+  };
+  trailerCloseBtn.addEventListener('click', window.__lainyCloseTrailer);
+  trailerExternalBtn.addEventListener('click', () => {
+    if (trailerWatchUrl) {
+      try { window.LainyPlayer?.openExternalUrl(trailerWatchUrl); } catch (_) {}
+    }
+  });
 
   function showNotice(msg) {
     noticeText.textContent = msg;
@@ -1635,6 +1945,25 @@ class MainActivity : Activity() {
       });
     });
     return list;
+  }
+
+  function findVoiceByPreferredDub(pref) {
+    const p = (pref || '').trim().toLowerCase();
+    if (!p) return null;
+    let found = voices.find(v => v.label.trim().toLowerCase() === p);
+    if (found) return found;
+    if (p.indexOf('anilibria') !== -1 && p.indexOf('kodik') === -1) {
+      found = voices.find(v => v.kind === 'al');
+      if (found) return found;
+    }
+    const basePref = p.replace(/\s*\(субтитры\)\s*/g, '').replace(/\s*\(kodik\)\s*/g, '').trim();
+    if (basePref) {
+      found = voices.find(v => {
+        const vl = v.label.trim().toLowerCase();
+        return vl === basePref || vl.indexOf(basePref) === 0 || basePref.indexOf(vl) === 0;
+      });
+    }
+    return found || null;
   }
 
   function getActiveVoice() {
@@ -1815,7 +2144,7 @@ class MainActivity : Activity() {
       renderEpisodeSelect();
       playAniLiberty(0, true);
       showNotice('Kodik недоступен или заблокирован в регионе — включена озвучка AniLibria (1080p)');
-      try { window.LainyPlayer?.onVoiceChange(currentEpisode, 0, alVoice.label, state.kodikBrowserUrl || ''); } catch (_) {}
+      try { window.LainyPlayer?.onVoiceChange(currentEpisode, 0, alVoice.label, state.kodikBrowserUrl || '', false); } catch (_) {}
     } else {
       stopKodikFrame();
       const msg = reason === 'geo_blocked'
@@ -1886,7 +2215,7 @@ class MainActivity : Activity() {
       const bUrl = v.kind === 'kodik'
         ? buildKodikEmbedUrl(v, currentEpisode)
         : (pickHlsUrl(pickAlEpisodeObject(currentEpisode), selectedQuality) || state.kodikBrowserUrl || '');
-      try { window.LainyPlayer?.onVoiceChange(currentEpisode, 0, v.label, bUrl); } catch (_) {}
+      try { window.LainyPlayer?.onVoiceChange(currentEpisode, 0, v.label, bUrl, true); } catch (_) {}
     }
   }
 
@@ -1894,6 +2223,31 @@ class MainActivity : Activity() {
     voices = buildVoices(state);
     renderVoiceSelect();
     renderEpisodeSelect();
+
+    const prefVoice = !userSelectedVoice ? findVoiceByPreferredDub(state.preferredDub) : null;
+    if (prefVoice) {
+      if (activeVoiceId !== prefVoice.id) {
+        if (deferredPickTimer) { clearTimeout(deferredPickTimer); deferredPickTimer = null; }
+        activateVoice(prefVoice.id, { userAction: false });
+      }
+      return;
+    }
+
+    if (!userSelectedVoice && (state.preferredDub || '').trim() && (state.loadingAl || state.loadingKodik)) {
+      const waitMs = Math.max(0, 3000 - (Date.now() - openedAtMs));
+      if (waitMs > 0) {
+        showStatus('Восстановление выбранной озвучки...', false);
+        if (!deferredPickTimer) {
+          deferredPickTimer = setTimeout(() => {
+            deferredPickTimer = null;
+            state.loadingAl = false;
+            state.loadingKodik = false;
+            evaluateSelection();
+          }, waitMs);
+        }
+        return;
+      }
+    }
 
     if (activeVoiceId && voices.some(v => v.id === activeVoiceId)) return;
     if (voices.some(v => v.kind === 'al')) {
@@ -1930,7 +2284,8 @@ class MainActivity : Activity() {
     state = nextState;
     voices = buildVoices(state);
     const hasAlNow = voices.some(v => v.kind === 'al');
-    if (!activeVoiceId || (!hadAl && hasAlNow && activeKind !== 'kodik')) {
+    const prefNow = !userSelectedVoice ? findVoiceByPreferredDub(state.preferredDub) : null;
+    if (!activeVoiceId || (prefNow && activeVoiceId !== prefNow.id) || (!hadAl && hasAlNow && activeKind !== 'kodik')) {
       evaluateSelection();
     } else {
       renderVoiceSelect();
@@ -1940,7 +2295,12 @@ class MainActivity : Activity() {
 
   voiceSelect.addEventListener('change', () => {
     if (voiceSelect.value) {
+      userSelectedVoice = true;
+      const v = voices.find(item => item.id === voiceSelect.value);
+      if (v) state.preferredDub = v.label;
       pendingSeekSec = 0;
+      cancelAutoNextCountdown(false);
+      hideSkipSegmentBtn();
       activateVoice(voiceSelect.value, { userAction: true, forceReload: true });
     }
   });
@@ -1951,6 +2311,10 @@ class MainActivity : Activity() {
     if (clamped === currentEpisode) return;
     currentEpisode = clamped;
     pendingSeekSec = 0;
+    autoSkippedOpEp = -1;
+    nextEpCancelledForEp = -1;
+    cancelAutoNextCountdown(false);
+    hideSkipSegmentBtn();
     renderEpisodeSelect();
     const v = getActiveVoice();
     try { window.LainyPlayer?.onEpisodeChange(currentEpisode, v ? v.label : ''); } catch (_) {}
@@ -1986,31 +2350,141 @@ class MainActivity : Activity() {
     else if (v && v.kind === 'al') { activeStreamKey = ''; playAniLiberty(0, true); }
   });
 
+  video.addEventListener('play', () => {
+    try { window.LainyPlayer?.onPlaybackState(true); } catch (_) {}
+  });
+  video.addEventListener('playing', () => {
+    try { window.LainyPlayer?.onPlaybackState(true); } catch (_) {}
+  });
   video.addEventListener('timeupdate', () => {
     if (activeKind !== 'al') return;
     const now = Date.now();
+    const t = Number(video.currentTime) || 0;
+    const dur = Number(video.duration) || 0;
     if (now - lastProgressMs >= 10000) {
       lastProgressMs = now;
-      try { window.LainyPlayer?.onProgress(currentEpisode, Math.max(0, Math.floor(video.currentTime || 0))); } catch (_) {}
+      try { window.LainyPlayer?.onProgress(currentEpisode, Math.max(0, Math.floor(t))); } catch (_) {}
+    }
+
+    const epObj = pickAlEpisodeObject(currentEpisode);
+    let shownSkip = false;
+    if (epObj && epObj.openingStart != null && epObj.openingStop != null && epObj.openingStop > epObj.openingStart + 2) {
+      if (t >= epObj.openingStart && t < epObj.openingStop - 1) {
+        if (autoSkipOp && autoSkippedOpEp !== currentEpisode) {
+          autoSkippedOpEp = currentEpisode;
+          try { video.currentTime = epObj.openingStop; } catch (_) {}
+          showNotice('Опенинг пропущен');
+          hideSkipSegmentBtn();
+        } else {
+          currentSkipTargetSec = epObj.openingStop;
+          skipSegmentBtn.textContent = 'Пропустить опенинг ⏭';
+          skipSegmentBtn.style.display = 'inline-block';
+          shownSkip = true;
+        }
+      }
+    }
+    if (!shownSkip && epObj && epObj.endingStart != null && epObj.endingStop != null && epObj.endingStop > epObj.endingStart + 2) {
+      if (t >= epObj.endingStart && t < epObj.endingStop - 1) {
+        currentSkipTargetSec = epObj.endingStop;
+        skipSegmentBtn.textContent = 'Пропустить эндинг ⏭';
+        skipSegmentBtn.style.display = 'inline-block';
+        shownSkip = true;
+      }
+    }
+    if (!shownSkip) {
+      hideSkipSegmentBtn();
+    }
+
+    if (dur > 15 && !video.paused && !video.ended && currentEpisode < computeMaxEpisodes() && nextEpCancelledForEp !== currentEpisode) {
+      const rem = dur - t;
+      if (rem > 0.1 && rem <= 5.2) {
+        nextEpOverlay.style.display = 'flex';
+        nextEpLabel.textContent = 'Следующая серия через ' + Math.max(1, Math.ceil(rem)) + '...';
+      } else if (!nextEpTimer) {
+        nextEpOverlay.style.display = 'none';
+      }
     }
   });
   video.addEventListener('pause', () => {
+    try { window.LainyPlayer?.onPlaybackState(false); } catch (_) {}
     if (activeKind === 'al' && !video.ended) {
       try { window.LainyPlayer?.onProgress(currentEpisode, Math.max(0, Math.floor(video.currentTime || 0))); } catch (_) {}
     }
   });
   video.addEventListener('ended', () => {
+    hideSkipSegmentBtn();
+    try { window.LainyPlayer?.onPlaybackState(false); } catch (_) {}
     if (activeKind === 'al') {
       try { window.LainyPlayer?.onEnded(currentEpisode, Math.max(0, Math.floor(video.duration || video.currentTime || 0))); } catch (_) {}
+      if (currentEpisode < computeMaxEpisodes() && nextEpCancelledForEp !== currentEpisode) {
+        if (nextEpOverlay.style.display === 'flex' && !nextEpTimer) {
+          nextEpOverlay.style.display = 'none';
+          switchEpisode(currentEpisode + 1);
+        } else {
+          startAutoNextCountdown(5);
+        }
+      }
     }
   });
-  video.addEventListener('dblclick', () => {
+  function togglePlayerFullscreen() {
     if (document.fullscreenElement || document.webkitFullscreenElement) {
       (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {});
     } else {
       (video.requestFullscreen || video.webkitRequestFullscreen)?.call(video)?.catch?.(() => {});
     }
-  });
+  }
+  video.addEventListener('dblclick', togglePlayerFullscreen);
+
+  function isEditableTarget(el) {
+    if (!el) return false;
+    const tag = (el.tagName || '').toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (trailerOverlay.style.display === 'flex') {
+        window.__lainyCloseTrailer();
+        return;
+      }
+      if (document.fullscreenElement || document.webkitFullscreenElement) {
+        (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {});
+      }
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey || isEditableTarget(document.activeElement)) return;
+    if (e.code === 'Space') {
+      if (activeKind === 'al') {
+        e.preventDefault();
+        if (video.paused || video.ended) video.play().catch(() => {});
+        else video.pause();
+      }
+    } else if (e.code === 'ArrowLeft') {
+      if (activeKind === 'al') {
+        e.preventDefault();
+        const step = e.shiftKey ? 15 : 5;
+        video.currentTime = Math.max(0, (Number(video.currentTime) || 0) - step);
+      }
+    } else if (e.code === 'ArrowRight') {
+      if (activeKind === 'al') {
+        e.preventDefault();
+        const step = e.shiftKey ? 15 : 5;
+        const dur = Number.isFinite(video.duration) ? video.duration : ((Number(video.currentTime) || 0) + step);
+        video.currentTime = Math.min(dur, (Number(video.currentTime) || 0) + step);
+      }
+    } else if (e.code === 'KeyF') {
+      e.preventDefault();
+      togglePlayerFullscreen();
+    } else if (e.code === 'KeyM') {
+      if (activeKind === 'al') {
+        e.preventDefault();
+        video.muted = !video.muted;
+      }
+    } else if (e.code === 'KeyN') {
+      e.preventDefault();
+      switchEpisode(currentEpisode + 1);
+    }
+  }, true);
 
   window.addEventListener('message', (e) => {
     if (!e || !e.data) return;
@@ -2023,7 +2497,11 @@ class MainActivity : Activity() {
       clearKodikWatchdog();
       hideStatus();
     }
-    if (msg.key === 'kodik_player_current_episode') {
+    if (msg.key === 'kodik_player_play') {
+      try { window.LainyPlayer?.onPlaybackState(true); } catch (_) {}
+    } else if (msg.key === 'kodik_player_pause') {
+      try { window.LainyPlayer?.onPlaybackState(false); } catch (_) {}
+    } else if (msg.key === 'kodik_player_current_episode') {
       const epVal = (msg.value && typeof msg.value === 'object') ? msg.value.episode : msg.value;
       const epNum = Number(epVal);
       if (Number.isFinite(epNum) && epNum > 0 && epNum !== currentEpisode) {
@@ -2032,6 +2510,7 @@ class MainActivity : Activity() {
         try { window.LainyPlayer?.onProgress(currentEpisode, 0); } catch (_) {}
       }
     } else if (msg.key === 'kodik_player_time_update') {
+      try { window.LainyPlayer?.onPlaybackState(true); } catch (_) {}
       const sec = Math.max(0, Math.floor(Number(msg.value) || 0));
       const now = Date.now();
       if (now - lastKodikReportMs >= 10000) {
@@ -2039,7 +2518,9 @@ class MainActivity : Activity() {
         try { window.LainyPlayer?.onProgress(currentEpisode, sec); } catch (_) {}
       }
     } else if (msg.key === 'kodik_player_video_ended') {
+      try { window.LainyPlayer?.onPlaybackState(false); } catch (_) {}
       try { window.LainyPlayer?.onEnded(currentEpisode, 0); } catch (_) {}
+      startAutoNextCountdown(5);
     }
   });
 
@@ -2079,6 +2560,30 @@ class MainActivity : Activity() {
         persistAndSync()
         refreshWatchedUi()
         updateDetailControls()
+    }
+
+    private fun savePreferredDub(dub: String) {
+        val release = currentDetail ?: return
+        val cleanDub = dub.trim()
+        if (cleanDub.isEmpty()) return
+        var idx = findWatchedIndex(release)
+        if (idx < 0) {
+            watched.add(release.toWatchedEntry(STATUS_WATCHING))
+            idx = watched.size - 1
+        }
+        if (watched[idx].preferredDub != cleanDub) {
+            watched[idx] = watched[idx].copy(preferredDub = cleanDub)
+            persistAndSync()
+        }
+    }
+
+    private fun flushPendingDetailNote() {
+        val pending = noteSaveRunnable ?: return
+        mainHandler.removeCallbacks(pending)
+        noteSaveRunnable = null
+        if (::detailNoteInput.isInitialized && currentDetail != null) {
+            saveDetailNote(detailNoteInput.text.toString())
+        }
     }
 
     private fun saveDetailNote(noteText: String) {
@@ -2196,7 +2701,7 @@ class MainActivity : Activity() {
         }
 
         val targetNote = entry?.note ?: ""
-        if (detailNoteInput.text.toString() != targetNote) {
+        if (!detailNoteInput.hasFocus() && detailNoteInput.text.toString() != targetNote) {
             suppressNoteWatcher = true
             detailNoteInput.setText(targetNote)
             suppressNoteWatcher = false
@@ -2227,7 +2732,10 @@ class MainActivity : Activity() {
     }
 
     private fun closeDetail() {
+        flushPendingDetailNote()
+        detailNoteInput.clearFocus()
         currentDetailToken++
+        isPlayerPlaying = false
         if (customVideoView != null) {
             hideCustomVideoView()
         }
@@ -2266,21 +2774,33 @@ class MainActivity : Activity() {
         return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
     }
 
-    private fun refreshWatchedUi() {
-        var watchingCount = 0
-        var plannedCount = 0
-        var watchedCount = 0
-        var droppedCount = 0
-        for (w in watched) {
-            when (normalizeStatus(w.status)) {
-                STATUS_WATCHING -> watchingCount++
-                STATUS_PLANNED -> plannedCount++
-                STATUS_DROPPED -> droppedCount++
-                else -> watchedCount++
+    private fun groupedEntriesForTab(tab: HomeTab): List<WatchedGroup> {
+        val filtered = watched.mapIndexedNotNull { idx, entry ->
+            val st = normalizeStatus(entry.status)
+            val matches = when (tab) {
+                HomeTab.All -> true
+                HomeTab.Watching -> st == STATUS_WATCHING
+                HomeTab.Planned -> st == STATUS_PLANNED
+                HomeTab.Watched -> st == STATUS_WATCHED
+                HomeTab.Dropped -> st == STATUS_DROPPED
+                HomeTab.Stats -> false
             }
+            if (matches) idx to entry else null
         }
-        countBadge.text = "✦ Всего: ${watched.size}"
-        rebuildTabsRow(watched.size, watchingCount, plannedCount, watchedCount, droppedCount)
+        return FranchiseGrouping.groupWatchedIndexed(filtered)
+    }
+
+    private fun refreshWatchedUi() {
+        val allCount = groupedEntriesForTab(HomeTab.All).size
+        val watchingCount = groupedEntriesForTab(HomeTab.Watching).size
+        val plannedCount = groupedEntriesForTab(HomeTab.Planned).size
+        val watchedCount = groupedEntriesForTab(HomeTab.Watched).size
+        val droppedCount = groupedEntriesForTab(HomeTab.Dropped).size
+        val activeGroups = if (activeTab == HomeTab.Stats) emptyList() else groupedEntriesForTab(activeTab)
+        val displayedCount = if (activeTab == HomeTab.All || activeTab == HomeTab.Stats) allCount else activeGroups.size
+
+        countBadge.text = "✦ Всего: $displayedCount"
+        rebuildTabsRow(allCount, watchingCount, plannedCount, watchedCount, droppedCount)
 
         if (activeTab == HomeTab.Stats) {
             emptyStateView.visibility = View.GONE
@@ -2291,20 +2811,7 @@ class MainActivity : Activity() {
         }
 
         statsView.visibility = View.GONE
-        val filtered = watched.mapIndexedNotNull { idx, entry ->
-            val st = normalizeStatus(entry.status)
-            val matches = when (activeTab) {
-                HomeTab.All -> true
-                HomeTab.Watching -> st == STATUS_WATCHING
-                HomeTab.Planned -> st == STATUS_PLANNED
-                HomeTab.Watched -> st == STATUS_WATCHED
-                HomeTab.Dropped -> st == STATUS_DROPPED
-                HomeTab.Stats -> false
-            }
-            if (matches) idx to entry else null
-        }
-
-        val groups = FranchiseGrouping.groupWatchedIndexed(filtered)
+        val groups = activeGroups
 
         flatRows.clear()
         for ((gIdx, group) in groups.withIndex()) {
@@ -2322,7 +2829,7 @@ class MainActivity : Activity() {
             }
         }
 
-        if (filtered.isEmpty()) {
+        if (groups.isEmpty()) {
             emptyTitleTv.text = if (watched.isEmpty()) "Список пока пуст" else "В этой категории пока нет тайтлов"
             emptyStateView.visibility = View.VISIBLE
             watchedListView.visibility = View.GONE
@@ -2381,27 +2888,25 @@ class MainActivity : Activity() {
 
     private fun renderStatsView() {
         statsView.removeAllViews()
-        var watching = 0
-        var planned = 0
-        var completed = 0
-        var dropped = 0
+        val allCount = groupedEntriesForTab(HomeTab.All).size
+        val watching = groupedEntriesForTab(HomeTab.Watching).size
+        val planned = groupedEntriesForTab(HomeTab.Planned).size
+        val completed = groupedEntriesForTab(HomeTab.Watched).size
+        val dropped = groupedEntriesForTab(HomeTab.Dropped).size
         var totalEpisodes = 0L
         val genreCounts = HashMap<String, Int>()
 
         for (entry in watched) {
             when (normalizeStatus(entry.status)) {
                 STATUS_WATCHING -> {
-                    watching++
                     totalEpisodes += entry.currentEpisode
                     for (g in entry.genres) {
                         val t = g.trim()
                         if (t.isNotEmpty()) genreCounts[t] = (genreCounts[t] ?: 0) + 1
                     }
                 }
-                STATUS_PLANNED -> planned++
-                STATUS_DROPPED -> dropped++
+                STATUS_PLANNED, STATUS_DROPPED -> {}
                 else -> {
-                    completed++
                     val ep = entry.effectiveTotalEpisodes()
                     totalEpisodes += if (ep > 0) ep else entry.currentEpisode
                     for (g in entry.genres) {
@@ -2457,7 +2962,7 @@ class MainActivity : Activity() {
             makeStatCard(
                 "#00E5FF",
                 "✦ Всего тайтлов",
-                watched.size.toString(),
+                allCount.toString(),
                 "#00E5FF",
                 "Просмотрено: $completed  •  Смотрю: $watching\nВ планах: $planned  •  Брошено: $dropped"
             )
@@ -2645,7 +3150,7 @@ class MainActivity : Activity() {
                             cloudBusy = false
                             session = freshSess
                             FirebaseClient.saveSession(this, freshSess)
-                            watched = cloudEntries!!
+                            watched = Storage.sanitizeAndDedupWatched(cloudEntries!!)
                             Storage.saveWatched(this, watched)
                             localUpdatedAt = maxOf(snap.updatedAt, nowUnix())
                             isDirty = false
@@ -2976,7 +3481,7 @@ class MainActivity : Activity() {
                                 updateCloudHeader()
 
                                 if (pullRes is ApiResult.Ok && !pullRes.value.second.entries.isNullOrEmpty()) {
-                                    watched = pullRes.value.second.entries!!
+                                    watched = Storage.sanitizeAndDedupWatched(pullRes.value.second.entries!!)
                                     Storage.saveWatched(this, watched)
                                     localUpdatedAt = maxOf(pullRes.value.second.updatedAt, nowUnix())
                                     isDirty = false

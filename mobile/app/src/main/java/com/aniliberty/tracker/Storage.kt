@@ -36,7 +36,7 @@ object Storage {
         if (!file.exists()) return mutableListOf()
         return try {
             val raw = file.readText(Charsets.UTF_8)
-            WatchedEntry.listFromJsonString(raw)
+            sanitizeAndDedupWatched(WatchedEntry.listFromJsonString(raw))
         } catch (_: Exception) {
             mutableListOf()
         }
@@ -57,7 +57,87 @@ object Storage {
     }
 
     fun normalizeTitleKey(title: String): String {
-        return title.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ").lowercase()
+        return title.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ").lowercase().replace('ё', 'е')
+    }
+
+    private fun mergeWatchedEntry(target: WatchedEntry, dup: WatchedEntry): WatchedEntry {
+        val nextId = if (target.id == 0L && dup.id > 0L) dup.id else target.id
+        val nextSource = if (target.id == 0L && dup.id > 0L) dup.source else target.source
+        val nextShId = target.shikimoriId?.takeIf { it > 0L } ?: dup.shikimoriId?.takeIf { it > 0L }
+        val nextEng = target.englishTitle?.takeIf { it.isNotBlank() } ?: dup.englishTitle?.takeIf { it.isNotBlank() }
+        val nextYear = target.year ?: dup.year
+        val nextType = target.releaseType ?: dup.releaseType
+        val nextEpTotal = target.episodesTotal ?: dup.episodesTotal
+        val nextAge = target.ageRating ?: dup.ageRating
+        val nextDesc = target.description?.takeIf { it.isNotBlank() } ?: dup.description?.takeIf { it.isNotBlank() }
+        val nextPoster = target.posterUrl?.takeIf { it.isNotBlank() } ?: dup.posterUrl?.takeIf { it.isNotBlank() }
+        val nextThumb = target.thumbUrl?.takeIf { it.isNotBlank() } ?: dup.thumbUrl?.takeIf { it.isNotBlank() }
+        val nextGenres = if (target.genres.isNotEmpty()) target.genres else dup.genres
+        val nextStatus = if (target.status == STATUS_WATCHED && dup.status != STATUS_WATCHED) dup.status else target.status
+        val (nextEp, nextSec) = when {
+            dup.currentEpisode > target.currentEpisode -> dup.currentEpisode to dup.timestampSec
+            dup.currentEpisode == target.currentEpisode && dup.timestampSec > target.timestampSec -> target.currentEpisode to dup.timestampSec
+            else -> target.currentEpisode to target.timestampSec
+        }
+        val nextRating = if (target.rating in 1..10) target.rating else dup.rating
+        val nextNote = target.note.takeIf { it.isNotBlank() } ?: dup.note
+        val nextDub = target.preferredDub.takeIf { it.isNotBlank() } ?: dup.preferredDub
+        return target.copy(
+            id = nextId,
+            source = nextSource,
+            englishTitle = nextEng,
+            year = nextYear,
+            releaseType = nextType,
+            episodesTotal = nextEpTotal,
+            ageRating = nextAge,
+            description = nextDesc,
+            posterUrl = nextPoster,
+            thumbUrl = nextThumb,
+            shikimoriId = nextShId,
+            genres = nextGenres,
+            status = nextStatus,
+            currentEpisode = nextEp,
+            timestampSec = nextSec,
+            rating = nextRating,
+            note = nextNote,
+            preferredDub = nextDub,
+            totalEpisodes = maxOf(target.totalEpisodes, dup.totalEpisodes),
+            knownReleasedEpisodes = maxOf(target.knownReleasedEpisodes, dup.knownReleasedEpisodes),
+            hasNewEpisode = target.hasNewEpisode || dup.hasNewEpisode
+        )
+    }
+
+    fun sanitizeAndDedupWatched(entries: List<WatchedEntry>): MutableList<WatchedEntry> {
+        val result = ArrayList<WatchedEntry>(entries.size)
+        val byShId = HashMap<Long, Int>()
+        val byTitle = HashMap<String, Int>()
+
+        for (raw in entries) {
+            val cleanTitle = raw.title.trim()
+            if (cleanTitle.isEmpty()) continue
+            val normStatus = normalizeStatus(raw.status)
+            val shId = raw.shikimoriId?.takeIf { it > 0L }
+                ?: if (raw.source == AnimeSource.Shikimori && raw.id > 0L) raw.id else null
+            val entry = raw.copy(
+                title = cleanTitle,
+                status = normStatus,
+                shikimoriId = shId
+            )
+            val titleKey = normalizeTitleKey(cleanTitle)
+            val existingIdx = shId?.let { byShId[it] } ?: byTitle[titleKey]
+            if (existingIdx != null) {
+                val merged = mergeWatchedEntry(result[existingIdx], entry)
+                result[existingIdx] = merged
+                merged.shikimoriId?.takeIf { it > 0L }?.let { byShId.putIfAbsent(it, existingIdx) }
+                byTitle.putIfAbsent(titleKey, existingIdx)
+            } else {
+                val idx = result.size
+                shId?.let { byShId[it] = idx }
+                byTitle[titleKey] = idx
+                result.add(entry)
+            }
+        }
+        return result
     }
 
     fun buildExportTxt(entries: List<WatchedEntry>): String {
@@ -210,6 +290,10 @@ object Storage {
         parseWatchedTxtWithStatus(content).map { it.first }
 
     fun importWatchedTxt(content: String, existing: MutableList<WatchedEntry>): Int {
+        val deduped = sanitizeAndDedupWatched(existing)
+        existing.clear()
+        existing.addAll(deduped)
+
         val parsedItems = parseWatchedTxtWithStatus(content)
         val seen = existing.map { normalizeTitleKey(it.title) }.toHashSet()
         var added = 0
@@ -222,7 +306,7 @@ object Storage {
                     id = 0L,
                     source = AnimeSource.AniLiberty,
                     title = title,
-                    status = status
+                    status = normalizeStatus(status)
                 )
             )
             added++

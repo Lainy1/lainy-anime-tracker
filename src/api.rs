@@ -7,11 +7,12 @@ use eframe::egui::ColorImage;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    normalize_shikimori_url, AnimeEpisode, AnimeName, AnimeRelease, AnimeSource, Poster,
-    ReleaseType, ShikimoriAnime, ShikimoriImage, WatchedEntry, BASE_URL, SHIKIMORI_BASE_URL,
+    normalize_shikimori_url_with_base, AnimeEpisode, AnimeName, AnimeRelease, AnimeSource,
+    Poster, ReleaseType, ShikimoriAnime, ShikimoriImage, WatchedEntry, BASE_URL,
+    SHIKIMORI_BASE_URL, SHIKIMORI_FALLBACK_URL,
 };
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.4.0";
+const USER_AGENT: &str = "LainyAnimeTracker/1.5.0";
 const KODIK_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone)]
@@ -26,6 +27,8 @@ pub struct FetchedMetadata {
     pub genres: Vec<String>,
     pub release_type: Option<String>,
     pub age_rating: Option<String>,
+    pub trailer_url: Option<String>,
+    pub trailer_watch_url: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -34,6 +37,18 @@ struct ShikimoriGenre {
     name: Option<String>,
     #[serde(default)]
     russian: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ShikimoriVideo {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    player_url: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    hosting: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +75,8 @@ struct ShikimoriDetail {
     episodes_aired: Option<u32>,
     #[serde(default)]
     genres: Vec<ShikimoriGenre>,
+    #[serde(default)]
+    videos: Vec<ShikimoriVideo>,
 }
 
 #[derive(Deserialize)]
@@ -111,21 +128,57 @@ fn get_json_text(url: &str) -> Result<String, String> {
     Ok(body)
 }
 
+fn get_json_text_strict_200(url: &str) -> Result<String, String> {
+    let resp = agent()
+        .get(url)
+        .set("User-Agent", USER_AGENT)
+        .set("Accept", "application/json")
+        .call()
+        .map_err(|e| format!("Ошибка сети: {e}"))?;
+
+    if resp.status() != 200 {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+
+    let mut body = String::new();
+    resp.into_reader()
+        .take(4 * 1024 * 1024)
+        .read_to_string(&mut body)
+        .map_err(|e| format!("Ошибка чтения ответа: {e}"))?;
+    Ok(body)
+}
+
+fn get_shikimori_json(path_and_query: &str) -> Result<(String, String), String> {
+    let primary_url = format!("{SHIKIMORI_BASE_URL}{path_and_query}");
+    match get_json_text_strict_200(&primary_url) {
+        Ok(body) => Ok((body, SHIKIMORI_BASE_URL.to_string())),
+        Err(first_err) => {
+            let fallback_url = format!("{SHIKIMORI_FALLBACK_URL}{path_and_query}");
+            match get_json_text_strict_200(&fallback_url) {
+                Ok(body) => Ok((body, SHIKIMORI_FALLBACK_URL.to_string())),
+                Err(_) => Err(first_err),
+            }
+        }
+    }
+}
+
 fn search_aniliberty(encoded_query: &str) -> Result<Vec<AnimeRelease>, String> {
     let url = format!("{BASE_URL}/api/v1/app/search/releases?query={encoded_query}");
     let body = get_json_text(&url)?;
     let mut items = serde_json::from_str::<Vec<AnimeRelease>>(&body)
         .map_err(|e| format!("Ошибка разбора JSON AniLiberty: {e}"))?;
-    items.truncate(10);
+    items.truncate(15);
     Ok(items)
 }
 
 fn search_shikimori(encoded_query: &str) -> Result<Vec<AnimeRelease>, String> {
-    let url = format!("{SHIKIMORI_BASE_URL}/api/animes?search={encoded_query}&limit=12");
-    let body = get_json_text(&url)?;
+    let (body, base) = get_shikimori_json(&format!("/api/animes?search={encoded_query}&limit=20"))?;
     let items = serde_json::from_str::<Vec<ShikimoriAnime>>(&body)
         .map_err(|e| format!("Ошибка разбора ответа Shikimori: {e}"))?;
-    Ok(items.into_iter().map(AnimeRelease::from).collect())
+    Ok(items
+        .into_iter()
+        .map(|s| s.into_release_with_base(&base))
+        .collect())
 }
 
 pub fn merge_and_rank_results(
@@ -133,22 +186,80 @@ pub fn merge_and_rank_results(
     aniliberty_items: Vec<AnimeRelease>,
     shikimori_items: Vec<AnimeRelease>,
 ) -> Vec<AnimeRelease> {
-    let mut seen_titles = HashSet::new();
+    let mut seen_sh_ids: HashSet<u64> = HashSet::new();
+    let mut seen_titles: HashSet<String> = HashSet::new();
+    let mut title_to_merged_idx: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let mut merged = Vec::with_capacity(aniliberty_items.len() + shikimori_items.len());
 
     for item in aniliberty_items {
-        seen_titles.insert(item.display_title().trim().to_lowercase());
+        if let Some(sh_id) = item.effective_shikimori_id() {
+            seen_sh_ids.insert(sh_id);
+        }
+        let main_key = normalize_title_for_match(item.display_title());
+        let eng_key = item
+            .name
+            .english
+            .as_deref()
+            .map(normalize_title_for_match)
+            .unwrap_or_default();
+        let idx = merged.len();
+        if !main_key.is_empty() {
+            seen_titles.insert(main_key.clone());
+            title_to_merged_idx.entry(main_key).or_insert(idx);
+        }
+        if !eng_key.is_empty() {
+            seen_titles.insert(eng_key.clone());
+            title_to_merged_idx.entry(eng_key).or_insert(idx);
+        }
         merged.push(item);
     }
 
     for item in shikimori_items {
-        let key = item.display_title().trim().to_lowercase();
-        if seen_titles.insert(key) {
-            merged.push(item);
+        let sh_id = item.effective_shikimori_id();
+        let main_key = normalize_title_for_match(item.display_title());
+        let eng_key = item
+            .name
+            .english
+            .as_deref()
+            .map(normalize_title_for_match)
+            .unwrap_or_default();
+
+        if let Some(id) = sh_id {
+            if seen_sh_ids.contains(&id) {
+                continue;
+            }
         }
+        let matched_idx = title_to_merged_idx
+            .get(&main_key)
+            .copied()
+            .or_else(|| (!eng_key.is_empty()).then(|| title_to_merged_idx.get(&eng_key).copied()).flatten());
+
+        if let Some(idx) = matched_idx {
+            if merged[idx].shikimori_id.is_none() && sh_id.is_some() {
+                merged[idx].shikimori_id = sh_id;
+            }
+            if let Some(id) = sh_id {
+                seen_sh_ids.insert(id);
+            }
+            continue;
+        }
+
+        if let Some(id) = sh_id {
+            seen_sh_ids.insert(id);
+        }
+        if !main_key.is_empty() {
+            seen_titles.insert(main_key);
+        }
+        if !eng_key.is_empty() {
+            seen_titles.insert(eng_key);
+        }
+        merged.push(item);
     }
+    let _ = seen_titles;
 
     let q_lower = query.trim().to_lowercase();
+    let q_norm = normalize_title_for_match(query);
     if !q_lower.is_empty() {
         merged.sort_by_key(|item| {
             let main_lower = item.display_title().trim().to_lowercase();
@@ -158,11 +269,25 @@ pub fn merge_and_rank_results(
                 .as_deref()
                 .map(|s| s.trim().to_lowercase())
                 .unwrap_or_default();
+            let main_norm = normalize_title_for_match(item.display_title());
+            let eng_norm = item
+                .name
+                .english
+                .as_deref()
+                .map(normalize_title_for_match)
+                .unwrap_or_default();
 
-            let match_tier = if main_lower.starts_with(&q_lower) || eng_lower.starts_with(&q_lower)
+            let match_tier = if main_lower.starts_with(&q_lower)
+                || eng_lower.starts_with(&q_lower)
+                || (!q_norm.is_empty()
+                    && (main_norm.starts_with(&q_norm) || eng_norm.starts_with(&q_norm)))
             {
                 0
-            } else if main_lower.contains(&q_lower) || eng_lower.contains(&q_lower) {
+            } else if main_lower.contains(&q_lower)
+                || eng_lower.contains(&q_lower)
+                || (!q_norm.is_empty()
+                    && (main_norm.contains(&q_norm) || eng_norm.contains(&q_norm)))
+            {
                 1
             } else {
                 2
@@ -264,8 +389,7 @@ fn best_score_for_candidate(query: &str, russian: Option<&str>, english: Option<
 
 fn query_shikimori_and_pick_best(search_query: &str, score_against: &str) -> Option<u64> {
     let encoded = percent_encode(search_query);
-    let url = format!("{SHIKIMORI_BASE_URL}/api/animes?search={encoded}&limit=5");
-    let body = get_json_text(&url).ok()?;
+    let (body, _) = get_shikimori_json(&format!("/api/animes?search={encoded}&limit=5")).ok()?;
     let items = serde_json::from_str::<Vec<ShikimoriAnime>>(&body).ok()?;
     let mut best: Option<(u64, u32)> = None;
     for s in items {
@@ -337,9 +461,98 @@ fn map_shikimori_kind_label(kind: &str) -> &str {
     }
 }
 
+fn normalize_video_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn youtube_embed_from_watch(watch_url: &str) -> Option<String> {
+    let lower = watch_url.to_lowercase();
+    if let Some(pos) = lower.find("youtu.be/") {
+        let id = watch_url[pos + "youtu.be/".len()..]
+            .split(['?', '&', '#', '/'])
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        return Some(format!("https://www.youtube.com/embed/{id}?autoplay=1&rel=0"));
+    }
+    if lower.contains("youtube.com/watch") {
+        if let Some(v_pos) = watch_url.find("v=") {
+            let id = watch_url[v_pos + 2..]
+                .split(['&', '#', '/'])
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            return Some(format!("https://www.youtube.com/embed/{id}?autoplay=1&rel=0"));
+        }
+    }
+    if lower.contains("youtube.com/embed/") {
+        return Some(normalize_video_url(watch_url));
+    }
+    None
+}
+
+fn pick_best_trailer(videos: &[ShikimoriVideo]) -> (Option<String>, Option<String>) {
+    let mut best: Option<(i32, String, String)> = None;
+
+    for v in videos {
+        let raw_player = v
+            .player_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_video_url);
+        let raw_watch = v
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_video_url);
+
+        let watch_url = match (raw_watch.clone(), raw_player.clone()) {
+            (Some(w), _) => w,
+            (None, Some(p)) => p,
+            (None, None) => continue,
+        };
+
+        let embed_url = raw_player
+            .or_else(|| youtube_embed_from_watch(&watch_url))
+            .unwrap_or_else(|| watch_url.clone());
+
+        let kind = v.kind.as_deref().unwrap_or("").to_lowercase();
+        let hosting = v.hosting.as_deref().unwrap_or("").to_lowercase();
+        let mut score = 0;
+        if kind == "pv" {
+            score += 40;
+        } else if matches!(kind.as_str(), "cm" | "trailer" | "promo" | "teaser") {
+            score += 25;
+        } else {
+            score += 10;
+        }
+        if hosting.contains("youtube") {
+            score += 20;
+        } else if hosting.contains("vk") || hosting.contains("rutube") || hosting.contains("vimeo") {
+            score += 12;
+        }
+        if best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
+            best = Some((score, embed_url, watch_url));
+        }
+    }
+
+    match best {
+        Some((_, embed, watch)) => (Some(embed), Some(watch)),
+        None => (None, None),
+    }
+}
+
 pub fn fetch_shikimori_details(id: u64) -> Result<FetchedMetadata, String> {
-    let url = format!("{SHIKIMORI_BASE_URL}/api/animes/{id}");
-    let body = get_json_text(&url)?;
+    let (body, base) = get_shikimori_json(&format!("/api/animes/{id}"))?;
     let detail = serde_json::from_str::<ShikimoriDetail>(&body)
         .map_err(|e| format!("Ошибка разбора деталей Shikimori: {e}"))?;
 
@@ -360,13 +573,13 @@ pub fn fetch_shikimori_details(id: u64) -> Result<FetchedMetadata, String> {
             .original
             .as_deref()
             .or(img.preview.as_deref())
-            .map(normalize_shikimori_url);
+            .map(|p| normalize_shikimori_url_with_base(p, &base));
         let thumb = img
             .preview
             .as_deref()
             .or(img.x96.as_deref())
             .or(img.original.as_deref())
-            .map(normalize_shikimori_url);
+            .map(|p| normalize_shikimori_url_with_base(p, &base));
         (poster, thumb)
     } else {
         (None, None)
@@ -396,6 +609,7 @@ pub fn fetch_shikimori_details(id: u64) -> Result<FetchedMetadata, String> {
                 .or_else(|| g.name.filter(|s| !s.trim().is_empty()))
         })
         .collect();
+    let (trailer_url, trailer_watch_url) = pick_best_trailer(&detail.videos);
 
     Ok(FetchedMetadata {
         shikimori_id: Some(id),
@@ -408,6 +622,8 @@ pub fn fetch_shikimori_details(id: u64) -> Result<FetchedMetadata, String> {
         genres,
         release_type,
         age_rating: None,
+        trailer_url,
+        trailer_watch_url,
     })
 }
 
@@ -458,6 +674,8 @@ pub fn fetch_anime_metadata(
             genres: best.genres,
             release_type: best.release_type.and_then(|t| t.description.or(t.value)),
             age_rating: best.age_rating.and_then(|a| a.label),
+            trailer_url: None,
+            trailer_watch_url: None,
         });
     }
 
@@ -943,8 +1161,7 @@ pub fn parse_direct_lookup(query: &str) -> Option<DirectLookup> {
 pub fn fetch_release_by_direct_lookup(lookup: &DirectLookup) -> Result<AnimeRelease, String> {
     match lookup {
         DirectLookup::ShikimoriId(id) => {
-            let url = format!("{SHIKIMORI_BASE_URL}/api/animes/{id}");
-            let body = get_json_text(&url)?;
+            let (body, base) = get_shikimori_json(&format!("/api/animes/{id}"))?;
             let detail = serde_json::from_str::<ShikimoriDetail>(&body)
                 .map_err(|e| format!("Ошибка разбора Shikimori: {e}"))?;
 
@@ -991,18 +1208,21 @@ pub fn fetch_release_by_direct_lookup(lookup: &DirectLookup) -> Result<AnimeRele
                 });
             let description = raw_desc.map(clean_markup).filter(|s| !s.trim().is_empty());
             let poster = detail.image.map(|img| Poster {
-                src: img.original.as_deref().map(normalize_shikimori_url),
+                src: img
+                    .original
+                    .as_deref()
+                    .map(|p| normalize_shikimori_url_with_base(p, &base)),
                 preview: img
                     .preview
                     .as_deref()
                     .or(img.original.as_deref())
-                    .map(normalize_shikimori_url),
+                    .map(|p| normalize_shikimori_url_with_base(p, &base)),
                 thumbnail: img
                     .preview
                     .as_deref()
                     .or(img.x96.as_deref())
                     .or(img.original.as_deref())
-                    .map(normalize_shikimori_url),
+                    .map(|p| normalize_shikimori_url_with_base(p, &base)),
             });
             let genres = detail
                 .genres
@@ -1013,6 +1233,7 @@ pub fn fetch_release_by_direct_lookup(lookup: &DirectLookup) -> Result<AnimeRele
                         .or_else(|| g.name.filter(|s| !s.trim().is_empty()))
                 })
                 .collect();
+            let (trailer_url, trailer_watch_url) = pick_best_trailer(&detail.videos);
 
             Ok(AnimeRelease {
                 id: *id,
@@ -1033,6 +1254,8 @@ pub fn fetch_release_by_direct_lookup(lookup: &DirectLookup) -> Result<AnimeRele
                 poster,
                 shikimori_id: Some(*id),
                 genres,
+                trailer_url,
+                trailer_watch_url,
             })
         }
         DirectLookup::AniLibertyRelease(key) => {
@@ -1082,8 +1305,7 @@ pub fn fetch_released_episodes_count(entry: &WatchedEntry) -> Option<(u32, Optio
                 .and_then(find_shikimori_id_by_query)
         })?;
 
-    let url = format!("{SHIKIMORI_BASE_URL}/api/animes/{sh_id}");
-    let body = get_json_text(&url).ok()?;
+    let (body, _) = get_shikimori_json(&format!("/api/animes/{sh_id}")).ok()?;
     let detail = serde_json::from_str::<ShikimoriDetail>(&body).ok()?;
     let total = detail.episodes.filter(|&e| e > 0);
     let aired = detail
@@ -1188,25 +1410,45 @@ pub fn check_github_update(
 }
 
 pub fn download_image(url: &str) -> Result<ColorImage, String> {
-    let normalized = url
-        .replace("https://shikimori.io/", &format!("{SHIKIMORI_BASE_URL}/"))
-        .replace("http://shikimori.io/", &format!("{SHIKIMORI_BASE_URL}/"));
-    let resp = agent()
-        .get(&normalized)
-        .call()
-        .map_err(|e| format!("Ошибка загрузки постера: {e}"))?;
+    let mut candidates = vec![url.to_string()];
+    if url.contains("shikimori.one") {
+        candidates.push(
+            url.replace("https://shikimori.one/", "https://shikimori.io/")
+                .replace("http://shikimori.one/", "https://shikimori.io/"),
+        );
+    } else if url.contains("shikimori.io") {
+        candidates.push(
+            url.replace("https://shikimori.io/", "https://shikimori.one/")
+                .replace("http://shikimori.io/", "https://shikimori.one/"),
+        );
+    }
 
-    let mut bytes = Vec::with_capacity(64 * 1024);
-    resp.into_reader()
-        .take(8 * 1024 * 1024)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Ошибка чтения изображения: {e}"))?;
-
-    let dyn_img = image::load_from_memory(&bytes)
-        .map_err(|e| format!("Ошибка декодирования изображения: {e}"))?;
-    let rgba = dyn_img.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+    let mut last_err = String::from("Ошибка загрузки постера");
+    for candidate in candidates {
+        match agent().get(&candidate).call() {
+            Ok(resp) => {
+                let mut bytes = Vec::with_capacity(64 * 1024);
+                if let Err(e) = resp.into_reader().take(8 * 1024 * 1024).read_to_end(&mut bytes) {
+                    last_err = format!("Ошибка чтения изображения: {e}");
+                    continue;
+                }
+                match image::load_from_memory(&bytes) {
+                    Ok(dyn_img) => {
+                        let rgba = dyn_img.to_rgba8();
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        return Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
+                    }
+                    Err(e) => {
+                        last_err = format!("Ошибка декодирования изображения: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = format!("Ошибка загрузки постера: {e}");
+            }
+        }
+    }
+    Err(last_err)
 }
 
 #[cfg(test)]
@@ -1345,5 +1587,48 @@ mod tests {
             "x".repeat(2100)
         );
         assert!(!super::is_kodik_blocked_html(&valid));
+    }
+
+    #[test]
+    fn merges_by_shikimori_id_and_preserves_unique_shikimori_titles() {
+        let mut al = mk_release(101, AnimeSource::AniLiberty, "Фрирен");
+        al.shikimori_id = Some(52991);
+        let mut sh_dup = mk_release(52991, AnimeSource::Shikimori, "Провожающая в последний путь Фрирен");
+        sh_dup.shikimori_id = Some(52991);
+        let sh_unique = mk_release(99999, AnimeSource::Shikimori, "Уникальный тайтл Shikimori");
+
+        let merged = merge_and_rank_results("Фрирен", vec![al], vec![sh_dup, sh_unique]);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|r| r.id == 99999 && r.source == AnimeSource::Shikimori));
+    }
+
+    #[test]
+    fn picks_best_trailer_and_parses_episode_timings() {
+        let videos = vec![
+            super::ShikimoriVideo {
+                url: Some("https://youtu.be/abc123XYZ".to_string()),
+                player_url: None,
+                kind: Some("pv".to_string()),
+                hosting: Some("youtube".to_string()),
+            },
+            super::ShikimoriVideo {
+                url: Some("http://example.com/cm".to_string()),
+                player_url: Some("//example.com/embed".to_string()),
+                kind: Some("cm".to_string()),
+                hosting: Some("other".to_string()),
+            },
+        ];
+        let (embed, watch) = super::pick_best_trailer(&videos);
+        assert_eq!(
+            embed.as_deref(),
+            Some("https://www.youtube.com/embed/abc123XYZ?autoplay=1&rel=0")
+        );
+        assert_eq!(watch.as_deref(), Some("https://youtu.be/abc123XYZ"));
+
+        let ep_json = r#"{"ordinal": 1, "hls_1080": "https://cdn/1080.m3u8", "opening": {"start": 45.0, "stop": 135.0}, "ending": {"start": 1320.0, "stop": 1410.0}}"#;
+        let ep: crate::models::AnimeEpisode = serde_json::from_str(ep_json).unwrap();
+        assert_eq!(ep.opening.as_ref().and_then(|o| o.start), Some(45.0));
+        assert_eq!(ep.opening.as_ref().and_then(|o| o.stop), Some(135.0));
+        assert_eq!(ep.ending.as_ref().and_then(|e| e.start), Some(1320.0));
     }
 }

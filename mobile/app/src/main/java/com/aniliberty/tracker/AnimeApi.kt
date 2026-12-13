@@ -21,6 +21,8 @@ data class FetchedMetadata(
     val genres: List<String> = emptyList(),
     val releaseType: String? = null,
     val ageRating: String? = null,
+    val trailerUrl: String? = null,
+    val trailerWatchUrl: String? = null,
     val fromShikimori: Boolean = false,
     val replaceExistingMeta: Boolean = false
 )
@@ -36,12 +38,12 @@ data class ReleaseUpdate(
 )
 
 object AnimeApi {
-    private const val USER_AGENT = "LainyAnimeTracker/1.4.0"
+    private const val USER_AGENT = "LainyAnimeTracker/1.5.0"
     private const val KODIK_BROWSER_UA =
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
     private val searchPool = Executors.newFixedThreadPool(4)
 
-    private fun getJsonText(urlStr: String): ApiResult<String> {
+    private fun getJsonText(urlStr: String, require200: Boolean = false): ApiResult<String> {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
@@ -53,7 +55,9 @@ object AnimeApi {
                 setRequestProperty("Accept", "application/json")
             }
             val code = conn.responseCode
-            if (code >= 400) {
+            if (require200 && code != 200) {
+                return ApiResult.Err("Ошибка HTTP $code")
+            } else if (!require200 && code >= 400) {
                 return ApiResult.Err("Ошибка HTTP $code")
             }
             val text = conn.inputStream.use { s ->
@@ -67,6 +71,20 @@ object AnimeApi {
         }
     }
 
+    private fun getShikimoriJson(pathAndQuery: String): ApiResult<Pair<String, String>> {
+        val primaryUrl = "$SHIKIMORI_BASE_URL$pathAndQuery"
+        val primaryRes = getJsonText(primaryUrl, require200 = true)
+        if (primaryRes is ApiResult.Ok) {
+            return ApiResult.Ok(primaryRes.value to SHIKIMORI_BASE_URL)
+        }
+        val fallbackUrl = "$SHIKIMORI_FALLBACK_URL$pathAndQuery"
+        val fallbackRes = getJsonText(fallbackUrl, require200 = true)
+        if (fallbackRes is ApiResult.Ok) {
+            return ApiResult.Ok(fallbackRes.value to SHIKIMORI_FALLBACK_URL)
+        }
+        return primaryRes as ApiResult.Err
+    }
+
     private fun searchAniLiberty(encodedQuery: String): ApiResult<List<AnimeRelease>> {
         val url = "$BASE_URL/api/v1/app/search/releases?query=$encodedQuery"
         val body = when (val r = getJsonText(url)) {
@@ -75,7 +93,7 @@ object AnimeApi {
         }
         return try {
             val arr = JSONArray(body)
-            val limit = minOf(arr.length(), 10)
+            val limit = minOf(arr.length(), 15)
             val list = ArrayList<AnimeRelease>(limit)
             for (i in 0 until limit) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -114,8 +132,7 @@ object AnimeApi {
     }
 
     private fun searchShikimori(encodedQuery: String): ApiResult<List<AnimeRelease>> {
-        val url = "$SHIKIMORI_BASE_URL/api/animes?search=$encodedQuery&limit=12"
-        val body = when (val r = getJsonText(url)) {
+        val (body, activeBase) = when (val r = getShikimoriJson("/api/animes?search=$encodedQuery&limit=20")) {
             is ApiResult.Ok -> r.value
             is ApiResult.Err -> return r
         }
@@ -151,8 +168,8 @@ object AnimeApi {
                         episodesTotal = episodes,
                         ageRating = null,
                         description = null,
-                        posterUrl = fullPath?.let { normalizeShikimoriUrl(it) },
-                        thumbUrl = thumbPath?.let { normalizeShikimoriUrl(it) },
+                        posterUrl = fullPath?.let { normalizeShikimoriUrlWithBase(it, activeBase) },
+                        thumbUrl = thumbPath?.let { normalizeShikimoriUrlWithBase(it, activeBase) },
                         shikimoriId = obj.optLong("id", 0L).takeIf { it > 0L }
                     )
                 )
@@ -168,29 +185,58 @@ object AnimeApi {
         aniLibertyItems: List<AnimeRelease>,
         shikimoriItems: List<AnimeRelease>
     ): List<AnimeRelease> {
-        val seenTitles = HashSet<String>()
+        val seenShIds = HashSet<Long>()
+        val titleToMergedIdx = HashMap<String, Int>()
         val merged = ArrayList<AnimeRelease>(aniLibertyItems.size + shikimoriItems.size)
 
         for (item in aniLibertyItems) {
-            seenTitles.add(item.displayTitle().trim().lowercase())
+            item.effectiveShikimoriId()?.let { seenShIds.add(it) }
+            val mainKey = normalizeTitleForMatch(item.displayTitle())
+            val engKey = item.englishTitle?.let { normalizeTitleForMatch(it) } ?: ""
+            val idx = merged.size
+            if (mainKey.isNotEmpty() && !titleToMergedIdx.containsKey(mainKey)) {
+                titleToMergedIdx[mainKey] = idx
+            }
+            if (engKey.isNotEmpty() && !titleToMergedIdx.containsKey(engKey)) {
+                titleToMergedIdx[engKey] = idx
+            }
             merged.add(item)
         }
         for (item in shikimoriItems) {
-            val key = item.displayTitle().trim().lowercase()
-            if (seenTitles.add(key)) {
-                merged.add(item)
+            val shId = item.effectiveShikimoriId()
+            if (shId != null && seenShIds.contains(shId)) {
+                continue
             }
+            val mainKey = normalizeTitleForMatch(item.displayTitle())
+            val engKey = item.englishTitle?.let { normalizeTitleForMatch(it) } ?: ""
+            val matchedIdx = titleToMergedIdx[mainKey]
+                ?: engKey.takeIf { it.isNotEmpty() }?.let { titleToMergedIdx[it] }
+            if (matchedIdx != null) {
+                val existing = merged[matchedIdx]
+                if (existing.shikimoriId == null && shId != null) {
+                    merged[matchedIdx] = existing.copy(shikimoriId = shId)
+                }
+                if (shId != null) seenShIds.add(shId)
+                continue
+            }
+            if (shId != null) seenShIds.add(shId)
+            merged.add(item)
         }
 
         val qLower = query.trim().lowercase()
+        val qNorm = normalizeTitleForMatch(query)
         if (qLower.isNotEmpty()) {
             merged.sortWith(compareBy<AnimeRelease>(
                 { item ->
                     val mainLower = item.displayTitle().trim().lowercase()
                     val engLower = item.englishTitle?.trim()?.lowercase() ?: ""
+                    val mainNorm = normalizeTitleForMatch(item.displayTitle())
+                    val engNorm = item.englishTitle?.let { normalizeTitleForMatch(it) } ?: ""
                     when {
-                        mainLower.startsWith(qLower) || engLower.startsWith(qLower) -> 0
-                        mainLower.contains(qLower) || engLower.contains(qLower) -> 1
+                        mainLower.startsWith(qLower) || engLower.startsWith(qLower) ||
+                            (qNorm.isNotEmpty() && (mainNorm.startsWith(qNorm) || engNorm.startsWith(qNorm))) -> 0
+                        mainLower.contains(qLower) || engLower.contains(qLower) ||
+                            (qNorm.isNotEmpty() && (mainNorm.contains(qNorm) || engNorm.contains(qNorm))) -> 1
                         else -> 2
                     }
                 },
@@ -232,11 +278,7 @@ object AnimeApi {
     }
 
     fun fetchShikimoriDescription(id: Long): String? {
-        val url = "$SHIKIMORI_BASE_URL/api/animes/$id"
-        val body = when (val r = getJsonText(url)) {
-            is ApiResult.Ok -> r.value
-            is ApiResult.Err -> return null
-        }
+        val (body, _) = (getShikimoriJson("/api/animes/$id") as? ApiResult.Ok)?.value ?: return null
         return try {
             val obj = JSONObject(body)
             val raw = obj.optStringOrNull("description")?.takeIf { it.isNotBlank() }
@@ -328,8 +370,7 @@ object AnimeApi {
 
     private fun queryShikimoriAndPickBest(searchQuery: String, scoreAgainst: String): Long? {
         val encoded = URLEncoder.encode(searchQuery, "UTF-8").replace("+", "%20")
-        val url = "$SHIKIMORI_BASE_URL/api/animes?search=$encoded&limit=5"
-        val body = (getJsonText(url) as? ApiResult.Ok)?.value ?: return null
+        val (body, _) = (getShikimoriJson("/api/animes?search=$encoded&limit=5") as? ApiResult.Ok)?.value ?: return null
         return try {
             val arr = JSONArray(body)
             var bestId: Long? = null
@@ -384,9 +425,73 @@ object AnimeApi {
         return null
     }
 
+    private fun normalizeVideoUrl(raw: String): String {
+        val t = raw.trim()
+        return when {
+            t.startsWith("//") -> "https:$t"
+            t.startsWith("http://") -> "https://${t.substring(7)}"
+            else -> t
+        }
+    }
+
+    private fun youtubeEmbedFromWatch(watchUrl: String): String? {
+        val lower = watchUrl.lowercase()
+        val shortIdx = lower.indexOf("youtu.be/")
+        if (shortIdx >= 0) {
+            val id = watchUrl.substring(shortIdx + "youtu.be/".length)
+                .split('?', '&', '#', '/').firstOrNull()?.trim().orEmpty()
+            if (id.isNotEmpty()) return "https://www.youtube.com/embed/$id?autoplay=1&rel=0"
+        }
+        if (lower.contains("youtube.com/watch")) {
+            val vIdx = watchUrl.indexOf("v=")
+            if (vIdx >= 0) {
+                val id = watchUrl.substring(vIdx + 2)
+                    .split('&', '#', '/').firstOrNull()?.trim().orEmpty()
+                if (id.isNotEmpty()) return "https://www.youtube.com/embed/$id?autoplay=1&rel=0"
+            }
+        }
+        if (lower.contains("youtube.com/embed/")) {
+            return normalizeVideoUrl(watchUrl)
+        }
+        return null
+    }
+
+    private fun pickBestTrailer(videosArr: JSONArray?): Pair<String?, String?> {
+        if (videosArr == null || videosArr.length() == 0) return null to null
+        var bestScore = Int.MIN_VALUE
+        var bestEmbed: String? = null
+        var bestWatch: String? = null
+
+        for (i in 0 until videosArr.length()) {
+            val v = videosArr.optJSONObject(i) ?: continue
+            val rawPlayer = v.optStringOrNull("player_url")?.trim()?.takeIf { it.isNotEmpty() }?.let { normalizeVideoUrl(it) }
+            val rawWatch = v.optStringOrNull("url")?.trim()?.takeIf { it.isNotEmpty() }?.let { normalizeVideoUrl(it) }
+            val watch = rawWatch ?: rawPlayer ?: continue
+            val embed = rawPlayer ?: youtubeEmbedFromWatch(watch) ?: watch
+
+            val kind = v.optStringOrNull("kind")?.lowercase() ?: ""
+            val hosting = v.optStringOrNull("hosting")?.lowercase() ?: ""
+            var score = when (kind) {
+                "pv" -> 40
+                "cm", "trailer", "promo", "teaser" -> 25
+                else -> 10
+            }
+            score += when {
+                hosting.contains("youtube") -> 20
+                hosting.contains("vk") || hosting.contains("rutube") || hosting.contains("vimeo") -> 12
+                else -> 0
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestEmbed = embed
+                bestWatch = watch
+            }
+        }
+        return bestEmbed to bestWatch
+    }
+
     private fun fetchShikimoriDetails(id: Long): FetchedMetadata? {
-        val url = "$SHIKIMORI_BASE_URL/api/animes/$id"
-        val body = (getJsonText(url) as? ApiResult.Ok)?.value ?: return null
+        val (body, activeBase) = (getShikimoriJson("/api/animes/$id") as? ApiResult.Ok)?.value ?: return null
         return try {
             val obj = JSONObject(body)
             val rawDesc = obj.optStringOrNull("description")?.takeIf { it.isNotBlank() }
@@ -397,8 +502,8 @@ object AnimeApi {
             val orig = imgObj?.optStringOrNull("original")
             val preview = imgObj?.optStringOrNull("preview")
             val x96 = imgObj?.optStringOrNull("x96")
-            val posterUrl = (orig ?: preview)?.let { normalizeShikimoriUrl(it) }
-            val thumbUrl = (preview ?: x96 ?: orig)?.let { normalizeShikimoriUrl(it) }
+            val posterUrl = (orig ?: preview)?.let { normalizeShikimoriUrlWithBase(it, activeBase) }
+            val thumbUrl = (preview ?: x96 ?: orig)?.let { normalizeShikimoriUrlWithBase(it, activeBase) }
 
             val airedOn = obj.optStringOrNull("aired_on")
             val year = airedOn?.takeIf { it.length >= 4 }?.substring(0, 4)?.toIntOrNull()
@@ -417,6 +522,7 @@ object AnimeApi {
                     if (label != null) genres.add(label)
                 }
             }
+            val (trailerUrl, trailerWatchUrl) = pickBestTrailer(obj.optJSONArray("videos"))
 
             FetchedMetadata(
                 shikimoriId = id,
@@ -428,6 +534,8 @@ object AnimeApi {
                 year = year,
                 genres = genres,
                 releaseType = kind,
+                trailerUrl = trailerUrl,
+                trailerWatchUrl = trailerWatchUrl,
                 fromShikimori = true
             )
         } catch (_: Exception) {
@@ -727,13 +835,19 @@ object AnimeApi {
                 val hls720 = epObj.optStringOrNull("hls_720")
                 val hls1080 = epObj.optStringOrNull("hls_1080")
                 if (hls1080 != null || hls720 != null || hls480 != null) {
+                    val opObj = epObj.optJSONObject("opening")
+                    val edObj = epObj.optJSONObject("ending")
                     playable.add(
                         AnimeEpisode(
                             ordinal = epObj.optDoubleOrNull("ordinal"),
                             name = epObj.optStringOrNull("name"),
                             hls480 = hls480,
                             hls720 = hls720,
-                            hls1080 = hls1080
+                            hls1080 = hls1080,
+                            openingStart = opObj?.optDoubleOrNull("start"),
+                            openingStop = opObj?.optDoubleOrNull("stop"),
+                            endingStart = edObj?.optDoubleOrNull("start"),
+                            endingStop = edObj?.optDoubleOrNull("stop")
                         )
                     )
                 }
@@ -783,8 +897,7 @@ object AnimeApi {
     fun fetchReleaseByDirectLookup(lookup: DirectLookup): ApiResult<AnimeRelease> {
         return when (lookup) {
             is DirectLookup.ShikimoriId -> {
-                val url = "$SHIKIMORI_BASE_URL/api/animes/${lookup.id}"
-                val body = when (val r = getJsonText(url)) {
+                val (body, activeBase) = when (val r = getShikimoriJson("/api/animes/${lookup.id}")) {
                     is ApiResult.Ok -> r.value
                     is ApiResult.Err -> return r
                 }
@@ -800,8 +913,8 @@ object AnimeApi {
                     val orig = imgObj?.optStringOrNull("original")
                     val preview = imgObj?.optStringOrNull("preview")
                     val x96 = imgObj?.optStringOrNull("x96")
-                    val posterUrl = (orig ?: preview)?.let { normalizeShikimoriUrl(it) }
-                    val thumbUrl = (preview ?: x96 ?: orig)?.let { normalizeShikimoriUrl(it) }
+                    val posterUrl = (orig ?: preview)?.let { normalizeShikimoriUrlWithBase(it, activeBase) }
+                    val thumbUrl = (preview ?: x96 ?: orig)?.let { normalizeShikimoriUrlWithBase(it, activeBase) }
                     val airedOn = obj.optStringOrNull("aired_on")
                     val year = airedOn?.takeIf { it.length >= 4 }?.substring(0, 4)?.toIntOrNull()
                     val episodes = obj.optIntOrNull("episodes")?.takeIf { it > 0 }
@@ -817,6 +930,7 @@ object AnimeApi {
                             if (label != null) genres.add(label)
                         }
                     }
+                    val (trailerUrl, trailerWatchUrl) = pickBestTrailer(obj.optJSONArray("videos"))
                     ApiResult.Ok(
                         AnimeRelease(
                             id = lookup.id,
@@ -830,7 +944,9 @@ object AnimeApi {
                             posterUrl = posterUrl,
                             thumbUrl = thumbUrl,
                             shikimoriId = lookup.id,
-                            genres = genres
+                            genres = genres,
+                            trailerUrl = trailerUrl,
+                            trailerWatchUrl = trailerWatchUrl
                         )
                     )
                 } catch (e: Exception) {
@@ -918,8 +1034,7 @@ object AnimeApi {
             ?: entry.englishTitle?.let { findShikimoriIdByQuery(it) }
             ?: return null
 
-        val url = "$SHIKIMORI_BASE_URL/api/animes/$shId"
-        val body = (getJsonText(url) as? ApiResult.Ok)?.value ?: return null
+        val (body, _) = (getShikimoriJson("/api/animes/$shId") as? ApiResult.Ok)?.value ?: return null
         return try {
             val obj = JSONObject(body)
             val total = obj.optIntOrNull("episodes")?.takeIf { it > 0 }

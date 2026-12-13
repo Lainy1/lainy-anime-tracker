@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    normalize_status, status_label, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED,
+    normalize_status, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED,
     STATUS_WATCHING,
 };
 
@@ -113,7 +113,7 @@ fn parse_numbered_line(line: &str) -> Option<String> {
 pub fn load_watched() -> Vec<WatchedEntry> {
     if let Ok(raw) = fs::read_to_string(cache_path()) {
         if let Ok(entries) = serde_json::from_str::<Vec<WatchedEntry>>(&raw) {
-            return entries;
+            return sanitize_and_dedup_watched(entries);
         }
     }
 
@@ -155,6 +155,7 @@ pub fn load_watched() -> Vec<WatchedEntry> {
         }
     }
 
+    let result = sanitize_and_dedup_watched(result);
     if !result.is_empty() {
         let _ = save_watched(&result);
     }
@@ -250,6 +251,123 @@ pub fn normalize_title_key(title: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+        .replace('ё', "е")
+}
+
+fn merge_watched_entry(target: &mut WatchedEntry, dup: WatchedEntry) {
+    if target.id == 0 && dup.id > 0 {
+        target.id = dup.id;
+        target.source = dup.source;
+    }
+    if target.shikimori_id.filter(|&id| id > 0).is_none()
+        && dup.shikimori_id.filter(|&id| id > 0).is_some()
+    {
+        target.shikimori_id = dup.shikimori_id;
+    }
+    if target.english_title.as_deref().unwrap_or("").trim().is_empty()
+        && dup.english_title.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+    {
+        target.english_title = dup.english_title;
+    }
+    if target.year.is_none() {
+        target.year = dup.year;
+    }
+    if target.release_type.is_none() {
+        target.release_type = dup.release_type;
+    }
+    if target.episodes_total.is_none() {
+        target.episodes_total = dup.episodes_total;
+    }
+    if target.age_rating.is_none() {
+        target.age_rating = dup.age_rating;
+    }
+    if target.description.as_deref().unwrap_or("").trim().is_empty()
+        && dup.description.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+    {
+        target.description = dup.description;
+    }
+    if target.poster_url.as_deref().unwrap_or("").trim().is_empty()
+        && dup.poster_url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+    {
+        target.poster_url = dup.poster_url;
+    }
+    if target.thumb_url.as_deref().unwrap_or("").trim().is_empty()
+        && dup.thumb_url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+    {
+        target.thumb_url = dup.thumb_url;
+    }
+    if target.genres.is_empty() && !dup.genres.is_empty() {
+        target.genres = dup.genres;
+    }
+    if target.status == STATUS_WATCHED && dup.status != STATUS_WATCHED {
+        target.status = dup.status;
+    }
+    if dup.current_episode > target.current_episode {
+        target.current_episode = dup.current_episode;
+        target.timestamp_sec = dup.timestamp_sec;
+    } else if dup.current_episode == target.current_episode && dup.timestamp_sec > target.timestamp_sec {
+        target.timestamp_sec = dup.timestamp_sec;
+    }
+    if target.rating.is_none() && dup.rating.is_some() {
+        target.rating = dup.rating;
+    }
+    if target.note.trim().is_empty() && !dup.note.trim().is_empty() {
+        target.note = dup.note;
+    }
+    if target.preferred_dub.trim().is_empty() && !dup.preferred_dub.trim().is_empty() {
+        target.preferred_dub = dup.preferred_dub;
+    }
+    target.total_episodes = target.total_episodes.max(dup.total_episodes);
+    target.known_released_episodes = target
+        .known_released_episodes
+        .max(dup.known_released_episodes);
+    target.has_new_episode = target.has_new_episode || dup.has_new_episode;
+}
+
+pub fn sanitize_and_dedup_watched(entries: Vec<WatchedEntry>) -> Vec<WatchedEntry> {
+    let mut result: Vec<WatchedEntry> = Vec::with_capacity(entries.len());
+    let mut by_sh_id: HashMap<u64, usize> = HashMap::new();
+    let mut by_title: HashMap<String, usize> = HashMap::new();
+
+    for mut entry in entries {
+        entry.title = entry.title.trim().to_string();
+        if entry.title.is_empty() {
+            continue;
+        }
+        entry.status = normalize_status(&entry.status);
+        let sh_id = entry.shikimori_id.filter(|&id| id > 0).or_else(|| {
+            if entry.source == crate::models::AnimeSource::Shikimori && entry.id > 0 {
+                Some(entry.id)
+            } else {
+                None
+            }
+        });
+        if entry.shikimori_id.is_none() && sh_id.is_some() {
+            entry.shikimori_id = sh_id;
+        }
+        let title_key = normalize_title_key(&entry.title);
+
+        let existing_idx = sh_id
+            .and_then(|id| by_sh_id.get(&id).copied())
+            .or_else(|| by_title.get(&title_key).copied());
+
+        if let Some(idx) = existing_idx {
+            merge_watched_entry(&mut result[idx], entry);
+            if let Some(id) = result[idx].shikimori_id.filter(|&v| v > 0) {
+                by_sh_id.entry(id).or_insert(idx);
+            }
+            by_title.entry(title_key).or_insert(idx);
+        } else {
+            let idx = result.len();
+            if let Some(id) = sh_id {
+                by_sh_id.insert(id, idx);
+            }
+            by_title.insert(title_key, idx);
+            result.push(entry);
+        }
+    }
+
+    result
 }
 
 fn is_service_or_separator_line(trimmed: &str) -> bool {
@@ -386,6 +504,9 @@ pub fn import_watched_txt(path: &Path, existing: &mut Vec<WatchedEntry>) -> Resu
         fs::read_to_string(path).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
     let parsed_items = parse_watched_txt_with_status(&content);
 
+    let deduped = sanitize_and_dedup_watched(std::mem::take(existing));
+    *existing = deduped;
+
     let mut seen: HashSet<String> = existing
         .iter()
         .map(|e| normalize_title_key(&e.title))
@@ -399,7 +520,7 @@ pub fn import_watched_txt(path: &Path, existing: &mut Vec<WatchedEntry>) -> Resu
         }
         existing.push(WatchedEntry {
             title,
-            status,
+            status: normalize_status(&status),
             ..Default::default()
         });
         added += 1;
@@ -970,5 +1091,41 @@ mod tests {
         assert_eq!(imported[1].status, STATUS_PLANNED);
         assert_eq!(imported[2].status, STATUS_WATCHED);
         assert_eq!(imported[3].status, STATUS_DROPPED);
+    }
+
+    #[test]
+    fn sanitizes_duplicates_empty_status_and_preferred_dub() {
+        let raw = vec![
+            WatchedEntry {
+                id: 1,
+                title: "  Звёздное   дитя  ".to_string(),
+                status: "".to_string(),
+                preferred_dub: "AniLibria (1080p)".to_string(),
+                ..Default::default()
+            },
+            WatchedEntry {
+                id: 2,
+                title: "Звездное дитя".to_string(),
+                status: STATUS_WATCHING.to_string(),
+                current_episode: 5,
+                note: "Топ".to_string(),
+                ..Default::default()
+            },
+            WatchedEntry {
+                title: "   ".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let cleaned = super::sanitize_and_dedup_watched(raw);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].status, STATUS_WATCHING);
+        assert_eq!(cleaned[0].current_episode, 5);
+        assert_eq!(cleaned[0].note, "Топ");
+        assert_eq!(cleaned[0].preferred_dub, "AniLibria (1080p)");
+
+        let json = serde_json::to_string(&cleaned[0]).unwrap();
+        let back: WatchedEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.preferred_dub, "AniLibria (1080p)");
     }
 }
