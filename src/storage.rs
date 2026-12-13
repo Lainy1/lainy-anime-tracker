@@ -129,6 +129,156 @@ pub fn remove_cached_cover(url: &str, shikimori_id: Option<u64>) {
     }
 }
 
+pub fn is_invalid_or_404_image_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 1024 || bytes.len() > 8 * 1024 * 1024 {
+        return true;
+    }
+
+    let head_len = bytes.len().min(512);
+    let head = String::from_utf8_lossy(&bytes[..head_len]);
+    let trimmed = head.trim_start();
+    if trimmed.starts_with('<') || trimmed.starts_with('{') {
+        return true;
+    }
+    let lower_head = head.to_lowercase();
+    if lower_head.contains("<!doctype")
+        || lower_head.contains("<html")
+        || lower_head.contains("404 not found")
+        || lower_head.contains("<svg")
+    {
+        return true;
+    }
+
+    let Ok(dyn_img) = image::load_from_memory(bytes) else {
+        return true;
+    };
+    let rgba = dyn_img.to_rgba8();
+    let w = rgba.width();
+    let h = rgba.height();
+    if w < 24 || h < 24 {
+        return true;
+    }
+
+    // Heuristic to catch small Shikimori gray/flat "404 / missing_original" stubs without
+    // rejecting detailed monochrome manga posters.
+    if bytes.len() < 25_000 {
+        let step_x = (w / 24).max(1);
+        let step_y = (h / 24).max(1);
+        let mut total = 0u32;
+        let mut gray = 0u32;
+        let mut bins: HashMap<(u8, u8, u8), u32> = HashMap::new();
+        let mut samples: Vec<(u8, u8, u8)> = Vec::new();
+
+        let mut y = 0;
+        while y < h {
+            let mut x = 0;
+            while x < w {
+                let p = rgba.get_pixel(x, y).0;
+                total += 1;
+                let max_c = p[0].max(p[1]).max(p[2]);
+                let min_c = p[0].min(p[1]).min(p[2]);
+                if max_c - min_c <= 10 {
+                    gray += 1;
+                }
+                let key = (p[0] / 16, p[1] / 16, p[2] / 16);
+                *bins.entry(key).or_insert(0) += 1;
+                samples.push((p[0], p[1], p[2]));
+                x += step_x;
+            }
+            y += step_y;
+        }
+
+        if total > 0 {
+            let best_bin = bins
+                .into_iter()
+                .max_by_key(|(_, c)| *c)
+                .map(|(k, _)| k)
+                .unwrap_or((0, 0, 0));
+            let target = (
+                best_bin.0.saturating_mul(16).saturating_add(8),
+                best_bin.1.saturating_mul(16).saturating_add(8),
+                best_bin.2.saturating_mul(16).saturating_add(8),
+            );
+            let near_dominant = samples
+                .iter()
+                .filter(|&&(r, g, b)| {
+                    r.abs_diff(target.0) <= 16
+                        && g.abs_diff(target.1) <= 16
+                        && b.abs_diff(target.2) <= 16
+                })
+                .count() as u32;
+
+            let corner = rgba.get_pixel(0, 0).0;
+            let mut border_total = 0u32;
+            let mut border_same = 0u32;
+            let mut bx = 0;
+            while bx < w {
+                for by in [0, h - 1] {
+                    let bp = rgba.get_pixel(bx, by).0;
+                    border_total += 1;
+                    if bp[0].abs_diff(corner[0]) <= 12
+                        && bp[1].abs_diff(corner[1]) <= 12
+                        && bp[2].abs_diff(corner[2]) <= 12
+                    {
+                        border_same += 1;
+                    }
+                }
+                bx += (w / 16).max(1);
+            }
+            let mut by = 0;
+            while by < h {
+                for bx2 in [0, w - 1] {
+                    let bp = rgba.get_pixel(bx2, by).0;
+                    border_total += 1;
+                    if bp[0].abs_diff(corner[0]) <= 12
+                        && bp[1].abs_diff(corner[1]) <= 12
+                        && bp[2].abs_diff(corner[2]) <= 12
+                    {
+                        border_same += 1;
+                    }
+                }
+                by += (h / 16).max(1);
+            }
+
+            let gray_ratio = gray as f32 / total as f32;
+            let dom_ratio = near_dominant as f32 / total as f32;
+            let border_ratio = if border_total > 0 {
+                border_same as f32 / border_total as f32
+            } else {
+                0.0
+            };
+
+            if gray_ratio >= 0.96 && dom_ratio >= 0.78 && border_ratio >= 0.92 {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+pub fn cleanup_invalid_covers_cache() -> usize {
+    let dir = covers_cache_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let invalid = match fs::read(&path) {
+            Ok(bytes) => is_invalid_or_404_image_bytes(&bytes),
+            Err(_) => true,
+        };
+        if invalid && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Parses a line like "1. Маг-обманщик из другого мира" -> "Маг-обманщик из другого мира".
 fn parse_numbered_line(line: &str) -> Option<String> {
     let trimmed = line.trim();
@@ -1456,5 +1606,55 @@ mod tests {
         assert!(p_id.ends_with("52991.jpg"));
         let p_hash = super::cover_cache_path("https://example.com/a.jpg", None, true);
         assert!(p_hash.to_string_lossy().ends_with("_thumb.jpg"));
+    }
+
+    #[test]
+    fn detects_invalid_and_404_stub_images() {
+        use std::io::Cursor;
+        assert!(super::is_invalid_or_404_image_bytes(b"tiny"));
+        assert!(super::is_invalid_or_404_image_bytes(
+            format!("<html><body>404 Not Found {}</body></html>", " ".repeat(1100)).as_bytes()
+        ));
+
+        // Synthetic flat gray PNG stub (like 404 placeholder)
+        let mut flat = image::RgbaImage::from_pixel(64, 96, image::Rgba([235, 235, 235, 255]));
+        for x in 20..44 {
+            flat.put_pixel(x, 48, image::Rgba([140, 140, 140, 255]));
+        }
+        let mut flat_buf = Vec::new();
+        // Pad PNG to >1024 bytes by increasing dimensions if needed
+        let flat_large = image::imageops::resize(
+            &flat,
+            240,
+            340,
+            image::imageops::FilterType::Nearest,
+        );
+        image::DynamicImage::ImageRgba8(flat_large)
+            .write_to(&mut Cursor::new(&mut flat_buf), image::ImageFormat::Png)
+            .unwrap();
+        assert!(
+            super::is_invalid_or_404_image_bytes(&flat_buf),
+            "Flat monochrome 404 stub should be rejected"
+        );
+
+        // Synthetic colorful poster PNG
+        let mut poster = image::RgbaImage::new(120, 160);
+        for y in 0..160u32 {
+            for x in 0..120u32 {
+                poster.put_pixel(
+                    x,
+                    y,
+                    image::Rgba([((x * 2) % 255) as u8, ((y * 2) % 255) as u8, 190, 255]),
+                );
+            }
+        }
+        let mut poster_buf = Vec::new();
+        image::DynamicImage::ImageRgba8(poster)
+            .write_to(&mut Cursor::new(&mut poster_buf), image::ImageFormat::Png)
+            .unwrap();
+        assert!(
+            !super::is_invalid_or_404_image_bytes(&poster_buf),
+            "Colorful poster should be accepted"
+        );
     }
 }

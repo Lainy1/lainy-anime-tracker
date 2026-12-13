@@ -30,8 +30,8 @@ use models::{
     RelatedAnime, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const APP_VERSION: &str = "v1.6.0";
-const APP_VERSION_NUM: &str = "1.6.0";
+const APP_VERSION: &str = "v1.6.1";
+const APP_VERSION_NUM: &str = "1.6.1";
 const GITHUB_OWNER: &str = "Lainy1";
 const GITHUB_REPO: &str = "lainy-anime-tracker";
 
@@ -343,6 +343,7 @@ impl AniLibertyApp {
 
         let ctx_upd = cc.egui_ctx.clone();
         thread::spawn(move || {
+            let _ = storage::cleanup_invalid_covers_cache();
             let upd = api::check_github_update(GITHUB_OWNER, GITHUB_REPO, APP_VERSION_NUM, ".exe");
             let _ = update_tx.send(upd);
             ctx_upd.request_repaint();
@@ -988,12 +989,16 @@ impl AniLibertyApp {
         });
     }
 
-    fn get_or_load_image_cached(
+    fn get_or_load_poster(
         &mut self,
         ctx: &egui::Context,
         url: &str,
         shikimori_id: Option<u64>,
         is_thumb: bool,
+        title: Option<&str>,
+        english_title: Option<&str>,
+        year: Option<u32>,
+        extra_fallback_url: Option<&str>,
     ) -> ImageState<'_> {
         if self.textures.contains_key(url) {
             return ImageState::Loaded(&self.textures[url]);
@@ -1004,16 +1009,38 @@ impl AniLibertyApp {
         if !self.loading_images.contains(url) {
             self.loading_images.insert(url.to_string());
             let url_owned = url.to_string();
+            let title_owned = title.map(str::to_string);
+            let eng_owned = english_title.map(str::to_string);
+            let extra_owned = extra_fallback_url.map(str::to_string);
             let tx = self.image_tx.clone();
             let ctx_clone = ctx.clone();
 
             thread::spawn(move || {
-                let res = api::download_image_cached(&url_owned, shikimori_id, is_thumb, false);
+                let res = api::download_image_with_fallback(
+                    &url_owned,
+                    shikimori_id,
+                    is_thumb,
+                    false,
+                    title_owned.as_deref(),
+                    eng_owned.as_deref(),
+                    year,
+                    extra_owned.as_deref(),
+                );
                 let _ = tx.send((url_owned, res));
                 ctx_clone.request_repaint();
             });
         }
         ImageState::Loading
+    }
+
+    fn get_or_load_image_cached(
+        &mut self,
+        ctx: &egui::Context,
+        url: &str,
+        shikimori_id: Option<u64>,
+        is_thumb: bool,
+    ) -> ImageState<'_> {
+        self.get_or_load_poster(ctx, url, shikimori_id, is_thumb, None, None, None, None)
     }
 
     fn get_or_load_image(&mut self, ctx: &egui::Context, url: &str) -> ImageState<'_> {
@@ -2725,26 +2752,37 @@ impl AniLibertyApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     let thumb_sz = Vec2::new(34.0, 48.0);
-                                    if let Some(u) = item.release.poster_thumb_url() {
-                                        match self.get_or_load_image_cached(
-                                            ctx,
-                                            &u,
-                                            item.release.effective_shikimori_id(),
-                                            true,
-                                        ) {
-                                            ImageState::Loaded(tex) => {
-                                                ui.add(
-                                                    egui::Image::new(tex)
-                                                        .fit_to_exact_size(thumb_sz)
-                                                        .rounding(Rounding::same(4.0)),
-                                                );
-                                            }
-                                            _ => {
-                                                ui.allocate_space(thumb_sz);
-                                            }
+                                    let thumb_key = item
+                                        .release
+                                        .poster_thumb_url()
+                                        .unwrap_or_else(|| {
+                                            format!("fallback:{}", item.release.display_title())
+                                        });
+                                    match self.get_or_load_poster(
+                                        ctx,
+                                        &thumb_key,
+                                        item.release.effective_shikimori_id(),
+                                        true,
+                                        Some(item.release.display_title()),
+                                        item.release.name.english.as_deref(),
+                                        item.release.year,
+                                        item.release.poster_fallback_url().as_deref(),
+                                    ) {
+                                        ImageState::Loaded(tex) => {
+                                            ui.add(
+                                                egui::Image::new(tex)
+                                                    .fit_to_exact_size(thumb_sz)
+                                                    .rounding(Rounding::same(4.0)),
+                                            );
                                         }
-                                    } else {
-                                        ui.allocate_space(thumb_sz);
+                                        _ => {
+                                            render_poster_placeholder(
+                                                ui,
+                                                thumb_sz,
+                                                item.release.display_title(),
+                                                4.0,
+                                            );
+                                        }
                                     }
                                     ui.add_space(6.0);
                                     ui.vertical(|ui| {
@@ -3047,37 +3085,45 @@ impl AniLibertyApp {
                                     ui.horizontal(|ui| {
                                         // Thumbnail
                                         let thumb_size = Vec2::new(40.0, 56.0);
-                                        if let Some(url) = thumb_url.as_deref() {
-                                            match self.get_or_load_image_cached(
-                                                ctx,
-                                                url,
-                                                item.effective_shikimori_id(),
-                                                true,
-                                            ) {
-                                                ImageState::Loaded(tex) => {
-                                                    ui.add(
-                                                        egui::Image::new(tex)
-                                                            .fit_to_exact_size(thumb_size)
-                                                            .rounding(Rounding::same(4.0)),
-                                                    );
-                                                }
-                                                ImageState::Loading => {
-                                                    ui.allocate_ui_with_layout(
-                                                        thumb_size,
-                                                        egui::Layout::centered_and_justified(
-                                                            egui::Direction::LeftToRight,
-                                                        ),
-                                                        |ui| {
-                                                            ui.spinner();
-                                                        },
-                                                    );
-                                                }
-                                                ImageState::Failed => {
-                                                    ui.allocate_space(thumb_size);
-                                                }
+                                        let thumb_key = thumb_url.clone().unwrap_or_else(|| {
+                                            format!("fallback:{}", item.display_title())
+                                        });
+                                        match self.get_or_load_poster(
+                                            ctx,
+                                            &thumb_key,
+                                            item.effective_shikimori_id(),
+                                            true,
+                                            Some(item.display_title()),
+                                            item.name.english.as_deref(),
+                                            item.year,
+                                            item.poster_fallback_url().as_deref(),
+                                        ) {
+                                            ImageState::Loaded(tex) => {
+                                                ui.add(
+                                                    egui::Image::new(tex)
+                                                        .fit_to_exact_size(thumb_size)
+                                                        .rounding(Rounding::same(4.0)),
+                                                );
                                             }
-                                        } else {
-                                            ui.allocate_space(thumb_size);
+                                            ImageState::Loading => {
+                                                ui.allocate_ui_with_layout(
+                                                    thumb_size,
+                                                    egui::Layout::centered_and_justified(
+                                                        egui::Direction::LeftToRight,
+                                                    ),
+                                                    |ui| {
+                                                        ui.spinner();
+                                                    },
+                                                );
+                                            }
+                                            ImageState::Failed => {
+                                                render_poster_placeholder(
+                                                    ui,
+                                                    thumb_size,
+                                                    item.display_title(),
+                                                    4.0,
+                                                );
+                                            }
                                         }
 
                                         ui.add_space(6.0);
@@ -3330,8 +3376,30 @@ impl AniLibertyApp {
                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 72)))
                         .rounding(Rounding::same(10.0))
                         .show(ui, |ui| {
-                            if let Some(url) = poster_url.as_deref() {
-                                match self.get_or_load_image_cached(ctx, url, sh_id, false) {
+                            let poster_key = poster_url.clone().unwrap_or_else(|| {
+                                format!("fallback:{}", release.display_title())
+                            });
+                            if poster_url.is_none() && is_loading_meta {
+                                ui.allocate_ui_with_layout(
+                                    poster_size,
+                                    egui::Layout::centered_and_justified(
+                                        egui::Direction::LeftToRight,
+                                    ),
+                                    |ui| {
+                                        ui.spinner();
+                                    },
+                                );
+                            } else {
+                                match self.get_or_load_poster(
+                                    ctx,
+                                    &poster_key,
+                                    sh_id,
+                                    false,
+                                    Some(release.display_title()),
+                                    release.name.english.as_deref(),
+                                    release.year,
+                                    release.poster_fallback_url().as_deref(),
+                                ) {
                                     ImageState::Loaded(tex) => {
                                         ui.add(
                                             egui::Image::new(tex)
@@ -3351,45 +3419,14 @@ impl AniLibertyApp {
                                         );
                                     }
                                     ImageState::Failed => {
-                                        ui.allocate_ui_with_layout(
+                                        render_poster_placeholder(
+                                            ui,
                                             poster_size,
-                                            egui::Layout::centered_and_justified(
-                                                egui::Direction::LeftToRight,
-                                            ),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new("Нет постера")
-                                                        .color(Color32::GRAY)
-                                                        .size(13.5),
-                                                );
-                                            },
+                                            release.display_title(),
+                                            10.0,
                                         );
                                     }
                                 }
-                            } else if is_loading_meta {
-                                ui.allocate_ui_with_layout(
-                                    poster_size,
-                                    egui::Layout::centered_and_justified(
-                                        egui::Direction::LeftToRight,
-                                    ),
-                                    |ui| {
-                                        ui.spinner();
-                                    },
-                                );
-                            } else {
-                                ui.allocate_ui_with_layout(
-                                    poster_size,
-                                    egui::Layout::centered_and_justified(
-                                        egui::Direction::LeftToRight,
-                                    ),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new("Нет постера")
-                                                .color(Color32::GRAY)
-                                                .size(13.5),
-                                        );
-                                    },
-                                );
                             }
                         });
 
@@ -3768,44 +3805,60 @@ impl AniLibertyApp {
                                                                 ui.horizontal(|ui| {
                                                                     let t_sz =
                                                                         Vec2::new(34.0, 48.0);
-                                                                    if let Some(u) = item
+                                                                    let t_key = item
                                                                         .release
                                                                         .poster_thumb_url()
-                                                                    {
-                                                                        match self
-                                                                            .get_or_load_image_cached(
-                                                                                ctx,
-                                                                                &u,
+                                                                        .unwrap_or_else(|| {
+                                                                            format!(
+                                                                                "fallback:{}",
                                                                                 item.release
-                                                                                    .effective_shikimori_id(
-                                                                                    ),
-                                                                                true,
-                                                                            ) {
-                                                                            ImageState::Loaded(
-                                                                                tex,
-                                                                            ) => {
-                                                                                ui.add(
-                                                                                    egui::Image::new(
-                                                                                        tex,
-                                                                                    )
-                                                                                    .fit_to_exact_size(
-                                                                                        t_sz,
-                                                                                    )
-                                                                                    .rounding(
-                                                                                        Rounding::same(
-                                                                                            4.0,
-                                                                                        ),
-                                                                                    ),
-                                                                                );
-                                                                            }
-                                                                            _ => {
-                                                                                ui.allocate_space(
+                                                                                    .display_title()
+                                                                            )
+                                                                        });
+                                                                    match self.get_or_load_poster(
+                                                                        ctx,
+                                                                        &t_key,
+                                                                        item.release
+                                                                            .effective_shikimori_id(
+                                                                            ),
+                                                                        true,
+                                                                        Some(
+                                                                            item.release
+                                                                                .display_title(),
+                                                                        ),
+                                                                        item.release
+                                                                            .name
+                                                                            .english
+                                                                            .as_deref(),
+                                                                        item.release.year,
+                                                                        item.release
+                                                                            .poster_fallback_url()
+                                                                            .as_deref(),
+                                                                    ) {
+                                                                        ImageState::Loaded(tex) => {
+                                                                            ui.add(
+                                                                                egui::Image::new(
+                                                                                    tex,
+                                                                                )
+                                                                                .fit_to_exact_size(
                                                                                     t_sz,
-                                                                                );
-                                                                            }
+                                                                                )
+                                                                                .rounding(
+                                                                                    Rounding::same(
+                                                                                        4.0,
+                                                                                    ),
+                                                                                ),
+                                                                            );
                                                                         }
-                                                                    } else {
-                                                                        ui.allocate_space(t_sz);
+                                                                        _ => {
+                                                                            render_poster_placeholder(
+                                                                                ui,
+                                                                                t_sz,
+                                                                                item.release
+                                                                                    .display_title(),
+                                                                                4.0,
+                                                                            );
+                                                                        }
                                                                     }
                                                                     ui.vertical(|ui| {
                                                                         ui.label(
@@ -4412,10 +4465,14 @@ const SUBFRAME_FULLSCREEN_INIT_JS: &str = r#"(function() {
       text = (document.body && (document.body.innerText || document.body.textContent)) || '';
     } catch (_) {}
     var lower = text.toLowerCase();
-    if (/error\s*code\s*:\s*\d+/i.test(text) ||
-        /error\s*code\s*:\s*[a-z0-9]+/i.test(text) ||
+    if (/error\s*code/i.test(text) ||
+        lower.indexOf('плеер не найден') !== -1 ||
+        lower.indexOf('player not found') !== -1 ||
+        lower.indexOf('видео не найдено') !== -1 ||
+        lower.indexOf('ничего не найдено') !== -1 ||
+        lower.indexOf('контент не найден') !== -1 ||
         lower.indexOf('видео недоступно') !== -1 ||
-        lower.indexOf('видео запрещено к просмотру') !== -1 ||
+        lower.indexOf('видео запрещено') !== -1 ||
         lower.indexOf('запрещено к просмотру') !== -1 ||
         lower.indexOf('недоступно в вашей стране') !== -1 ||
         lower.indexOf('доступ ограничен') !== -1 ||
@@ -4423,12 +4480,12 @@ const SUBFRAME_FULLSCREEN_INIT_JS: &str = r#"(function() {
         lower.indexOf('blocked in your country') !== -1) {
       reportedState = true;
       try {
-        window.top.postMessage({ __lainyKodikError: 'geo_blocked' }, '*');
+        window.top.postMessage({ __lainyKodikError: 'not_found' }, '*');
       } catch (_) {}
       return;
     }
     try {
-      if (document.querySelector('video, .play_button, .play, .fp-player, #player_container, .player-container, .player, [class*="play"]')) {
+      if (document.querySelector('video, .play_button, .fp-player, .serial-translations-box, .movie-translations-box')) {
         reportedState = true;
         window.top.postMessage({ __lainyKodikReady: true }, '*');
       }
@@ -4439,10 +4496,10 @@ const SUBFRAME_FULLSCREEN_INIT_JS: &str = r#"(function() {
   } else {
     inspectKodikFrame();
   }
-  setTimeout(inspectKodikFrame, 500);
-  setTimeout(inspectKodikFrame, 1500);
-  setTimeout(inspectKodikFrame, 3000);
-  setTimeout(inspectKodikFrame, 5000);
+  setTimeout(inspectKodikFrame, 300);
+  setTimeout(inspectKodikFrame, 1000);
+  setTimeout(inspectKodikFrame, 2200);
+  setTimeout(inspectKodikFrame, 3800);
 })();"#;
 
 impl AniLibertyApp {
@@ -5382,12 +5439,25 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (voices.length === 0) {{
       const opt = document.createElement('option');
       opt.value = '';
-      opt.textContent = (state.loadingAl || state.loadingKodik) ? 'Поиск озвучек...' : 'Озвучки не найдены';
+      if (state.loadingKodik) {{
+        opt.textContent = '⏳ Поиск озвучек Kodik...';
+      }} else if (state.loadingAl) {{
+        opt.textContent = '⏳ Поиск озвучек AniLiberty...';
+      }} else {{
+        opt.textContent = 'Озвучки не найдены';
+      }}
       voiceSelect.appendChild(opt);
       voiceSelect.disabled = true;
       return;
     }}
     voiceSelect.disabled = false;
+    if (state.loadingKodik) {{
+      const loadingOpt = document.createElement('option');
+      loadingOpt.value = '__loading_kodik__';
+      loadingOpt.textContent = '⏳ Поиск озвучек Kodik...';
+      loadingOpt.disabled = true;
+      voiceSelect.appendChild(loadingOpt);
+    }}
     voices.forEach(v => {{
       const opt = document.createElement('option');
       opt.value = v.id;
@@ -5563,7 +5633,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       renderVoiceSelect();
       renderEpisodeSelect();
       playAniLiberty(pendingSeekSec || 0, true);
-      showNotice('Kodik недоступен — автоматически переключено на AniLiberty (1080p)');
+      showNotice('Kodik недоступен для этого тайтла — включён AniLiberty (1080p)');
       sendIpc({{
         type: 'voice_change',
         episode: currentEpisode,
@@ -5578,9 +5648,9 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       showStatus('Kodik недоступен — переключение на AniLiberty (1080p)...', false);
     }} else {{
       stopKodikFrame();
-      const msg = reason === 'geo_blocked'
-        ? 'Озвучка Kodik заблокирована в вашем регионе (Error code). Попробуйте другую озвучку или откройте в браузере.'
-        : 'Плеер Kodik не ответил за 6 сек. Возможно, он заблокирован в регионе или перегружен.';
+      const msg = (reason === 'geo_blocked' || reason === 'not_found')
+        ? 'Kodik: плеер не найден или недоступен для этого тайтла. Попробуйте другую озвучку или откройте в браузере.'
+        : 'Плеер Kodik не ответил за 5 сек. Возможно, тайтл отсутствует в базе или заблокирован.';
       showStatus(msg, true);
     }}
   }}
@@ -5601,10 +5671,18 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
 
     kodikWatchdog = setTimeout(() => {{
       onKodikFailed(seq, 'timeout');
-    }}, 6000);
+    }}, 5000);
 
     kodikFrame.onload = () => {{
       if (seq === kodikLoadSeq && activeKind === 'kodik') {{
+        try {{
+          const txt = (kodikFrame.contentDocument && kodikFrame.contentDocument.body && kodikFrame.contentDocument.body.innerText) || '';
+          const low = txt.toLowerCase();
+          if (/error\s*code/i.test(txt) || low.indexOf('плеер не найден') !== -1 || low.indexOf('player not found') !== -1 || low.indexOf('видео запрещено') !== -1 || low.indexOf('видео недоступно') !== -1) {{
+            onKodikFailed(seq, 'not_found');
+            return;
+          }}
+        }} catch (_) {{}}
         hideStatus();
       }}
     }};
@@ -5684,7 +5762,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
 
     if (state.loadingKodik && !pendingAlFallback) {{
       const elapsed = Date.now() - openedAtMs;
-      const waitMs = Math.max(0, 6000 - elapsed);
+      const waitMs = Math.max(0, 5000 - elapsed);
       if (waitMs > 0) {{
         showStatus('Поиск озвучек Kodik...', false);
         if (!deferredPickTimer) {{
@@ -5705,7 +5783,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       if (deferredPickTimer) {{ clearTimeout(deferredPickTimer); deferredPickTimer = null; }}
       pendingAlFallback = false;
       activateVoice(alVoice.id, {{ userAction: false }});
-      showNotice('Kodik недоступен — автоматически переключено на AniLiberty (1080p)');
+      showNotice('Kodik недоступен для этого тайтла — включён AniLiberty (1080p)');
       return;
     }}
 
@@ -5740,7 +5818,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   }};
 
   voiceSelect.addEventListener('change', () => {{
-    if (voiceSelect.value) {{
+    if (voiceSelect.value && voiceSelect.value !== '__loading_kodik__') {{
       userSelectedVoice = true;
       const v = voices.find(item => item.id === voiceSelect.value);
       if (v) state.preferredDub = v.label;
@@ -6193,6 +6271,91 @@ fn delete_button(ui: &mut egui::Ui) -> egui::Response {
         .rounding(Rounding::same(5.0)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn render_poster_placeholder(ui: &mut egui::Ui, size: Vec2, title: &str, rounding: f32) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let hash = title
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    let (bg_top, bg_bot, accent) = match hash % 3 {
+        0 => (
+            Color32::from_rgb(16, 36, 54),
+            Color32::from_rgb(12, 18, 30),
+            Color32::from_rgb(0, 229, 255),
+        ),
+        1 => (
+            Color32::from_rgb(42, 20, 62),
+            Color32::from_rgb(16, 14, 28),
+            Color32::from_rgb(213, 0, 249),
+        ),
+        _ => (
+            Color32::from_rgb(56, 20, 46),
+            Color32::from_rgb(18, 14, 26),
+            Color32::from_rgb(255, 64, 129),
+        ),
+    };
+
+    let painter = ui.painter_at(rect);
+    let r = Rounding::same(rounding);
+    painter.rect_filled(rect, r, bg_bot);
+    let top_rect = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(rect.max.x, rect.min.y + rect.height() * 0.58),
+    );
+    painter.rect_filled(
+        top_rect,
+        Rounding {
+            nw: rounding,
+            ne: rounding,
+            sw: 0.0,
+            se: 0.0,
+        },
+        bg_top,
+    );
+    let circle_r = (size.x.min(size.y) * 0.28).max(8.0);
+    let center = if size.y >= 120.0 {
+        egui::pos2(rect.center().x, rect.center().y - 10.0)
+    } else {
+        rect.center()
+    };
+    painter.circle_filled(
+        center,
+        circle_r,
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 28),
+    );
+    painter.rect_stroke(
+        rect,
+        r,
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 95),
+        ),
+    );
+
+    let initial = title
+        .trim()
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "★".to_string());
+    let font_size = (size.y * 0.36).clamp(15.0, 64.0);
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        &initial,
+        egui::FontId::proportional(font_size),
+        accent,
+    );
+    if size.y >= 120.0 {
+        painter.text(
+            egui::pos2(rect.center().x, rect.max.y - 24.0),
+            egui::Align2::CENTER_CENTER,
+            "Нет обложки",
+            egui::FontId::proportional(11.5),
+            Color32::from_rgb(155, 165, 185),
+        );
+    }
 }
 
 fn info_chip(ui: &mut egui::Ui, text: &str) {

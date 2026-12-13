@@ -187,22 +187,60 @@ impl AnimeRelease {
 
     pub fn poster_full_url(&self) -> Option<String> {
         let p = self.poster.as_ref()?;
-        let path = p
-            .preview
-            .as_deref()
-            .or(p.src.as_deref())
-            .or(p.thumbnail.as_deref())?;
-        Some(normalize_for_source(path, self.source))
+        for candidate in [
+            p.src.as_deref(),
+            p.preview.as_deref(),
+            p.thumbnail.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty() && !is_missing_poster_url(trimmed) {
+                return Some(normalize_for_source(trimmed, self.source));
+            }
+        }
+        None
     }
 
     pub fn poster_thumb_url(&self) -> Option<String> {
         let p = self.poster.as_ref()?;
-        let path = p
-            .thumbnail
-            .as_deref()
-            .or(p.preview.as_deref())
-            .or(p.src.as_deref())?;
-        Some(normalize_for_source(path, self.source))
+        for candidate in [
+            p.thumbnail.as_deref(),
+            p.preview.as_deref(),
+            p.src.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty() && !is_missing_poster_url(trimmed) {
+                return Some(normalize_for_source(trimmed, self.source));
+            }
+        }
+        None
+    }
+
+    pub fn poster_fallback_url(&self) -> Option<String> {
+        let p = self.poster.as_ref()?;
+        let primary = self.poster_full_url();
+        for candidate in [
+            p.preview.as_deref(),
+            p.thumbnail.as_deref(),
+            p.src.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty() && !is_missing_poster_url(trimmed) {
+                let norm = normalize_for_source(trimmed, self.source);
+                if primary.as_deref() != Some(norm.as_str()) {
+                    return Some(norm);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -462,6 +500,25 @@ pub struct ShikimoriAnime {
     pub episodes_aired: Option<u32>,
 }
 
+pub fn is_missing_poster_url(url: &str) -> bool {
+    let lower = url.trim().to_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    lower.contains("missing_original")
+        || lower.contains("missing_preview")
+        || lower.contains("missing_x96")
+        || lower.contains("missing_x48")
+        || lower.contains("missing_main")
+        || lower.contains("/assets/globals/missing")
+        || lower.contains("/404.")
+        || lower.contains("/404?")
+        || lower.contains("not_found")
+        || lower.contains("not-found")
+        || lower.contains("no_image")
+        || lower.contains("no-image")
+}
+
 pub fn normalize_shikimori_url_with_base(path: &str, base: &str) -> String {
     let trimmed = path.trim();
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
@@ -517,21 +574,19 @@ impl ShikimoriAnime {
             .filter(|k| !k.is_empty())
             .map(str::to_string);
 
-        let poster = self.image.map(|img| Poster {
-            src: img
-                .original
-                .as_deref()
-                .map(|p| normalize_shikimori_url_with_base(p, base)),
-            preview: img
-                .preview
-                .as_deref()
-                .or(img.original.as_deref())
-                .map(|p| normalize_shikimori_url_with_base(p, base)),
-            thumbnail: img
-                .preview
-                .as_deref()
-                .or(img.x96.as_deref())
-                .map(|p| normalize_shikimori_url_with_base(p, base)),
+        let poster = self.image.map(|img| {
+            let clean = |opt: Option<&str>| {
+                opt.map(str::trim)
+                    .filter(|p| !p.is_empty() && !is_missing_poster_url(p))
+                    .map(|p| normalize_shikimori_url_with_base(p, base))
+            };
+            Poster {
+                src: clean(img.original.as_deref()),
+                preview: clean(img.preview.as_deref()).or_else(|| clean(img.original.as_deref())),
+                thumbnail: clean(img.preview.as_deref())
+                    .or_else(|| clean(img.x96.as_deref()))
+                    .or_else(|| clean(img.original.as_deref())),
+            }
         });
 
         let alt_english = self.english.into_iter().next();
