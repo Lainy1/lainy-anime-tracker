@@ -14,7 +14,7 @@ use crate::models::{
     SHIKIMORI_FALLBACK_URL, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.8.0";
+const USER_AGENT: &str = "LainyAnimeTracker/1.8.1";
 const SHIKIMORI_TIMEOUT_SECS: u64 = 20;
 const SEARCH_PROXY_URL: &str = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp";
 const ANILIBRIA_V3_BASE_URL: &str = "https://api.anilibria.tv";

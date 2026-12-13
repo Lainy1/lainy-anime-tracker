@@ -52,6 +52,12 @@ sealed class ApiResult<out T> {
     data class Err(val message: String) : ApiResult<Nothing>()
 }
 
+sealed class AdminGrantResult {
+    data class Ok(val message: String) : AdminGrantResult()
+    data class TokenExpired(val message: String) : AdminGrantResult()
+    data class Err(val message: String) : AdminGrantResult()
+}
+
 object FirebaseClient {
     private const val PREFS_NAME = "aniliberty_auth"
     private const val KEY_EMAIL = "email"
@@ -59,7 +65,11 @@ object FirebaseClient {
     private const val KEY_ID_TOKEN = "id_token"
     private const val KEY_REFRESH_TOKEN = "refresh_token"
     private const val KEY_EXPIRES_AT = "expires_at_unix"
-    private const val USER_AGENT = "LainyAnimeTracker/1.8.0"
+    private const val USER_AGENT = "LainyAnimeTracker/1.8.1"
+    const val CLOUD_BACKEND_URL = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp"
+
+    fun isAdminEmail(email: String?): Boolean =
+        email?.trim()?.lowercase() == ADMIN_EMAIL
 
     fun loadSession(context: Context): AuthSession? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -554,6 +564,141 @@ object FirebaseClient {
             ApiResult.Ok(url to o.optString("payment_id", ""))
         } catch (e: Exception) {
             ApiResult.Err("Некорректный ответ платёжного сервиса: ${e.message}")
+        }
+    }
+
+    // ---------------------------------------------------------------- admin Telegram 2FA (v1.8.1)
+
+    private fun extractCloudError(raw: String, status: Int): String {
+        return try {
+            val o = JSONObject(raw)
+            val err = o.optString("error", "").trim()
+            if (err.isNotEmpty()) err else "Сервер вернул ошибку (HTTP $status)"
+        } catch (_: Exception) {
+            "Сервер вернул ошибку (HTTP $status)"
+        }
+    }
+
+    /** POST ?route=api/2fa/send -> returns verified admin UID */
+    fun sendAdmin2FACode(email: String, uid: String, action: String): ApiResult<String> {
+        val url = "$CLOUD_BACKEND_URL?route=api/2fa/send"
+        val payload = JSONObject()
+            .put("email", email.trim().lowercase())
+            .put("uid", uid.trim())
+            .put("action", action)
+            .toString()
+        val resp = when (
+            val r = executeHttp(url, "POST", mapOf("Content-Type" to "application/json"), payload)
+        ) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) {
+            return ApiResult.Err(extractCloudError(resp.second, resp.first))
+        }
+        return try {
+            val o = JSONObject(resp.second)
+            if (!o.optBoolean("ok", false)) {
+                return ApiResult.Err(extractCloudError(resp.second, resp.first))
+            }
+            val resolvedUid = o.optString("uid", "").ifBlank { uid.trim() }
+            ApiResult.Ok(resolvedUid)
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка ответа 2FA: ${e.message}")
+        }
+    }
+
+    /** POST ?route=api/2fa/verify -> returns session_2fa_token */
+    fun verifyAdmin2FACode(uid: String, email: String, code: String): ApiResult<String> {
+        val url = "$CLOUD_BACKEND_URL?route=api/2fa/verify"
+        val payload = JSONObject()
+            .put("uid", uid.trim())
+            .put("email", email.trim().lowercase())
+            .put("code", code.trim())
+            .toString()
+        val resp = when (
+            val r = executeHttp(url, "POST", mapOf("Content-Type" to "application/json"), payload)
+        ) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) {
+            return ApiResult.Err(extractCloudError(resp.second, resp.first))
+        }
+        return try {
+            val o = JSONObject(resp.second)
+            if (!o.optBoolean("ok", false)) {
+                return ApiResult.Err(extractCloudError(resp.second, resp.first))
+            }
+            val token = o.optString("token", "").trim()
+            if (token.isEmpty()) {
+                ApiResult.Err("Сервер не вернул session_2fa_token")
+            } else {
+                ApiResult.Ok(token)
+            }
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка ответа 2FA: ${e.message}")
+        }
+    }
+
+    /** POST ?route=api/admin/grant -> grant or revoke subscription with session_2fa_token */
+    fun adminGrantViaCloud(
+        session2FAToken: String,
+        targetEmail: String,
+        grant: Boolean,
+        days: Int,
+        permanent: Boolean
+    ): AdminGrantResult {
+        val url = "$CLOUD_BACKEND_URL?route=api/admin/grant"
+        val cleanEmail = targetEmail.trim().lowercase()
+        val payload = JSONObject()
+            .put("session_2fa_token", session2FAToken)
+            .put("email", cleanEmail)
+            .apply {
+                if (grant) {
+                    put("action", "grant")
+                    put("tier", "special")
+                    put("days", days)
+                    put("permanent", permanent)
+                } else {
+                    put("action", "revoke")
+                }
+            }
+            .toString()
+
+        val resp = when (
+            val r = executeHttp(
+                url,
+                "POST",
+                mapOf(
+                    "Content-Type" to "application/json",
+                    "X-2FA-Token" to session2FAToken
+                ),
+                payload
+            )
+        ) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return AdminGrantResult.Err(r.message)
+        }
+
+        if (resp.first == 401) {
+            return AdminGrantResult.TokenExpired(extractCloudError(resp.second, resp.first))
+        }
+        if (resp.first >= 400) {
+            return AdminGrantResult.Err(extractCloudError(resp.second, resp.first))
+        }
+        return try {
+            val o = JSONObject(resp.second)
+            if (!o.optBoolean("ok", false)) {
+                AdminGrantResult.Err(extractCloudError(resp.second, resp.first))
+            } else if (grant) {
+                val label = if (permanent) "Навсегда" else "$days дн."
+                AdminGrantResult.Ok("Выдан тариф «Специальный» ($label) для $cleanEmail")
+            } else {
+                AdminGrantResult.Ok("Подписка отозвана у $cleanEmail")
+            }
+        } catch (e: Exception) {
+            AdminGrantResult.Err("Ошибка ответа сервера: ${e.message}")
         }
     }
 

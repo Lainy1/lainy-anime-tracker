@@ -67,6 +67,8 @@ class MainActivity : Activity() {
     private var watched: MutableList<WatchedEntry> = mutableListOf()
     private val openFolders = HashSet<String>()
     private var session: AuthSession? = null
+    // v1.8.1: Admin Telegram 2FA session token kept strictly in memory
+    private var admin2faToken: String? = null
 
     private enum class HomeTab { All, Watching, Planned, Watched, Dropped, Stats, Calendar }
     private enum class SortOrder(val label: String) {
@@ -189,8 +191,8 @@ class MainActivity : Activity() {
         private const val REQ_EXPORT_JSON = 1003
         private const val REQ_IMPORT_JSON = 1004
         private const val REQ_PICK_AVATAR = 1005
-        private const val APP_VERSION = "v1.8.0"
-        private const val APP_VERSION_NUM = "1.8.0"
+        private const val APP_VERSION = "v1.8.1"
+        private const val APP_VERSION_NUM = "1.8.1"
         private const val GITHUB_OWNER = "Lainy1"
         private const val GITHUB_REPO = "lainy-anime-tracker"
         private const val PLAYER_VAST_TAG_URL = "https://lainy1.github.io/lainy-anime-tracker/vast.xml"
@@ -207,7 +209,9 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
 
         watched = Storage.loadWatched(this)
-        session = FirebaseClient.loadSession(this)
+        val loadedSession = FirebaseClient.loadSession(this)
+        val needStartup2FA = loadedSession != null && FirebaseClient.isAdminEmail(loadedSession.email)
+        session = if (needStartup2FA) null else loadedSession
         userProfile = ProfileStore.load(this)
         localUpdatedAt = Storage.loadLocalUpdatedAt(this)
 
@@ -216,7 +220,33 @@ class MainActivity : Activity() {
         refreshWatchedUi()
         updateCloudHeader()
 
-        if (session != null) {
+        if (needStartup2FA && loadedSession != null) {
+            homeView.visibility = View.INVISIBLE
+            showAdmin2FADialog(
+                uid = loadedSession.userId,
+                email = loadedSession.email,
+                action = "login",
+                isLoginGate = true,
+                onVerified = {
+                    session = loadedSession
+                    homeView.visibility = View.VISIBLE
+                    updateCloudHeader()
+                    runAutoSyncCycle(silent = true)
+                    profileScreen.refresh(manual = false)
+                    friendsScreen.refreshSilentBackground()
+                    pushPublicStatusAsync(null)
+                    showToast("2FA подтверждена. Добро пожаловать!")
+                },
+                onCancelled = {
+                    FirebaseClient.clearSession(this)
+                    session = null
+                    admin2faToken = null
+                    homeView.visibility = View.VISIBLE
+                    updateCloudHeader()
+                    showToast("Вход администратора отменён")
+                }
+            )
+        } else if (session != null) {
             runAutoSyncCycle(silent = true)
             profileScreen.refresh(manual = false)
             friendsScreen.refreshSilentBackground()
@@ -795,6 +825,23 @@ class MainActivity : Activity() {
                     type = "image/*"
                 }
                 startActivityForResult(intent, REQ_PICK_AVATAR)
+            },
+            getAdmin2FAToken = { admin2faToken },
+            clearAdmin2FAToken = { admin2faToken = null },
+            requestAdmin2FA = { onVerified, onCancelled ->
+                val s = session
+                if (s == null) {
+                    onCancelled()
+                } else {
+                    showAdmin2FADialog(
+                        uid = s.userId,
+                        email = s.email,
+                        action = "admin_grant",
+                        isLoginGate = false,
+                        onVerified = onVerified,
+                        onCancelled = onCancelled
+                    )
+                }
             }
         )
 
@@ -4656,6 +4703,7 @@ class MainActivity : Activity() {
                                 Storage.clearWatchedCache(this)
                                 Storage.clearSyncMeta(this)
                                 session = null
+                                admin2faToken = null
                                 isDirty = false
                                 localUpdatedAt = 0L
                                 watched.clear()
@@ -4712,6 +4760,7 @@ class MainActivity : Activity() {
                     Storage.clearWatchedCache(this)
                     Storage.clearSyncMeta(this)
                     session = null
+                    admin2faToken = null
                     isDirty = false
                     localUpdatedAt = 0L
                     watched.clear()
@@ -4809,26 +4858,57 @@ class MainActivity : Activity() {
                                 btnLogin.isEnabled = true
                                 btnReg.isEnabled = true
                                 val finalSession = if (pullRes is ApiResult.Ok) pullRes.value.first else authRes.value
-                                session = finalSession
-                                FirebaseClient.saveSession(this, finalSession)
-                                updateCloudHeader()
 
-                                if (pullRes is ApiResult.Ok && !pullRes.value.second.entries.isNullOrEmpty()) {
-                                    watched = Storage.sanitizeAndDedupWatched(pullRes.value.second.entries!!)
-                                    Storage.saveWatched(this, watched)
-                                    localUpdatedAt = maxOf(pullRes.value.second.updatedAt, nowUnix())
-                                    isDirty = false
-                                    Storage.saveSyncMeta(this, localUpdatedAt, nowUnix())
-                                    refreshWatchedUi()
-                                    cloudStatusText.visibility = View.VISIBLE
-                                    cloudStatusText.setTextColor(Color.parseColor("#78E1A5"))
-                                    cloudStatusText.text = "Автосинхронизация • ${currentHhMm()}"
-                                    startOngoingCheck()
-                                } else if (watched.isNotEmpty()) {
-                                    persistAndSync()
+                                fun finalizeAuthSession() {
+                                    session = finalSession
+                                    FirebaseClient.saveSession(this, finalSession)
+                                    homeView.visibility = View.VISIBLE
+                                    updateCloudHeader()
+
+                                    if (pullRes is ApiResult.Ok && !pullRes.value.second.entries.isNullOrEmpty()) {
+                                        watched = Storage.sanitizeAndDedupWatched(pullRes.value.second.entries!!)
+                                        Storage.saveWatched(this, watched)
+                                        localUpdatedAt = maxOf(pullRes.value.second.updatedAt, nowUnix())
+                                        isDirty = false
+                                        Storage.saveSyncMeta(this, localUpdatedAt, nowUnix())
+                                        refreshWatchedUi()
+                                        cloudStatusText.visibility = View.VISIBLE
+                                        cloudStatusText.setTextColor(Color.parseColor("#78E1A5"))
+                                        cloudStatusText.text = "Автосинхронизация • ${currentHhMm()}"
+                                        startOngoingCheck()
+                                    } else if (watched.isNotEmpty()) {
+                                        persistAndSync()
+                                    }
+                                    profileScreen.refresh(manual = false)
+                                    friendsScreen.refreshSilentBackground()
                                 }
-                                dialog.dismiss()
-                                showToast("Вход выполнен успешно")
+
+                                if (FirebaseClient.isAdminEmail(finalSession.email)) {
+                                    dialog.dismiss()
+                                    homeView.visibility = View.INVISIBLE
+                                    showAdmin2FADialog(
+                                        uid = finalSession.userId,
+                                        email = finalSession.email,
+                                        action = "login",
+                                        isLoginGate = true,
+                                        onVerified = {
+                                            finalizeAuthSession()
+                                            showToast("2FA подтверждена. Вход выполнен успешно")
+                                        },
+                                        onCancelled = {
+                                            FirebaseClient.clearSession(this)
+                                            session = null
+                                            admin2faToken = null
+                                            homeView.visibility = View.VISIBLE
+                                            updateCloudHeader()
+                                            showToast("Вход администратора отменён")
+                                        }
+                                    )
+                                } else {
+                                    finalizeAuthSession()
+                                    dialog.dismiss()
+                                    showToast("Вход выполнен успешно")
+                                }
                             }
                         }
                         is ApiResult.Err -> {
@@ -4873,6 +4953,136 @@ class MainActivity : Activity() {
                     }
                 }
             }
+        }
+
+        dialog.show()
+    }
+
+    private fun showAdmin2FADialog(
+        uid: String,
+        email: String,
+        action: String,
+        isLoginGate: Boolean,
+        onVerified: (String) -> Unit,
+        onCancelled: () -> Unit
+    ) {
+        var resolvedUid = uid
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(10))
+            background = roundedBg(Color.parseColor("#10131E"), 12, Color.parseColor("#A855F7"))
+        }
+
+        val subtitle = TextView(this).apply {
+            text = if (isLoginGate) {
+                "Для входа в аккаунт администратора введите 6-значный код, отправленный в Telegram."
+            } else {
+                "Для выполнения действия администратора введите 6-значный код из Telegram."
+            }
+            textSize = 13f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setPadding(0, 0, 0, dp(10))
+        }
+
+        val codeEdit = EditText(this).apply {
+            hint = "6-значный код из Telegram"
+            setHintTextColor(Color.parseColor("#7886A0"))
+            setTextColor(Color.parseColor("#F0F6FF"))
+            textSize = 18f
+            gravity = Gravity.CENTER
+            isSingleLine = true
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(android.text.InputFilter.LengthFilter(6))
+            background = roundedBg(Color.parseColor("#0B0F19"), 10, Color.parseColor("#38BDF8"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+
+        val noticeText = TextView(this).apply {
+            textSize = 12.5f
+            setPadding(0, dp(10), 0, 0)
+            setTextColor(Color.parseColor("#A0B9E6"))
+            text = "Отправка 2FA-кода в Telegram..."
+        }
+
+        layout.addView(subtitle)
+        layout.addView(codeEdit)
+        layout.addView(noticeText)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("🔐 Подтверждение входа (2FA)")
+            .setView(layout)
+            .setCancelable(false)
+            .setPositiveButton("Подтвердить", null)
+            .setNeutralButton("Отправить код повторно", null)
+            .setNegativeButton(if (isLoginGate) "Выйти" else "Отмена") { d, _ ->
+                d.dismiss()
+                onCancelled()
+            }
+            .create()
+
+        dialog.setOnShowListener {
+            val btnConfirm = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            val btnResend = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+
+            fun sendCode() {
+                btnConfirm.isEnabled = false
+                btnResend.isEnabled = false
+                noticeText.setTextColor(Color.parseColor("#A0B9E6"))
+                noticeText.text = "Отправка 2FA-кода в Telegram..."
+                bgPool.execute {
+                    val res = FirebaseClient.sendAdmin2FACode(email, resolvedUid, action)
+                    mainHandler.post {
+                        btnConfirm.isEnabled = true
+                        btnResend.isEnabled = true
+                        when (res) {
+                            is ApiResult.Ok -> {
+                                if (res.value.isNotBlank()) resolvedUid = res.value
+                                noticeText.setTextColor(Color.parseColor("#78E1A5"))
+                                noticeText.text = "6-значный код отправлен в Telegram (действует 3 минуты)."
+                            }
+                            is ApiResult.Err -> {
+                                noticeText.setTextColor(Color.parseColor("#E17878"))
+                                noticeText.text = res.message
+                            }
+                        }
+                    }
+                }
+            }
+
+            btnResend.setOnClickListener { sendCode() }
+
+            btnConfirm.setOnClickListener {
+                val code = codeEdit.text.toString().trim()
+                if (code.length != 6 || !code.all { it.isDigit() }) {
+                    noticeText.setTextColor(Color.parseColor("#E17878"))
+                    noticeText.text = "Введите 6-значный цифровой код из Telegram."
+                    return@setOnClickListener
+                }
+                btnConfirm.isEnabled = false
+                btnResend.isEnabled = false
+                noticeText.setTextColor(Color.parseColor("#A0B9E6"))
+                noticeText.text = "Проверка кода..."
+                bgPool.execute {
+                    val res = FirebaseClient.verifyAdmin2FACode(resolvedUid, email, code)
+                    mainHandler.post {
+                        btnConfirm.isEnabled = true
+                        btnResend.isEnabled = true
+                        when (res) {
+                            is ApiResult.Ok -> {
+                                admin2faToken = res.value
+                                dialog.dismiss()
+                                onVerified(res.value)
+                            }
+                            is ApiResult.Err -> {
+                                noticeText.setTextColor(Color.parseColor("#E17878"))
+                                noticeText.text = res.message
+                            }
+                        }
+                    }
+                }
+            }
+
+            sendCode()
         }
 
         dialog.show()

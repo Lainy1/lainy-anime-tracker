@@ -7,19 +7,19 @@
     <img src="https://img.shields.io/badge/Windows-Rust%20%2F%20eframe-38BDF8?style=for-the-badge&logo=windows" alt="Windows" />
     <img src="https://img.shields.io/badge/Android-Kotlin-A855F7?style=for-the-badge&logo=android" alt="Android" />
     <img src="https://img.shields.io/badge/Sync-Firebase%20Firestore-EC4899?style=for-the-badge&logo=firebase" alt="Firebase" />
-    <img src="https://img.shields.io/badge/Release-v1.8.0-38BDF8?style=for-the-badge" alt="Version v1.8.0" />
+    <img src="https://img.shields.io/badge/Release-v1.8.1-38BDF8?style=for-the-badge" alt="Version v1.8.1" />
   </p>
 
   <p>
     <a href="https://lainy1.github.io/lainy-anime-tracker/"><strong>🌐 Скачать с сайта (GitHub Pages)</strong></a> •
-    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v1.8.0"><strong>📦 Релиз v1.8.0</strong></a> •
+    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v1.8.1"><strong>📦 Релиз v1.8.1</strong></a> •
     <a href="https://lainy1.github.io/lainy-anime-tracker/miniapp/"><strong>✨ Telegram Mini App (Premium)</strong></a>
   </p>
 </div>
 
 ---
 
-## ✦ Возможности (v1.8.0)
+## ✦ Возможности (v1.8.1)
 
 - **Система друзей и статус «Что смотрит друг» (Windows и Android):** поиск друзей по нику или Email, заявки в друзья, индикатор активности, отображение текущего аниме и серии друга в реальном времени и просмотр вкладки «Смотрю» друга с быстрым добавлением в «В планах».
 
@@ -31,6 +31,14 @@
 - **Умное восстановление обложек и офлайн-кэш:** параллельная загрузка постеров, проверка HTTP 200 / `image/*`, каскадный фолбэк (`shikimori.one` → `shikimori.me` → `preview`/`x96` → постер AniLiberty → градиентная заглушка) и автоочистка битого кэша `covers_cache/`.
 - **Импорт со Shikimori, хронология франшиз и JSON-бэкап:** импорт списка со Shikimori по нику с фолбэком `shikimori.one` → `shikimori.me`, нечёткое сравнение названий, ручная привязка по ссылке, лента связанных релизов (приквелы, сиквелы, фильмы, OVA), сортировка, фильтры по жанрам, «Случайный тайтл» и экспорт/импорт `.json` / `.txt`.
 - **Автосинхронизация в реальном времени (ПК ↔ Android):** фоновый двусторонний обмен с Cloud Firestore каждые 5 минут и при локальных правках.
+
+---
+
+## 🆕 Что нового в v1.8.1
+
+- **Двухфакторная авторизация (2FA) через Telegram (Windows и Android):** при входе в аккаунт администратора запрашивается одноразовый 6-значный код через Telegram (`?route=api/2fa/send` → `?route=api/2fa/verify`) с сохранением `session_2fa_token` строго в памяти текущей сессии.
+- **Защищённая серверная выдача и отзыв подписок:** админ-панель в обоих клиентах переведена на серверный маршрут Яндекс Облака `?route=api/admin/grant` с проверкой `session_2fa_token` и автоматическим запросом нового 2FA-кода при истечении токена.
+- **Обновлены сборки Windows (`.exe`) и Android (`.apk`):** актуальная версия `v1.8.1` с новой фирменной иконкой-сквирклом.
 
 ---
 

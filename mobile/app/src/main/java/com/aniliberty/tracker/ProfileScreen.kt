@@ -122,7 +122,10 @@ class ProfileScreen(
     private val onProfileChanged: (UserProfile) -> Unit,
     private val onClose: () -> Unit,
     private val onAccount: () -> Unit,
-    private val pickAvatar: () -> Unit
+    private val pickAvatar: () -> Unit,
+    private val getAdmin2FAToken: () -> String?,
+    private val clearAdmin2FAToken: () -> Unit,
+    private val requestAdmin2FA: (onVerified: (String) -> Unit, onCancelled: () -> Unit) -> Unit
 ) {
     companion object {
         const val MINIAPP_URL = "https://lainy1.github.io/lainy-anime-tracker/miniapp/"
@@ -663,49 +666,66 @@ class ProfileScreen(
 
         fun run(grant: Boolean) {
             val s = getSession() ?: return
+            if (!FirebaseClient.isAdminEmail(s.email)) {
+                status.setTextColor(Color.parseColor("#E17878")); status.text = "Доступ запрещён"; return
+            }
             val target = emailEdit.text.toString().trim().lowercase()
             if (target.isEmpty() || !target.contains("@")) {
                 status.setTextColor(Color.parseColor("#E17878")); status.text = "Введите корректный email"; return
             }
-            status.setTextColor(Color.parseColor("#9AA5B8")); status.text = "Выполняется..."
             val d = days[adminDaysIdx]
-            pool.execute {
-                val lookup = FirebaseClient.findUidByEmail(s, target)
-                var sess = s
-                var msg: String
-                var ok = false
-                when (lookup) {
-                    is ApiResult.Err -> msg = lookup.message
-                    is ApiResult.Ok -> {
-                        sess = lookup.value.first
-                        val uid = lookup.value.second
-                        if (uid == null) {
-                            msg = "Пользователь с такой почтой не найден (он должен хотя бы раз войти в обновлённое приложение)."
-                        } else {
-                            val r = if (grant) {
-                                FirebaseClient.adminSetSubscription(
-                                    sess, uid, "special",
-                                    if (d == 0) 0L else nowUnix() + d * 86400L,
-                                    d == 0
-                                )
-                            } else {
-                                FirebaseClient.adminSetSubscription(sess, uid, "free", 0L, false)
+
+            fun executeWithToken(token: String) {
+                status.setTextColor(Color.parseColor("#9AA5B8"))
+                status.text = "Выполняется..."
+                pool.execute {
+                    val result = FirebaseClient.adminGrantViaCloud(
+                        session2FAToken = token,
+                        targetEmail = target,
+                        grant = grant,
+                        days = d,
+                        permanent = (d == 0)
+                    )
+                    handler.post {
+                        when (result) {
+                            is AdminGrantResult.Ok -> {
+                                status.setTextColor(Color.parseColor("#78E1A5"))
+                                status.text = result.message
                             }
-                            when (r) {
-                                is ApiResult.Ok -> {
-                                    sess = r.value; ok = true
-                                    msg = if (grant) "Выдан тариф «Специальный» (${labels[adminDaysIdx]}) для $target" else "Подписка отозвана у $target"
-                                }
-                                is ApiResult.Err -> msg = r.message
+                            is AdminGrantResult.TokenExpired -> {
+                                clearAdmin2FAToken()
+                                status.setTextColor(Color.parseColor("#E17878"))
+                                status.text = "${result.message} Запрашиваем новый 2FA-код в Telegram..."
+                                requestAdmin2FA(
+                                    { freshToken -> executeWithToken(freshToken) },
+                                    {
+                                        status.setTextColor(Color.parseColor("#E17878"))
+                                        status.text = "Подтверждение 2FA отменено."
+                                    }
+                                )
+                            }
+                            is AdminGrantResult.Err -> {
+                                status.setTextColor(Color.parseColor("#E17878"))
+                                status.text = result.message
                             }
                         }
                     }
                 }
-                handler.post {
-                    setSession(sess)
-                    status.setTextColor(Color.parseColor(if (ok) "#78E1A5" else "#E17878"))
-                    status.text = msg
-                }
+            }
+
+            val currentToken = getAdmin2FAToken()
+            if (currentToken.isNullOrBlank()) {
+                status.setTextColor(Color.parseColor("#9AA5B8"))
+                status.text = "Требуется 2FA-подтверждение. Отправляем код в Telegram..."
+                requestAdmin2FA(
+                    { freshToken -> executeWithToken(freshToken) },
+                    {
+                        status.setTextColor(Color.parseColor("#E17878"))
+                        status.text = "Подтверждение 2FA отменено."
+                    }
+                )
+            } else {
+                executeWithToken(currentToken)
             }
         }
 
