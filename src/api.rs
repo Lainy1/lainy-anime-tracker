@@ -14,8 +14,11 @@ use crate::models::{
     SHIKIMORI_FALLBACK_URL, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.7.12";
+const USER_AGENT: &str = "LainyAnimeTracker/1.7.13";
 const SHIKIMORI_TIMEOUT_SECS: u64 = 20;
+const SEARCH_PROXY_URL: &str = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp";
+const ANILIBRIA_V3_BASE_URL: &str = "https://api.anilibria.tv";
+const ANILIBRIA_MEDIA_BASE_URL: &str = "https://anilibria.tv";
 const KODIK_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 pub const KODIK_PRIMARY_HOST: &str = "kodikplayer.com";
 pub const KODIK_MIRRORS: [&str; 3] = ["kodikplayer.com", "kodik.biz", "kodik.cc"];
@@ -192,7 +195,7 @@ fn is_connection_or_timeout_error(err: &str) -> bool {
 }
 
 /// Единая функция HTTP-запросов к API Shikimori (поиск, детали, импорт, связи, календарь):
-/// - User-Agent: LainyAnimeTracker/1.7.12
+/// - User-Agent: LainyAnimeTracker/1.7.13
 /// - Таймаут подключения и чтения: 20 секунд
 /// - Автоматический каскад зеркал: shikimori.one -> shikimori.me
 pub fn get_shikimori_json(path_and_query: &str) -> Result<(String, String), String> {
@@ -233,23 +236,189 @@ pub fn get_shikimori_json(path_and_query: &str) -> Result<(String, String), Stri
     }
 }
 
+fn normalize_anilibria_media_url(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with('/') {
+        format!("{ANILIBRIA_MEDIA_BASE_URL}{trimmed}")
+    } else {
+        format!("{ANILIBRIA_MEDIA_BASE_URL}/{trimmed}")
+    }
+}
+
+fn parse_aniliberty_or_v3_json(body: &str) -> Result<Vec<AnimeRelease>, String> {
+    let trimmed = body.trim();
+    if trimmed.starts_with('[') {
+        let mut items = serde_json::from_str::<Vec<AnimeRelease>>(trimmed)
+            .map_err(|e| format!("Ошибка разбора JSON AniLiberty: {e}"))?;
+        items.truncate(15);
+        return Ok(items);
+    }
+
+    let val = serde_json::from_str::<serde_json::Value>(trimmed)
+        .map_err(|e| format!("Ошибка разбора JSON AniLiberty/v3: {e}"))?;
+    let list = val
+        .get("list")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Неожиданный формат ответа AniLibria v3".to_string())?;
+
+    let mut out = Vec::with_capacity(list.len().min(15));
+    for item in list.iter().take(15) {
+        let id = item.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+        let names = item.get("names");
+        let ru = names
+            .and_then(|n| n.get("ru"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let en = names
+            .and_then(|n| n.get("en"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let alt = names
+            .and_then(|n| n.get("alternative"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let main = ru.or_else(|| en.clone()).unwrap_or_default();
+        if main.is_empty() {
+            continue;
+        }
+
+        let type_obj = item.get("type");
+        let type_str = type_obj
+            .and_then(|t| t.get("string").or_else(|| t.get("full_string")))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let episodes_total = type_obj
+            .and_then(|t| t.get("episodes"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .filter(|&v| v > 0);
+        let year = item
+            .get("season")
+            .and_then(|s| s.get("year"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32);
+        let description = item
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let posters = item.get("posters");
+        let orig = posters
+            .and_then(|p| p.get("original"))
+            .and_then(|o| o.get("url"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_anilibria_media_url);
+        let med = posters
+            .and_then(|p| p.get("medium"))
+            .and_then(|o| o.get("url"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_anilibria_media_url);
+        let small = posters
+            .and_then(|p| p.get("small"))
+            .and_then(|o| o.get("url"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_anilibria_media_url);
+
+        let poster = if orig.is_some() || med.is_some() || small.is_some() {
+            Some(Poster {
+                src: orig.or_else(|| med.clone()),
+                preview: med.or_else(|| small.clone()),
+                thumbnail: small,
+            })
+        } else {
+            None
+        };
+
+        out.push(AnimeRelease {
+            id,
+            source: AnimeSource::AniLiberty,
+            name: AnimeName {
+                main,
+                english: en,
+                alternative: alt,
+            },
+            release_type: type_str.map(|s| ReleaseType {
+                value: Some(s.clone()),
+                description: Some(s),
+            }),
+            year,
+            episodes_total,
+            age_rating: None,
+            description,
+            poster,
+            shikimori_id: None,
+            genres: Vec::new(),
+            trailer_url: None,
+            trailer_watch_url: None,
+        });
+    }
+    Ok(out)
+}
+
 fn search_aniliberty(encoded_query: &str) -> Result<Vec<AnimeRelease>, String> {
-    let url = format!("{BASE_URL}/api/v1/app/search/releases?query={encoded_query}");
-    let body = get_json_text(&url)?;
-    let mut items = serde_json::from_str::<Vec<AnimeRelease>>(&body)
-        .map_err(|e| format!("Ошибка разбора JSON AniLiberty: {e}"))?;
-    items.truncate(15);
-    Ok(items)
+    let primary_url = format!("{BASE_URL}/api/v1/app/search/releases?query={encoded_query}");
+    let first_err = match get_json_text(&primary_url).and_then(|b| parse_aniliberty_or_v3_json(&b)) {
+        Ok(items) => return Ok(items),
+        Err(e) => e,
+    };
+
+    // Fallback 1: AniLibria v3 mirror
+    let mirror_url = format!("{ANILIBRIA_V3_BASE_URL}/v3/title/search?search={encoded_query}&limit=20");
+    if let Ok(items) = get_json_text(&mirror_url).and_then(|b| parse_aniliberty_or_v3_json(&b)) {
+        return Ok(items);
+    }
+
+    // Fallback 2: Yandex Cloud search proxy
+    let proxy_url = format!("{SEARCH_PROXY_URL}?route=api/search-proxy&source=aniliberty&q={encoded_query}");
+    if let Ok(items) = get_json_text(&proxy_url).and_then(|b| parse_aniliberty_or_v3_json(&b)) {
+        return Ok(items);
+    }
+
+    Err(first_err)
 }
 
 fn search_shikimori(encoded_query: &str) -> Result<Vec<AnimeRelease>, String> {
-    let (body, base) = get_shikimori_json(&format!("/api/animes?search={encoded_query}&limit=20"))?;
-    let items = serde_json::from_str::<Vec<ShikimoriAnime>>(&body)
-        .map_err(|e| format!("Ошибка разбора ответа Shikimori: {e}"))?;
-    Ok(items
-        .into_iter()
-        .map(|s| s.into_release_with_base(&base))
-        .collect())
+    match get_shikimori_json(&format!("/api/animes?search={encoded_query}&limit=20")) {
+        Ok((body, base)) => {
+            let items = serde_json::from_str::<Vec<ShikimoriAnime>>(&body)
+                .map_err(|e| format!("Ошибка разбора ответа Shikimori: {e}"))?;
+            Ok(items
+                .into_iter()
+                .map(|s| s.into_release_with_base(&base))
+                .collect())
+        }
+        Err(direct_err) => {
+            // If direct requests to shikimori.one & shikimori.me failed due to network/timeout/block,
+            // fall back to Yandex Cloud search proxy and hide the technical error stack on success.
+            let should_proxy = direct_err == SHIKIMORI_TIMEOUT_MSG
+                || is_connection_or_timeout_error(&direct_err)
+                || direct_err.contains("HTTP 5");
+            if should_proxy {
+                let proxy_url = format!(
+                    "{SEARCH_PROXY_URL}?route=api/search-proxy&source=shikimori&q={encoded_query}"
+                );
+                if let Ok(body) = get_json_text(&proxy_url) {
+                    if let Ok(items) = serde_json::from_str::<Vec<ShikimoriAnime>>(&body) {
+                        return Ok(items
+                            .into_iter()
+                            .map(|s| s.into_release_with_base(SHIKIMORI_BASE_URL))
+                            .collect());
+                    }
+                }
+            }
+            Err(direct_err)
+        }
+    }
 }
 
 pub fn merge_and_rank_results(

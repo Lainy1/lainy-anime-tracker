@@ -43,8 +43,11 @@ data class SearchReleasesResult(
 )
 
 object AnimeApi {
-    private const val USER_AGENT = "LainyAnimeTracker/1.7.12"
+    private const val USER_AGENT = "LainyAnimeTracker/1.7.13"
     private const val SHIKIMORI_TIMEOUT_MS = 20_000
+    private const val SEARCH_PROXY_URL = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp"
+    private const val ANILIBRIA_V3_BASE_URL = "https://api.anilibria.tv"
+    private const val ANILIBRIA_MEDIA_BASE_URL = "https://anilibria.tv"
     private const val KODIK_BROWSER_UA =
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
     const val KODIK_PRIMARY_HOST = "kodikplayer.com"
@@ -105,7 +108,7 @@ object AnimeApi {
 
     /**
      * Единая функция HTTP-запросов к API Shikimori (поиск, детали, импорт, связи, календарь):
-     * - User-Agent: LainyAnimeTracker/1.7.12
+     * - User-Agent: LainyAnimeTracker/1.7.13
      * - Таймаут подключения и чтения: 20 секунд
      * - Автоматический каскад зеркал: shikimori.one -> shikimori.me
      */
@@ -139,43 +142,94 @@ object AnimeApi {
         }
     }
 
-    private fun searchAniLiberty(encodedQuery: String): ApiResult<List<AnimeRelease>> {
-        val url = "$BASE_URL/api/v1/app/search/releases?query=$encodedQuery"
-        val body = when (val r = getJsonText(url)) {
-            is ApiResult.Ok -> r.value
-            is ApiResult.Err -> return r
+    private fun normalizeAniLibriaMediaUrl(path: String): String {
+        val trimmed = path.trim()
+        return when {
+            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
+            trimmed.startsWith("/") -> "$ANILIBRIA_MEDIA_BASE_URL$trimmed"
+            else -> "$ANILIBRIA_MEDIA_BASE_URL/$trimmed"
         }
+    }
+
+    private fun parseAniLibertyOrV3Json(body: String): ApiResult<List<AnimeRelease>> {
+        val trimmed = body.trim()
         return try {
-            val arr = JSONArray(body)
+            if (trimmed.startsWith("[")) {
+                val arr = JSONArray(trimmed)
+                val limit = minOf(arr.length(), 15)
+                val list = ArrayList<AnimeRelease>(limit)
+                for (i in 0 until limit) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val nameObj = obj.optJSONObject("name")
+                    val typeObj = obj.optJSONObject("type")
+                    val ageObj = obj.optJSONObject("age_rating")
+                    val posterObj = obj.optJSONObject("poster")
+
+                    val posterPreview = posterObj?.optStringOrNull("preview")
+                    val posterSrc = posterObj?.optStringOrNull("src")
+                    val posterThumb = posterObj?.optStringOrNull("thumbnail")
+
+                    val fullPath = posterPreview ?: posterSrc ?: posterThumb
+                    val thumbPath = posterThumb ?: posterPreview ?: posterSrc
+
+                    list.add(
+                        AnimeRelease(
+                            id = obj.optLong("id", 0L),
+                            source = AnimeSource.AniLiberty,
+                            mainTitle = nameObj?.optString("main", "") ?: "",
+                            englishTitle = nameObj?.optStringOrNull("english"),
+                            releaseType = typeObj?.optStringOrNull("description") ?: typeObj?.optStringOrNull("value"),
+                            year = obj.optIntOrNull("year"),
+                            episodesTotal = obj.optIntOrNull("episodes_total"),
+                            ageRating = ageObj?.optStringOrNull("label"),
+                            description = obj.optStringOrNull("description"),
+                            posterUrl = fullPath?.let { normalizeAniLibertyUrl(it) },
+                            thumbUrl = thumbPath?.let { normalizeAniLibertyUrl(it) }
+                        )
+                    )
+                }
+                return ApiResult.Ok(list)
+            }
+
+            val root = JSONObject(trimmed)
+            val arr = root.optJSONArray("list")
+                ?: return ApiResult.Err("Неожиданный формат ответа AniLibria v3")
             val limit = minOf(arr.length(), 15)
             val list = ArrayList<AnimeRelease>(limit)
             for (i in 0 until limit) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val nameObj = obj.optJSONObject("name")
+                val namesObj = obj.optJSONObject("names")
+                val ru = namesObj?.optStringOrNull("ru")?.trim()?.takeIf { it.isNotEmpty() }
+                val en = namesObj?.optStringOrNull("en")?.trim()?.takeIf { it.isNotEmpty() }
+                val main = ru ?: en ?: continue
+
                 val typeObj = obj.optJSONObject("type")
-                val ageObj = obj.optJSONObject("age_rating")
-                val posterObj = obj.optJSONObject("poster")
+                val typeStr = typeObj?.optStringOrNull("string") ?: typeObj?.optStringOrNull("full_string")
+                val episodesTotal = typeObj?.optIntOrNull("episodes")?.takeIf { it > 0 }
+                val year = obj.optJSONObject("season")?.optIntOrNull("year")
+                val description = obj.optStringOrNull("description")?.trim()?.takeIf { it.isNotEmpty() }
 
-                val posterPreview = posterObj?.optStringOrNull("preview")
-                val posterSrc = posterObj?.optStringOrNull("src")
-                val posterThumb = posterObj?.optStringOrNull("thumbnail")
+                val postersObj = obj.optJSONObject("posters")
+                val orig = postersObj?.optJSONObject("original")?.optStringOrNull("url")?.takeIf { it.isNotBlank() }
+                val med = postersObj?.optJSONObject("medium")?.optStringOrNull("url")?.takeIf { it.isNotBlank() }
+                val small = postersObj?.optJSONObject("small")?.optStringOrNull("url")?.takeIf { it.isNotBlank() }
 
-                val fullPath = posterPreview ?: posterSrc ?: posterThumb
-                val thumbPath = posterThumb ?: posterPreview ?: posterSrc
+                val fullPath = orig ?: med ?: small
+                val thumbPath = small ?: med ?: orig
 
                 list.add(
                     AnimeRelease(
                         id = obj.optLong("id", 0L),
                         source = AnimeSource.AniLiberty,
-                        mainTitle = nameObj?.optString("main", "") ?: "",
-                        englishTitle = nameObj?.optStringOrNull("english"),
-                        releaseType = typeObj?.optStringOrNull("description") ?: typeObj?.optStringOrNull("value"),
-                        year = obj.optIntOrNull("year"),
-                        episodesTotal = obj.optIntOrNull("episodes_total"),
-                        ageRating = ageObj?.optStringOrNull("label"),
-                        description = obj.optStringOrNull("description"),
-                        posterUrl = fullPath?.let { normalizeAniLibertyUrl(it) },
-                        thumbUrl = thumbPath?.let { normalizeAniLibertyUrl(it) }
+                        mainTitle = main,
+                        englishTitle = en,
+                        releaseType = typeStr,
+                        year = year,
+                        episodesTotal = episodesTotal,
+                        ageRating = null,
+                        description = description,
+                        posterUrl = fullPath?.let { normalizeAniLibriaMediaUrl(it) },
+                        thumbUrl = thumbPath?.let { normalizeAniLibriaMediaUrl(it) }
                     )
                 )
             }
@@ -185,11 +239,34 @@ object AnimeApi {
         }
     }
 
-    private fun searchShikimori(encodedQuery: String): ApiResult<List<AnimeRelease>> {
-        val (body, activeBase) = when (val r = getShikimoriJson("/api/animes?search=$encodedQuery&limit=20")) {
-            is ApiResult.Ok -> r.value
-            is ApiResult.Err -> return r
+    private fun searchAniLiberty(encodedQuery: String): ApiResult<List<AnimeRelease>> {
+        val primaryUrl = "$BASE_URL/api/v1/app/search/releases?query=$encodedQuery"
+        val primaryRes = when (val r = getJsonText(primaryUrl)) {
+            is ApiResult.Ok -> parseAniLibertyOrV3Json(r.value)
+            is ApiResult.Err -> r
         }
+        if (primaryRes is ApiResult.Ok) return primaryRes
+
+        // Fallback 1: AniLibria v3 mirror
+        val mirrorUrl = "$ANILIBRIA_V3_BASE_URL/v3/title/search?search=$encodedQuery&limit=20"
+        val mirrorRes = getJsonText(mirrorUrl)
+        if (mirrorRes is ApiResult.Ok) {
+            val parsed = parseAniLibertyOrV3Json(mirrorRes.value)
+            if (parsed is ApiResult.Ok) return parsed
+        }
+
+        // Fallback 2: Yandex Cloud search proxy
+        val proxyUrl = "$SEARCH_PROXY_URL?route=api/search-proxy&source=aniliberty&q=$encodedQuery"
+        val proxyRes = getJsonText(proxyUrl)
+        if (proxyRes is ApiResult.Ok) {
+            val parsed = parseAniLibertyOrV3Json(proxyRes.value)
+            if (parsed is ApiResult.Ok) return parsed
+        }
+
+        return primaryRes
+    }
+
+    private fun parseShikimoriSearchJson(body: String, activeBase: String): ApiResult<List<AnimeRelease>> {
         return try {
             val arr = JSONArray(body)
             val list = ArrayList<AnimeRelease>(arr.length())
@@ -232,6 +309,27 @@ object AnimeApi {
         } catch (e: Exception) {
             ApiResult.Err("Ошибка разбора ответа Shikimori: ${e.message}")
         }
+    }
+
+    private fun searchShikimori(encodedQuery: String): ApiResult<List<AnimeRelease>> {
+        val directRes = getShikimoriJson("/api/animes?search=$encodedQuery&limit=20")
+        if (directRes is ApiResult.Ok) {
+            val (body, activeBase) = directRes.value
+            return parseShikimoriSearchJson(body, activeBase)
+        }
+        val directErr = (directRes as ApiResult.Err).message
+        val shouldProxy = directErr == SHIKIMORI_TIMEOUT_MSG ||
+            isConnectionOrTimeoutError(directErr) ||
+            directErr.contains("HTTP 5")
+        if (shouldProxy) {
+            val proxyUrl = "$SEARCH_PROXY_URL?route=api/search-proxy&source=shikimori&q=$encodedQuery"
+            val proxyRes = getJsonText(proxyUrl)
+            if (proxyRes is ApiResult.Ok) {
+                val parsed = parseShikimoriSearchJson(proxyRes.value, SHIKIMORI_BASE_URL)
+                if (parsed is ApiResult.Ok) return parsed
+            }
+        }
+        return directRes
     }
 
     fun mergeAndRankResults(

@@ -6,9 +6,11 @@ const admin = require("firebase-admin");
 const MINIAPP_URL = "https://lainy1.github.io/lainy-anime-tracker/miniapp/";
 const ALLOWED_ORIGINS = new Set([
   "https://lainy1.github.io",
-  "https://lainy1.github.io",
   "https://Lainy1.github.io",
+  "https://sashalainy.github.io",
 ]);
+const PROXY_USER_AGENT = "LainyAnimeTracker/1.7.13";
+const PROXY_TIMEOUT_MS = 10000;
 
 const PLANS = Object.freeze({
   "1m": {
@@ -78,7 +80,7 @@ function nowSec() {
 function getCorsOrigin(headers) {
   const origin = headers.origin || headers.Origin || "";
   if (ALLOWED_ORIGINS.has(origin)) return origin;
-  return "https://sashalainy.github.io";
+  return "https://lainy1.github.io";
 }
 
 function makeResponse(statusCode, body, headers = {}) {
@@ -626,6 +628,71 @@ async function handleTelegramWebhook(update) {
   return [200, { ok: true }];
 }
 
+// ==================== SEARCH PROXY ====================
+
+async function fetchJsonWithFallback(urls, extraHeaders = {}) {
+  let lastError = null;
+  for (const url of urls) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), PROXY_TIMEOUT_MS);
+    try {
+      const resp = await fetch(url, {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          "User-Agent": PROXY_USER_AGENT,
+          ...extraHeaders,
+        },
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        lastError = new Error(`Upstream ${url} responded with HTTP ${resp.status}`);
+        continue;
+      }
+      const data = await resp.json();
+      return data;
+    } catch (err) {
+      lastError = err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastError || new Error("All upstream search endpoints failed");
+}
+
+async function handleSearchProxy(event, body) {
+  const qs = (event && event.queryStringParameters) || {};
+  const q = String(qs.q ?? body.q ?? "").trim();
+  const source = String(qs.source ?? body.source ?? "").trim().toLowerCase();
+
+  if (!q) {
+    return [400, { error: "Параметр q (поисковый запрос) обязателен" }];
+  }
+  if (source !== "shikimori" && source !== "aniliberty") {
+    return [400, { error: "Параметр source должен быть 'shikimori' или 'aniliberty'" }];
+  }
+
+  const encodedQ = encodeURIComponent(q);
+  const urls =
+    source === "shikimori"
+      ? [
+          `https://shikimori.one/api/animes?search=${encodedQ}&limit=20`,
+          `https://shikimori.me/api/animes?search=${encodedQ}&limit=20`,
+        ]
+      : [
+          `https://aniliberty.top/api/v1/app/search/releases?query=${encodedQ}`,
+          `https://api.anilibria.tv/v3/title/search?search=${encodedQ}&limit=20`,
+        ];
+
+  try {
+    const data = await fetchJsonWithFallback(urls);
+    return [200, data];
+  } catch (err) {
+    console.error(`Search proxy error (${source}):`, err);
+    return [502, { error: `Не удалось получить данные от ${source}: ${err.message || "upstream error"}` }];
+  }
+}
+
 // ==================== YANDEX CLOUD FUNCTIONS ENTRY POINT ====================
 
 module.exports.handler = async (event, _context) => {
@@ -642,6 +709,14 @@ module.exports.handler = async (event, _context) => {
 
     if (method === "GET" && (route === "" || route === "health")) {
       return makeResponse(200, { ok: true, service: "lainy-yandex-cloud-telegram-bot", version: "1.7.0" }, headers);
+    }
+
+    if (event?.queryStringParameters?.route === "api/search-proxy" || route === "api/search-proxy") {
+      if (method !== "GET" && method !== "POST") {
+        return makeResponse(405, { error: "Method not allowed" }, headers);
+      }
+      const [status, resBody] = await handleSearchProxy(event, body);
+      return makeResponse(status, resBody, headers);
     }
 
     if (route === "webhook") {
