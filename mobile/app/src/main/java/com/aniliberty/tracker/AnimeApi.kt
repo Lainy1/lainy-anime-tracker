@@ -38,10 +38,30 @@ data class ReleaseUpdate(
 )
 
 object AnimeApi {
-    private const val USER_AGENT = "LainyAnimeTracker/1.7.10"
+    private const val USER_AGENT = "LainyAnimeTracker/1.7.11"
     private const val KODIK_BROWSER_UA =
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+    const val KODIK_PRIMARY_HOST = "kodikplayer.com"
+    val KODIK_MIRRORS = listOf("kodikplayer.com", "kodik.biz", "kodik.cc")
+    const val SHIKIMORI_TIMEOUT_MSG =
+        "Не удалось подключиться к Shikimori (таймаут соединения). Проверьте интернет или включите VPN/обход блокировок"
     private val searchPool = Executors.newFixedThreadPool(4)
+
+    private fun isConnectionOrTimeoutError(err: String): Boolean {
+        val lower = err.lowercase()
+        return lower.contains("10060") ||
+            lower.contains("timed out") ||
+            lower.contains("timeout") ||
+            lower.contains("tls") ||
+            lower.contains("ssl") ||
+            lower.contains("connection") ||
+            lower.contains("ошибка сети") ||
+            lower.contains("unable to resolve host") ||
+            lower.contains("unknownhost") ||
+            lower.contains("connect") ||
+            lower.contains("eof") ||
+            lower.contains("reset")
+    }
 
     private fun getJsonText(urlStr: String, require200: Boolean = false): ApiResult<String> {
         var conn: HttpURLConnection? = null
@@ -49,8 +69,8 @@ object AnimeApi {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
                 requestMethod = "GET"
-                connectTimeout = 6000
-                readTimeout = 12000
+                connectTimeout = 25000
+                readTimeout = 30000
                 setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Accept", "application/json")
             }
@@ -65,7 +85,7 @@ object AnimeApi {
             }
             ApiResult.Ok(text)
         } catch (e: Exception) {
-            ApiResult.Err("Ошибка сети: ${e.message ?: "неизвестно"}")
+            ApiResult.Err("Ошибка сети: ${e.message ?: e.javaClass.simpleName}")
         } finally {
             conn?.disconnect()
         }
@@ -77,12 +97,23 @@ object AnimeApi {
         if (primaryRes is ApiResult.Ok) {
             return ApiResult.Ok(primaryRes.value to SHIKIMORI_BASE_URL)
         }
+        val firstErr = (primaryRes as ApiResult.Err).message
+        if (firstErr.contains("HTTP 404") || firstErr.contains("HTTP 403") || firstErr.contains("HTTP 422")) {
+            return primaryRes
+        }
         val fallbackUrl = "$SHIKIMORI_FALLBACK_URL$pathAndQuery"
         val fallbackRes = getJsonText(fallbackUrl, require200 = true)
         if (fallbackRes is ApiResult.Ok) {
             return ApiResult.Ok(fallbackRes.value to SHIKIMORI_FALLBACK_URL)
         }
-        return primaryRes as ApiResult.Err
+        val secondErr = (fallbackRes as ApiResult.Err).message
+        return if (isConnectionOrTimeoutError(firstErr) &&
+            (isConnectionOrTimeoutError(secondErr) || !secondErr.startsWith("Ошибка HTTP "))
+        ) {
+            ApiResult.Err(SHIKIMORI_TIMEOUT_MSG)
+        } else {
+            primaryRes
+        }
     }
 
     private fun searchAniLiberty(encodedQuery: String): ApiResult<List<AnimeRelease>> {
@@ -810,7 +841,7 @@ object AnimeApi {
     }
 
     fun parseKodikTranslationsHtml(html: String, hostOrigin: String): Pair<List<KodikTranslation>, Int> {
-        val origin = hostOrigin.trimEnd('/')
+        val origin = normalizeKodikUrl(hostOrigin).trimEnd('/')
         var maxEpisodes = 0
 
         extractSelectBlock(html, "serial-series-box")?.let { seriesBlock ->
@@ -889,12 +920,34 @@ object AnimeApi {
         return firstValid
     }
 
+    private fun isOutdatedKodikHost(host: String): Boolean {
+        val h = host.trim().lowercase().substringBefore(':')
+        return h == "kodik.info" || h == "www.kodik.info" ||
+            h == "kodik.online" || h == "www.kodik.online"
+    }
+
+    fun normalizeKodikUrl(urlStr: String): String {
+        val trimmed = urlStr.trim()
+        if (trimmed.isEmpty()) return ""
+        val norm = if (trimmed.startsWith("//")) "https:$trimmed" else trimmed
+        val schemeEnd = norm.indexOf("://")
+        if (schemeEnd < 0) return norm
+        val rest = norm.substring(schemeEnd + 3)
+        val hostEnd = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }.let { if (it < 0) rest.length else it }
+        val host = rest.substring(0, hostEnd)
+        return if (isOutdatedKodikHost(host)) {
+            "https://$KODIK_PRIMARY_HOST${rest.substring(hostEnd)}"
+        } else {
+            norm
+        }
+    }
+
     private fun originFromUrl(urlStr: String): String {
         return try {
-            val u = URL(urlStr)
+            val u = URL(normalizeKodikUrl(urlStr))
             "${u.protocol}://${u.authority}"
         } catch (_: Exception) {
-            "https://kodik.info"
+            "https://$KODIK_PRIMARY_HOST"
         }
     }
 
@@ -904,8 +957,8 @@ object AnimeApi {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
                 requestMethod = "GET"
-                connectTimeout = 4000
-                readTimeout = 5000
+                connectTimeout = 5000
+                readTimeout = 6000
                 setRequestProperty("User-Agent", KODIK_BROWSER_UA)
                 setRequestProperty("Referer", "https://shikimori.one/")
                 setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
@@ -929,13 +982,12 @@ object AnimeApi {
             return ApiResult.Err("Отсутствует Shikimori ID для поиска Kodik")
         }
         val candidates = listOf(
-            "https://kodik.info/find-player?shikimoriID=$shikimoriId",
-            "https://kodik.biz/find-player?shikimoriID=$shikimoriId",
             "https://kodikplayer.com/find-player?shikimoriID=$shikimoriId",
-            "https://aniqit.com/find-player?shikimoriID=$shikimoriId",
+            "https://kodik.biz/find-player?shikimoriID=$shikimoriId",
             "https://kodik.cc/find-player?shikimoriID=$shikimoriId",
-            "https://kodik.info/find-player?shikimori_id=$shikimoriId",
-            "https://kodik.biz/find-player?shikimori_id=$shikimoriId"
+            "https://kodikplayer.com/find-player?shikimori_id=$shikimoriId",
+            "https://kodik.biz/find-player?shikimori_id=$shikimoriId",
+            "https://kodik.cc/find-player?shikimori_id=$shikimoriId"
         )
         var fallbackCatalog: KodikCatalog? = null
         for (urlStr in candidates) {
@@ -945,29 +997,31 @@ object AnimeApi {
             val origin = originFromUrl(finalUrl)
             val (translations, _) = parseKodikTranslationsHtml(html, origin)
             if (translations.isNotEmpty()) {
-                return ApiResult.Ok(KodikCatalog(browserUrl = urlStr, translations = translations))
+                return ApiResult.Ok(KodikCatalog(browserUrl = normalizeKodikUrl(urlStr), translations = translations))
             }
 
             val innerSrc = extractFirstIframeSrc(html)
             if (innerSrc != null) {
-                val inner = fetchKodikHtml(innerSrc)
+                val safeInnerSrc = normalizeKodikUrl(innerSrc)
+                val inner = fetchKodikHtml(safeInnerSrc)
                 if (inner != null) {
                     val (innerFinalUrl, innerHtml) = inner
                     if (!isKodikBlockedHtml(innerHtml)) {
                         val (parsedInner, _) = parseKodikTranslationsHtml(innerHtml, originFromUrl(innerFinalUrl))
                         if (parsedInner.isNotEmpty()) {
-                            return ApiResult.Ok(KodikCatalog(browserUrl = urlStr, translations = parsedInner))
+                            return ApiResult.Ok(KodikCatalog(browserUrl = normalizeKodikUrl(urlStr), translations = parsedInner))
                         }
-                        val uLow = innerFinalUrl.lowercase()
+                        val safeEmbed = normalizeKodikUrl(innerFinalUrl)
+                        val uLow = safeEmbed.lowercase()
                         val isMediaUrl = uLow.contains("/serial/") || uLow.contains("/video/") ||
                             uLow.contains("/seria/") || uLow.contains("/uv/")
                         if (fallbackCatalog == null && isMediaUrl && hasKodikPlayerContent(innerHtml)) {
                             fallbackCatalog = KodikCatalog(
-                                browserUrl = urlStr,
+                                browserUrl = normalizeKodikUrl(urlStr),
                                 translations = listOf(
                                     KodikTranslation(
                                         title = "Kodik (Все озвучки)",
-                                        embedUrl = innerFinalUrl,
+                                        embedUrl = safeEmbed,
                                         isFallbackFindPlayer = true
                                     )
                                 )
@@ -978,15 +1032,16 @@ object AnimeApi {
                 continue
             }
 
-            val finalLow = finalUrl.lowercase()
+            val safeFinal = normalizeKodikUrl(finalUrl)
+            val finalLow = safeFinal.lowercase()
             val redirectedMedia = finalLow.contains("/serial/") || finalLow.contains("/video/")
             if (fallbackCatalog == null && redirectedMedia && hasKodikPlayerContent(html)) {
                 fallbackCatalog = KodikCatalog(
-                    browserUrl = urlStr,
+                    browserUrl = normalizeKodikUrl(urlStr),
                     translations = listOf(
                         KodikTranslation(
                             title = "Kodik (Все озвучки)",
-                            embedUrl = finalUrl,
+                            embedUrl = safeFinal,
                             isFallbackFindPlayer = true
                         )
                     )
@@ -995,11 +1050,11 @@ object AnimeApi {
         }
         return ApiResult.Ok(
             fallbackCatalog ?: KodikCatalog(
-                browserUrl = "https://kodik.info/find-player?shikimoriID=$shikimoriId",
+                browserUrl = "https://$KODIK_PRIMARY_HOST/find-player?shikimoriID=$shikimoriId",
                 translations = listOf(
                     KodikTranslation(
                         title = "Kodik (Все озвучки)",
-                        embedUrl = "https://kodik.info/find-player?shikimoriID=$shikimoriId",
+                        embedUrl = "https://$KODIK_PRIMARY_HOST/find-player?shikimoriID=$shikimoriId",
                         isFallbackFindPlayer = true
                     )
                 )
@@ -1267,6 +1322,7 @@ object AnimeApi {
             is ApiResult.Ok -> r.value
             is ApiResult.Err -> {
                 val msg = when {
+                    r.message == SHIKIMORI_TIMEOUT_MSG -> r.message
                     r.message.contains("404") -> "Пользователь с таким ником не найден на Shikimori"
                     r.message.contains("403") || r.message.contains("422") -> "Список пользователя скрыт настройками приватности"
                     else -> "Ошибка загрузки списка Shikimori: ${r.message}"

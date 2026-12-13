@@ -30,8 +30,8 @@ use models::{
     RelatedAnime, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const APP_VERSION: &str = "v1.7.10";
-const APP_VERSION_NUM: &str = "1.7.10";
+const APP_VERSION: &str = "v1.7.11";
+const APP_VERSION_NUM: &str = "1.7.11";
 const GITHUB_OWNER: &str = "Lainy1";
 const GITHUB_REPO: &str = "lainy-anime-tracker";
 const TELEGRAM_BOT_USERNAME: &str = "lainy_pay_bot";
@@ -3705,7 +3705,7 @@ impl AniLibertyApp {
                 .get(&id)
                 .and_then(|res| res.as_ref().ok())
                 .map(|cat| cat.browser_url.clone())
-                .unwrap_or_else(|| format!("https://kodik.info/find-player?shikimoriID={id}"))
+                .unwrap_or_else(|| format!("https://kodikplayer.com/find-player?shikimoriID={id}"))
         });
         let browser_open_url = self
             .active_browser_url
@@ -6424,6 +6424,9 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   #qualitySelect {{
     min-width: 68px; flex-shrink: 0;
   }}
+  #mirrorSelect {{
+    min-width: 118px; max-width: 168px; flex-shrink: 0;
+  }}
   .nav-btn {{
     background: #161d2e; color: #cfe2ff; border: 1px solid #2c3b5c;
     padding: 0 9px; cursor: pointer; white-space: nowrap; flex-shrink: 0;
@@ -6553,6 +6556,11 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       <option value="480">480p</option>
     </select>
     <button id="autoSkipOpBtn" class="auto-op-btn" type="button" title="Автоматически пропускать опенинг">Автопропуск OP</button>
+    <select id="mirrorSelect" title="Зеркало плеера Kodik">
+      <option value="kodikplayer.com">Зеркало: kodikplayer.com</option>
+      <option value="kodik.biz">Зеркало: kodik.biz</option>
+      <option value="kodik.cc">Зеркало: kodik.cc</option>
+    </select>
   </div>
   <div id="stage">
     <video id="hlsVideo" controls playsinline></video>
@@ -6604,6 +6612,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   const nextEpBtn = document.getElementById('nextEpBtn');
   const qualitySelect = document.getElementById('qualitySelect');
   const autoSkipOpBtn = document.getElementById('autoSkipOpBtn');
+  const mirrorSelect = document.getElementById('mirrorSelect');
   const video = document.getElementById('hlsVideo');
   const kodikFrame = document.getElementById('kodikFrame');
   const skipSegmentBtn = document.getElementById('skipSegmentBtn');
@@ -6647,6 +6656,44 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   let nextEpCancelledForEp = -1;
   let trailerWatchUrl = '';
 
+  const KODIK_MIRRORS = ['kodikplayer.com', 'kodik.biz', 'kodik.cc'];
+  let activeKodikMirror = KODIK_MIRRORS[0];
+  try {{
+    const savedMirror = localStorage.getItem('lainy_kodik_mirror');
+    if (savedMirror && KODIK_MIRRORS.indexOf(savedMirror) !== -1) {{
+      activeKodikMirror = savedMirror;
+    }}
+  }} catch (_) {{}}
+  if (mirrorSelect) {{
+    mirrorSelect.value = activeKodikMirror;
+  }}
+
+  function rewriteKodikMirror(rawUrl, mirrorHost) {{
+    const target = (mirrorHost && KODIK_MIRRORS.indexOf(mirrorHost) !== -1) ? mirrorHost : activeKodikMirror;
+    let s = (rawUrl || '').trim();
+    if (!s) return '';
+    if (s.indexOf('//') === 0) s = 'https:' + s;
+    try {{
+      const u = new URL(s);
+      const h = (u.hostname || '').toLowerCase();
+      if (
+        h === 'kodik.info' || h === 'www.kodik.info' ||
+        h === 'kodik.online' || h === 'www.kodik.online' ||
+        h === 'kodikplayer.com' || h === 'www.kodikplayer.com' ||
+        h === 'kodik.biz' || h === 'www.kodik.biz' ||
+        h === 'kodik.cc' || h === 'www.kodik.cc' ||
+        h === 'aniqit.com' || h === 'www.aniqit.com'
+      ) {{
+        u.protocol = 'https:';
+        u.hostname = target;
+        return u.toString();
+      }}
+      return s;
+    }} catch (_) {{
+      return s.replace(/https?:\/\/(www\.)?(kodik\.info|kodik\.online|kodikplayer\.com|kodik\.biz|kodik\.cc|aniqit\.com)/i, 'https://' + target);
+    }}
+  }}
+
   function syncAutoSkipBtn() {{
     autoSkipOpBtn.classList.toggle('active', autoSkipOp);
     autoSkipOpBtn.textContent = autoSkipOp ? 'Автопропуск OP: ВКЛ' : 'Автопропуск OP';
@@ -6657,6 +6704,19 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     try {{ localStorage.setItem('lainy_auto_skip_op', autoSkipOp ? '1' : '0'); }} catch (_) {{}}
     syncAutoSkipBtn();
   }});
+  if (mirrorSelect) {{
+    mirrorSelect.addEventListener('change', () => {{
+      const picked = mirrorSelect.value;
+      if (KODIK_MIRRORS.indexOf(picked) === -1) return;
+      activeKodikMirror = picked;
+      try {{ localStorage.setItem('lainy_kodik_mirror', activeKodikMirror); }} catch (_) {{}}
+      showNotice('Зеркало Kodik: ' + activeKodikMirror);
+      const v = voices.find(item => item.id === activeVoiceId);
+      if (v && v.kind === 'kodik') {{
+        playKodik(v, true);
+      }}
+    }});
+  }}
 
   function hideSkipSegmentBtn() {{
     currentSkipTargetSec = null;
@@ -6762,8 +6822,9 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   function buildVoices(st) {{
     const list = [];
     const shId = Number(st.shikimoriId) > 0 ? Number(st.shikimoriId) : 0;
-    const fallbackFindUrl = shId > 0 ? ('https://kodik.info/find-player?shikimoriID=' + shId) : '';
-    const mirrorFindUrl = shId > 0 ? ('https://aniqit.com/find-player?shikimoriID=' + shId) : '';
+    const fallbackFindUrl = shId > 0 ? ('https://' + activeKodikMirror + '/find-player?shikimoriID=' + shId) : '';
+    const nextMirror = KODIK_MIRRORS[(KODIK_MIRRORS.indexOf(activeKodikMirror) + 1) % KODIK_MIRRORS.length];
+    const mirrorFindUrl = shId > 0 ? ('https://' + nextMirror + '/find-player?shikimoriID=' + shId) : '';
     const alEps = Array.isArray(st.alEpisodes) ? st.alEpisodes : [];
     const hasAl = alEps.length > 0;
     const kodikList = Array.isArray(st.kodikTranslations) ? st.kodikTranslations : [];
@@ -6773,12 +6834,13 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       if (hasAl && (low.indexOf('anilibria') !== -1 || low.indexOf('анилибри') !== -1 || low.indexOf('aniliberty') !== -1)) {{
         lbl = lbl + ' (Kodik)';
       }}
+      const normUrl = rewriteKodikMirror(tr.embedUrl, activeKodikMirror);
       list.push({{
         id: 'kodik:' + idx + ':' + tr.embedUrl,
         kind: 'kodik',
         label: lbl,
-        embedUrl: tr.embedUrl,
-        fallbackEmbedUrl: tr.isFallbackFindPlayer ? mirrorFindUrl : '',
+        embedUrl: normUrl,
+        fallbackEmbedUrl: tr.isFallbackFindPlayer ? mirrorFindUrl : rewriteKodikMirror(tr.embedUrl, nextMirror),
         episodesCount: Number(tr.episodesCount) || 0,
         isMovie: !!tr.isMovie,
         isFallback: !!tr.isFallbackFindPlayer
@@ -7083,6 +7145,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   function playAniLiberty(resumeTimeOverride, shouldAutoPlay) {{
     if (adGate(() => playAniLiberty(resumeTimeOverride, shouldAutoPlay))) return;
     stopKodikFrame();
+    if (mirrorSelect) mirrorSelect.style.display = 'none';
     qualitySelect.style.display = 'inline-block';
     qualitySelect.value = String(selectedQuality);
     const epObj = pickAlEpisodeObject(currentEpisode);
@@ -7137,8 +7200,8 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     }}
   }}
 
-  function buildKodikEmbedUrl(voiceObj, epNum) {{
-    let base = voiceObj.embedUrl || '';
+  function buildKodikEmbedUrl(voiceObj, epNum, mirrorHost) {{
+    let base = rewriteKodikMirror(voiceObj.embedUrl || '', mirrorHost || activeKodikMirror);
     const sep = base.indexOf('?') === -1 ? '?' : '&';
     let url = base + sep + 'episode=' + encodeURIComponent(String(epNum));
     if (!voiceObj.isMovie && url.indexOf('season=') === -1) {{
@@ -7154,16 +7217,19 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (adGate(() => playKodik(voiceObj, forceReload))) return;
     stopHlsVideo();
     qualitySelect.style.display = 'none';
-    const embedUrl = buildKodikEmbedUrl(voiceObj, currentEpisode);
+    if (mirrorSelect) mirrorSelect.style.display = 'inline-block';
+    const startIdx = Math.max(0, KODIK_MIRRORS.indexOf(activeKodikMirror));
+    const mirrorOrder = KODIK_MIRRORS.slice(startIdx).concat(KODIK_MIRRORS.slice(0, startIdx));
+    let mirrorPos = 0;
+    const embedUrl = buildKodikEmbedUrl(voiceObj, currentEpisode, mirrorOrder[0]);
     sendIpc({{ type: 'browser_url', browser_url: embedUrl }});
     if (!forceReload && activeKodikSrc === embedUrl && kodikFrame.style.display === 'block') {{
       return;
     }}
     activeKodikSrc = embedUrl;
     const seq = ++kodikLoadSeq;
-    let triedMirror = false;
     kodikFrame.style.display = 'block';
-    showStatus('Подключение к плееру Kodik...', false);
+    showStatus('Подключение к плееру Kodik (' + mirrorOrder[0] + ')...', false);
 
     kodikFrame.onload = () => {{
       if (seq === kodikLoadSeq && activeKind === 'kodik') {{
@@ -7172,15 +7238,20 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     }};
     kodikFrame.onerror = () => {{
       if (seq !== kodikLoadSeq || activeKind !== 'kodik') return;
-      if (!triedMirror && voiceObj.fallbackEmbedUrl) {{
-        triedMirror = true;
-        const mirrorUrl = buildKodikEmbedUrl(Object.assign({{}}, voiceObj, {{ embedUrl: voiceObj.fallbackEmbedUrl }}), currentEpisode);
+      if (mirrorPos + 1 < mirrorOrder.length) {{
+        mirrorPos++;
+        const nextHost = mirrorOrder[mirrorPos];
+        activeKodikMirror = nextHost;
+        if (mirrorSelect) mirrorSelect.value = nextHost;
+        try {{ localStorage.setItem('lainy_kodik_mirror', nextHost); }} catch (_) {{}}
+        const mirrorUrl = buildKodikEmbedUrl(voiceObj, currentEpisode, nextHost);
         activeKodikSrc = mirrorUrl;
         sendIpc({{ type: 'browser_url', browser_url: mirrorUrl }});
+        showStatus('Переключение на зеркало Kodik (' + nextHost + ')...', false);
         kodikFrame.src = mirrorUrl;
         return;
       }}
-      showStatus('Не удалось загрузить iframe Kodik. Попробуйте повторить или выберите другую озвучку.', true);
+      showStatus('Не удалось загрузить плеер Kodik. Попробуйте сменить зеркало в верхней панели или повторите позже.', true);
     }};
     kodikFrame.src = embedUrl;
   }}

@@ -11,8 +11,8 @@ android {
         applicationId = "com.lainy.animetracker"
         minSdk = 24
         targetSdk = 36
-        versionCode = 12
-        versionName = "1.7.10"
+        versionCode = 13
+        versionName = "1.7.11"
     }
 
     signingConfigs {

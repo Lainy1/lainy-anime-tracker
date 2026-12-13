@@ -2,7 +2,7 @@
 
 pub const BASE_URL: &str = "https://aniliberty.top";
 pub const SHIKIMORI_BASE_URL: &str = "https://shikimori.one";
-pub const SHIKIMORI_FALLBACK_URL: &str = "https://shikimori.io";
+pub const SHIKIMORI_FALLBACK_URL: &str = "https://shikimori.me";
 
 pub const STATUS_WATCHING: &str = "watching";
 pub const STATUS_PLANNED: &str = "planned";

@@ -14,8 +14,11 @@ use crate::models::{
     SHIKIMORI_FALLBACK_URL, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.7.10";
+const USER_AGENT: &str = "LainyAnimeTracker/1.7.11";
 const KODIK_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+pub const KODIK_PRIMARY_HOST: &str = "kodikplayer.com";
+pub const KODIK_MIRRORS: [&str; 3] = ["kodikplayer.com", "kodik.biz", "kodik.cc"];
+pub const SHIKIMORI_TIMEOUT_MSG: &str = "Не удалось подключиться к Shikimori (таймаут соединения). Проверьте интернет или включите VPN/обход блокировок";
 
 #[derive(Debug, Clone)]
 pub struct FetchedMetadata {
@@ -96,8 +99,8 @@ struct AniLibertyReleaseDetail {
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .redirects(5)
-        .timeout_connect(Duration::from_secs(6))
-        .timeout_read(Duration::from_secs(12))
+        .timeout_connect(Duration::from_secs(25))
+        .timeout_read(Duration::from_secs(30))
         .user_agent(USER_AGENT)
         .build()
 }
@@ -157,15 +160,47 @@ fn get_json_text_strict_200(url: &str) -> Result<String, String> {
     }
 }
 
+fn is_connection_or_timeout_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("10060")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("tls")
+        || lower.contains("connection")
+        || lower.contains("ошибка сети")
+        || lower.contains("dns")
+        || lower.contains("connect")
+        || lower.contains("eof")
+        || lower.contains("reset")
+}
+
 fn get_shikimori_json(path_and_query: &str) -> Result<(String, String), String> {
     let primary_url = format!("{SHIKIMORI_BASE_URL}{path_and_query}");
     match get_json_text_strict_200(&primary_url) {
         Ok(body) => Ok((body, SHIKIMORI_BASE_URL.to_string())),
         Err(first_err) => {
+            if first_err.contains("HTTP 404")
+                || first_err.contains("HTTP 403")
+                || first_err.contains("HTTP 422")
+            {
+                return Err(first_err);
+            }
             let fallback_url = format!("{SHIKIMORI_FALLBACK_URL}{path_and_query}");
             match get_json_text_strict_200(&fallback_url) {
                 Ok(body) => Ok((body, SHIKIMORI_FALLBACK_URL.to_string())),
-                Err(_) => Err(first_err),
+                Err(second_err) => {
+                    if is_connection_or_timeout_error(&first_err)
+                        && is_connection_or_timeout_error(&second_err)
+                    {
+                        Err(SHIKIMORI_TIMEOUT_MSG.to_string())
+                    } else if is_connection_or_timeout_error(&first_err)
+                        && !second_err.starts_with("HTTP ")
+                    {
+                        Err(SHIKIMORI_TIMEOUT_MSG.to_string())
+                    } else {
+                        Err(first_err)
+                    }
+                }
             }
         }
     }
@@ -1152,7 +1187,8 @@ fn extract_select_block<'a>(html: &'a str, marker_class: &str) -> Option<&'a str
 }
 
 pub fn parse_kodik_translations_html(html: &str, host_origin: &str) -> (Vec<KodikTranslation>, u32) {
-    let origin = host_origin.trim_end_matches('/');
+    let normalized_origin = normalize_kodik_url(host_origin);
+    let origin = normalized_origin.trim_end_matches('/');
     let mut max_episodes = 0u32;
 
     if let Some(series_block) = extract_select_block(html, "serial-series-box") {
@@ -1308,13 +1344,91 @@ fn extract_first_iframe_src(html: &str) -> Option<String> {
     first_valid
 }
 
-fn origin_from_url(url: &str) -> String {
-    if let Some(scheme_end) = url.find("://") {
-        let rest = &url[scheme_end + 3..];
-        let host_end = rest.find('/').unwrap_or(rest.len());
-        return url[..scheme_end + 3 + host_end].to_string();
+pub fn is_outdated_kodik_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let h = h.split(':').next().unwrap_or(&h);
+    matches!(
+        h,
+        "kodik.info" | "www.kodik.info" | "kodik.online" | "www.kodik.online"
+    )
+}
+
+pub fn is_any_kodik_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let h = h.split(':').next().unwrap_or(&h);
+    matches!(
+        h,
+        "kodik.info"
+            | "www.kodik.info"
+            | "kodik.online"
+            | "www.kodik.online"
+            | "kodikplayer.com"
+            | "www.kodikplayer.com"
+            | "kodik.biz"
+            | "www.kodik.biz"
+            | "kodik.cc"
+            | "www.kodik.cc"
+            | "aniqit.com"
+            | "www.aniqit.com"
+    )
+}
+
+pub fn rewrite_kodik_host(url: &str, target_host: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
     }
-    "https://kodik.info".to_string()
+    let normalized = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let Some(scheme_end) = normalized.find("://") else {
+        return normalized;
+    };
+    let rest = &normalized[scheme_end + 3..];
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    if is_any_kodik_host(host) {
+        let tail = &rest[host_end..];
+        format!("https://{target_host}{tail}")
+    } else {
+        normalized
+    }
+}
+
+pub fn normalize_kodik_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let Some(scheme_end) = normalized.find("://") else {
+        return normalized;
+    };
+    let rest = &normalized[scheme_end + 3..];
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    if is_outdated_kodik_host(host) {
+        let tail = &rest[host_end..];
+        format!("https://{KODIK_PRIMARY_HOST}{tail}")
+    } else {
+        normalized
+    }
+}
+
+fn origin_from_url(url: &str) -> String {
+    let normalized = normalize_kodik_url(url);
+    if let Some(scheme_end) = normalized.find("://") {
+        let rest = &normalized[scheme_end + 3..];
+        let host_end = rest.find('/').unwrap_or(rest.len());
+        return normalized[..scheme_end + 3 + host_end].to_string();
+    }
+    format!("https://{KODIK_PRIMARY_HOST}")
 }
 
 fn fetch_kodik_html(agent: &ureq::Agent, url: &str) -> Result<(String, String), String> {
@@ -1335,7 +1449,7 @@ fn fetch_kodik_html(agent: &ureq::Agent, url: &str) -> Result<(String, String), 
 }
 
 pub fn default_kodik_catalog(shikimori_id: u64) -> KodikCatalog {
-    let url = format!("https://kodik.info/find-player?shikimoriID={shikimori_id}");
+    let url = format!("https://{KODIK_PRIMARY_HOST}/find-player?shikimoriID={shikimori_id}");
     KodikCatalog {
         browser_url: url.clone(),
         translations: vec![KodikTranslation {
@@ -1356,19 +1470,18 @@ pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
 
     let probe_agent = ureq::AgentBuilder::new()
         .redirects(5)
-        .timeout_connect(Duration::from_secs(4))
-        .timeout_read(Duration::from_secs(5))
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(6))
         .user_agent(KODIK_BROWSER_UA)
         .build();
 
     let candidates = [
-        format!("https://kodik.info/find-player?shikimoriID={shikimori_id}"),
-        format!("https://kodik.biz/find-player?shikimoriID={shikimori_id}"),
         format!("https://kodikplayer.com/find-player?shikimoriID={shikimori_id}"),
-        format!("https://aniqit.com/find-player?shikimoriID={shikimori_id}"),
+        format!("https://kodik.biz/find-player?shikimoriID={shikimori_id}"),
         format!("https://kodik.cc/find-player?shikimoriID={shikimori_id}"),
-        format!("https://kodik.info/find-player?shikimori_id={shikimori_id}"),
+        format!("https://kodikplayer.com/find-player?shikimori_id={shikimori_id}"),
         format!("https://kodik.biz/find-player?shikimori_id={shikimori_id}"),
+        format!("https://kodik.cc/find-player?shikimori_id={shikimori_id}"),
     ];
 
     let mut fallback_catalog: Option<KodikCatalog> = None;
@@ -1386,13 +1499,15 @@ pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
         let (translations, _) = parse_kodik_translations_html(&html, &origin);
         if !translations.is_empty() {
             return Ok(KodikCatalog {
-                browser_url: url,
+                browser_url: normalize_kodik_url(&url),
                 translations,
             });
         }
 
         if let Some(iframe_src) = extract_first_iframe_src(&html) {
-            if let Ok((iframe_final_url, iframe_html)) = fetch_kodik_html(&probe_agent, &iframe_src)
+            let safe_iframe_src = normalize_kodik_url(&iframe_src);
+            if let Ok((iframe_final_url, iframe_html)) =
+                fetch_kodik_html(&probe_agent, &safe_iframe_src)
             {
                 if !is_kodik_blocked_html(&iframe_html) {
                     let iframe_origin = origin_from_url(&iframe_final_url);
@@ -1400,11 +1515,12 @@ pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
                         parse_kodik_translations_html(&iframe_html, &iframe_origin);
                     if !parsed_inner.is_empty() {
                         return Ok(KodikCatalog {
-                            browser_url: url,
+                            browser_url: normalize_kodik_url(&url),
                             translations: parsed_inner,
                         });
                     }
-                    let u_low = iframe_final_url.to_lowercase();
+                    let safe_embed = normalize_kodik_url(&iframe_final_url);
+                    let u_low = safe_embed.to_lowercase();
                     let is_media_url = u_low.contains("/serial/")
                         || u_low.contains("/video/")
                         || u_low.contains("/seria/")
@@ -1414,10 +1530,10 @@ pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
                         && has_kodik_player_content(&iframe_html)
                     {
                         fallback_catalog = Some(KodikCatalog {
-                            browser_url: url.clone(),
+                            browser_url: normalize_kodik_url(&url),
                             translations: vec![KodikTranslation {
                                 title: "Kodik (Все озвучки)".to_string(),
-                                embed_url: iframe_final_url,
+                                embed_url: safe_embed,
                                 episodes_count: 0,
                                 is_subtitles: false,
                                 is_movie: false,
@@ -1430,14 +1546,15 @@ pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
             continue;
         }
 
-        let final_low = final_url.to_lowercase();
+        let safe_final = normalize_kodik_url(&final_url);
+        let final_low = safe_final.to_lowercase();
         let redirected_media = final_low.contains("/serial/") || final_low.contains("/video/");
         if fallback_catalog.is_none() && redirected_media && has_kodik_player_content(&html) {
             fallback_catalog = Some(KodikCatalog {
-                browser_url: url,
+                browser_url: normalize_kodik_url(&url),
                 translations: vec![KodikTranslation {
                     title: "Kodik (Все озвучки)".to_string(),
-                    embed_url: final_url,
+                    embed_url: safe_final,
                     episodes_count: 0,
                     is_subtitles: false,
                     is_movie: false,
@@ -2041,7 +2158,9 @@ pub fn fetch_shikimori_user_list(nickname: &str) -> Result<Vec<WatchedEntry>, St
     let encoded = percent_encode(&nick);
     let path = format!("/api/users/{encoded}/anime_rates?limit=5000");
     let (body, base) = get_shikimori_json(&path).map_err(|e| {
-        if e.contains("404") {
+        if e == SHIKIMORI_TIMEOUT_MSG {
+            e
+        } else if e.contains("404") {
             "Пользователь с таким ником не найден на Shikimori".to_string()
         } else if e.contains("403") || e.contains("422") {
             "Список пользователя скрыт настройками приватности на Shikimori".to_string()
@@ -2464,7 +2583,7 @@ mod tests {
         assert_eq!(max_ep, 12);
         assert_eq!(trs.len(), 2);
         assert_eq!(trs[0].title, "AniDUB");
-        assert_eq!(trs[0].embed_url, "https://kodik.info/serial/111/aaa111/720p");
+        assert_eq!(trs[0].embed_url, "https://kodikplayer.com/serial/111/aaa111/720p");
         assert_eq!(trs[0].episodes_count, 12);
         assert!(!trs[0].is_subtitles);
         assert!(!trs[0].is_movie);
@@ -2577,14 +2696,22 @@ mod tests {
         let cat = super::default_kodik_catalog(51716);
         assert_eq!(
             cat.browser_url,
-            "https://kodik.info/find-player?shikimoriID=51716"
+            "https://kodikplayer.com/find-player?shikimoriID=51716"
         );
         assert_eq!(cat.translations.len(), 1);
         assert_eq!(cat.translations[0].title, "Kodik (Все озвучки)");
         assert_eq!(
             cat.translations[0].embed_url,
-            "https://kodik.info/find-player?shikimoriID=51716"
+            "https://kodikplayer.com/find-player?shikimoriID=51716"
         );
         assert!(cat.translations[0].is_fallback_find_player);
+        assert_eq!(
+            super::normalize_kodik_url("https://kodik.online/serial/123/abc/720p"),
+            "https://kodikplayer.com/serial/123/abc/720p"
+        );
+        assert_eq!(
+            super::rewrite_kodik_host("https://kodik.info/serial/123/abc/720p", "kodik.biz"),
+            "https://kodik.biz/serial/123/abc/720p"
+        );
     }
 }
