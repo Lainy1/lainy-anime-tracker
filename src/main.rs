@@ -30,12 +30,59 @@ use models::{
     RelatedAnime, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const APP_VERSION: &str = "v1.7.0";
-const APP_VERSION_NUM: &str = "1.7.0";
+const APP_VERSION: &str = "v1.7.10";
+const APP_VERSION_NUM: &str = "1.7.10";
 const GITHUB_OWNER: &str = "Lainy1";
 const GITHUB_REPO: &str = "lainy-anime-tracker";
 const TELEGRAM_BOT_USERNAME: &str = "lainy_pay_bot";
-const PLAYER_VAST_TAG_URL: &str = "https://sashalainy.github.io/lainy-anime-tracker/vast.xml";
+const PLAYER_VAST_TAG_URL: &str = "https://lainy1.github.io/lainy-anime-tracker/vast.xml";
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let x = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - x * x * x
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |u: u8, v: u8| -> u8 {
+        ((u as f32) + ((v as f32) - (u as f32)) * t).round().clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+fn scale_alpha(c: Color32, factor: f32) -> Color32 {
+    let a = ((c.a() as f32) * factor.clamp(0.0, 1.0)).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+fn anim_progress(ctx: &egui::Context, started: Instant, duration_secs: f32) -> f32 {
+    let elapsed = started.elapsed().as_secs_f32();
+    if elapsed < duration_secs {
+        ctx.request_repaint();
+        ease_out_cubic(elapsed / duration_secs)
+    } else {
+        1.0
+    }
+}
+
+fn modal_anim(ctx: &egui::Context, key: &str, open: bool) -> (f32, f32) {
+    let id = egui::Id::new(key);
+    if !open {
+        ctx.animate_bool_with_time(id, false, 0.0);
+        return (0.0, 10.0);
+    }
+    let raw = ctx.animate_bool_with_time(id, true, 0.20);
+    let t = ease_out_cubic(raw);
+    if raw < 1.0 {
+        ctx.request_repaint();
+    }
+    (t, (1.0 - t) * 10.0)
+}
 
 #[derive(Clone)]
 struct LocalPlayerServer {
@@ -351,6 +398,8 @@ struct AniLibertyApp {
     profile_rx: Receiver<ProfileMsg>,
     show_mark_window: bool,
     mark_range_n: u32,
+    tab_anim_at: Instant,
+    detail_anim_at: Instant,
 }
 
 impl AniLibertyApp {
@@ -548,6 +597,8 @@ impl AniLibertyApp {
             profile_rx,
             show_mark_window: false,
             mark_range_n: 1,
+            tab_anim_at: Instant::now(),
+            detail_anim_at: Instant::now(),
         };
 
         if app.session.is_some() && app.firebase_cfg.is_configured() {
@@ -1583,6 +1634,7 @@ impl AniLibertyApp {
             self.current_note_buffer = self.watched[idx].note.clone();
         }
 
+        self.detail_anim_at = Instant::now();
         self.screen = Screen::Detail(release);
     }
 
@@ -1604,6 +1656,7 @@ impl AniLibertyApp {
         self.note_save_deadline = None;
         self.show_refresh_modal = false;
         self.refresh_target = None;
+        self.tab_anim_at = Instant::now();
         self.screen = Screen::Home;
     }
 
@@ -2597,6 +2650,9 @@ impl AniLibertyApp {
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
+                    if self.home_tab != tab {
+                        self.tab_anim_at = Instant::now();
+                    }
                     self.home_tab = tab;
                     if tab == HomeTab::Calendar {
                         self.ensure_calendar(ctx, false);
@@ -2608,6 +2664,12 @@ impl AniLibertyApp {
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
+
+        let tab_t = anim_progress(ctx, self.tab_anim_at, 0.20);
+        if tab_t < 1.0 {
+            ui.add_space((1.0 - tab_t) * 10.0);
+            ui.set_opacity(tab_t);
+        }
 
         if self.home_tab == HomeTab::Stats {
             self.render_stats(ui);
@@ -3470,6 +3532,12 @@ impl AniLibertyApp {
         ui: &mut egui::Ui,
         release: AnimeRelease,
     ) -> Option<egui::Rect> {
+        let det_t = anim_progress(ctx, self.detail_anim_at, 0.20);
+        if det_t < 1.0 {
+            ui.add_space((1.0 - det_t) * 10.0);
+            ui.set_opacity(det_t);
+        }
+
         let mut go_back = false;
         let mut refresh_meta_clicked = false;
         let mut trailer_clicked = false;
@@ -4367,6 +4435,7 @@ impl AniLibertyApp {
 
 impl AniLibertyApp {
     fn render_auth_modal(&mut self, ctx: &egui::Context) {
+        let (alpha, dy) = modal_anim(ctx, "modal_auth", self.show_auth_window);
         if !self.show_auth_window {
             return;
         }
@@ -4375,16 +4444,17 @@ impl AniLibertyApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, dy))
             .fixed_size(Vec2::new(370.0, 230.0))
             .frame(
                 egui::Frame::window(&ctx.style())
-                    .fill(Color32::from_rgba_unmultiplied(16, 19, 30, 245))
-                    .stroke(Stroke::new(1.5, Color32::from_rgb(0, 229, 255)))
+                    .fill(scale_alpha(Color32::from_rgba_unmultiplied(16, 19, 30, 245), alpha))
+                    .stroke(Stroke::new(1.5, scale_alpha(Color32::from_rgb(0, 229, 255), alpha)))
                     .rounding(Rounding::same(12.0))
                     .inner_margin(egui::Margin::same(16.0)),
             )
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
                 if !self.firebase_cfg.is_configured() {
                     ui.label(
                         RichText::new(format!(
@@ -4504,6 +4574,7 @@ impl AniLibertyApp {
     }
 
     fn render_shiki_import_modal(&mut self, ctx: &egui::Context) {
+        let (alpha, dy) = modal_anim(ctx, "modal_shiki", self.show_shiki_import_modal);
         if !self.show_shiki_import_modal {
             return;
         }
@@ -4513,16 +4584,17 @@ impl AniLibertyApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, dy))
             .fixed_size(Vec2::new(380.0, 170.0))
             .frame(
                 egui::Frame::window(&ctx.style())
-                    .fill(Color32::from_rgba_unmultiplied(16, 19, 30, 248))
-                    .stroke(Stroke::new(1.5, Color32::from_rgb(0, 229, 255)))
+                    .fill(scale_alpha(Color32::from_rgba_unmultiplied(16, 19, 30, 248), alpha))
+                    .stroke(Stroke::new(1.5, scale_alpha(Color32::from_rgb(0, 229, 255), alpha)))
                     .rounding(Rounding::same(12.0))
                     .inner_margin(egui::Margin::same(16.0)),
             )
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
                 ui.label(
                     RichText::new("Введите никнейм (или ссылку на профиль) Shikimori:")
                         .size(13.0)
@@ -4580,6 +4652,7 @@ impl AniLibertyApp {
     }
 
     fn render_refresh_modal(&mut self, ctx: &egui::Context) {
+        let (alpha, dy) = modal_anim(ctx, "modal_refresh", self.show_refresh_modal);
         if !self.show_refresh_modal {
             return;
         }
@@ -4590,16 +4663,17 @@ impl AniLibertyApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, dy))
             .fixed_size(Vec2::new(430.0, 190.0))
             .frame(
                 egui::Frame::window(&ctx.style())
-                    .fill(Color32::from_rgba_unmultiplied(16, 19, 30, 248))
-                    .stroke(Stroke::new(1.5, Color32::from_rgb(0, 229, 255)))
+                    .fill(scale_alpha(Color32::from_rgba_unmultiplied(16, 19, 30, 248), alpha))
+                    .stroke(Stroke::new(1.5, scale_alpha(Color32::from_rgb(0, 229, 255), alpha)))
                     .rounding(Rounding::same(12.0))
                     .inner_margin(egui::Margin::same(16.0)),
             )
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
                 ui.label(
                     RichText::new("Вставьте ссылку на Shikimori, ID (например 51716) или уточните название:")
                         .size(12.5)
@@ -4809,6 +4883,7 @@ impl AniLibertyApp {
     }
 
     fn render_profile_modal(&mut self, ctx: &egui::Context) {
+        let (alpha, dy) = modal_anim(ctx, "modal_profile", self.show_profile_window);
         if !self.show_profile_window {
             return;
         }
@@ -4828,110 +4903,155 @@ impl AniLibertyApp {
         let mut admin_grant = false;
         let mut admin_revoke = false;
 
+        let win_w = (ctx.screen_rect().width() - 32.0).clamp(360.0, 520.0);
+
         egui::Window::new("👤 Профиль и подписка")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(500.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .min_width(win_w)
+            .max_width(win_w)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, dy])
             .frame(
                 egui::Frame::window(&ctx.style())
-                    .fill(Color32::from_rgb(18, 24, 41))
-                    .stroke(Stroke::new(1.2, Color32::from_rgb(56, 189, 248)))
-                    .rounding(Rounding::same(12.0)),
+                    .fill(scale_alpha(Color32::from_rgb(18, 24, 41), alpha))
+                    .stroke(Stroke::new(1.2, scale_alpha(Color32::from_rgb(56, 189, 248), alpha)))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(egui::Margin::same(14.0)),
             )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
-                    // Header: avatar + nickname + tier status
-                    ui.horizontal(|ui| {
-                        if let Some(av) = &self.avatar_tex {
-                            ui.add(
-                                egui::Image::new(av)
-                                    .fit_to_exact_size(Vec2::splat(68.0))
-                                    .rounding(Rounding::same(16.0)),
-                            );
-                        } else {
-                            egui::Frame::none()
-                                .fill(Color32::from_rgb(22, 30, 51))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(35, 46, 74)))
-                                .rounding(Rounding::same(16.0))
-                                .show(ui, |ui| {
-                                    ui.set_min_size(Vec2::splat(68.0));
-                                    ui.centered_and_justified(|ui| {
-                                        ui.label(RichText::new("👤").size(28.0));
-                                    });
-                                });
-                        }
-                        ui.add_space(8.0);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(&sess.email)
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(148, 163, 184)),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.profile_nick_buf)
-                                        .desired_width(180.0)
-                                        .hint_text("Ваш никнейм"),
-                                );
-                                if ui
-                                    .add_enabled(
-                                        !self.profile_busy,
-                                        egui::Button::new("Сохранить")
-                                            .fill(Color32::from_rgb(22, 30, 51))
-                                            .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248))),
-                                    )
-                                    .clicked()
-                                {
-                                    save_nick = true;
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        !self.profile_busy,
-                                        egui::Button::new("📷 Загрузить аватарку (256×256)")
-                                            .fill(Color32::from_rgb(22, 30, 51))
-                                            .stroke(Stroke::new(1.0, Color32::from_rgb(35, 46, 74))),
-                                    )
-                                    .clicked()
-                                {
-                                    pick_avatar = true;
-                                }
-                            });
-                        });
-                    });
+                ui.set_opacity(alpha);
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.screen_rect().height() - 100.0).clamp(360.0, 580.0))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let content_w = ui.available_width().max(300.0);
 
-                    ui.add_space(10.0);
-                    // Current subscription badge
-                    let tier_lbl = self.profile.tier_label();
-                    let is_active = self.profile.is_premium_active();
-                    let sub_info = if !is_active {
-                        "Реклама включена перед началом серии".to_string()
-                    } else if self.profile.permanent {
-                        "Активна навсегда • без рекламы".to_string()
-                    } else {
-                        let date_str = format_unix_date(self.profile.expires_at);
-                        let days = self.profile.days_left().unwrap_or(0);
-                        format!("До {date_str} • осталось {days} дн. • без рекламы")
-                    };
-                    egui::Frame::none()
-                        .fill(Color32::from_rgb(22, 30, 51))
-                        .stroke(Stroke::new(
-                            1.0,
-                            if is_active {
-                                Color32::from_rgb(168, 85, 247)
-                            } else {
-                                Color32::from_rgb(35, 46, 74)
-                            },
-                        ))
-                        .rounding(Rounding::same(10.0))
-                        .inner_margin(egui::Margin::same(10.0))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal(|ui| {
+                        // Header card: strict 80x80 avatar + right vertical column (Email, nickname, upload)
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(14, 20, 36))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(35, 46, 74)))
+                            .rounding(Rounding::same(12.0))
+                            .inner_margin(egui::Margin::same(10.0))
+                            .show(ui, |ui| {
+                                ui.set_width((content_w - 20.0).max(260.0));
+                                ui.horizontal(|ui| {
+                                    // Strict 80x80 avatar container (never stretches)
+                                    let avatar_size = Vec2::splat(80.0);
+                                    if let Some(av) = &self.avatar_tex {
+                                        ui.add(
+                                            egui::Image::new(av)
+                                                .fit_to_exact_size(avatar_size)
+                                                .rounding(Rounding::same(16.0)),
+                                        );
+                                    } else {
+                                        let (rect, _) =
+                                            ui.allocate_exact_size(avatar_size, egui::Sense::hover());
+                                        ui.painter().rect(
+                                            rect,
+                                            Rounding::same(16.0),
+                                            Color32::from_rgb(22, 30, 51),
+                                            Stroke::new(1.0, Color32::from_rgb(56, 189, 248)),
+                                        );
+                                        ui.painter().text(
+                                            rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "👤",
+                                            egui::FontId::proportional(30.0),
+                                            Color32::from_rgb(190, 215, 245),
+                                        );
+                                    }
+
+                                    ui.add_space(10.0);
+                                    let right_w = ui.available_width().max(160.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(right_w, 84.0),
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| {
+                                            ui.set_max_width(right_w);
+                                            // Single-line truncated email
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&sess.email)
+                                                        .size(12.5)
+                                                        .color(Color32::from_rgb(148, 163, 184)),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.add_space(5.0);
+                                            let save_w = 88.0;
+                                            let nick_w = (right_w - save_w - 8.0).max(90.0);
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.profile_nick_buf)
+                                                        .desired_width(nick_w)
+                                                        .hint_text("Ваш никнейм"),
+                                                );
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.profile_busy,
+                                                        egui::Button::new("Сохранить")
+                                                            .min_size(Vec2::new(save_w, 24.0))
+                                                            .fill(Color32::from_rgb(22, 30, 51))
+                                                            .stroke(Stroke::new(
+                                                                1.0,
+                                                                Color32::from_rgb(56, 189, 248),
+                                                            )),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    save_nick = true;
+                                                }
+                                            });
+                                            ui.add_space(5.0);
+                                            if ui
+                                                .add_enabled(
+                                                    !self.profile_busy,
+                                                    egui::Button::new("📷 Загрузить аватар")
+                                                        .fill(Color32::from_rgb(22, 30, 51))
+                                                        .stroke(Stroke::new(
+                                                            1.0,
+                                                            Color32::from_rgb(35, 46, 74),
+                                                        )),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                pick_avatar = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+
+                        ui.add_space(10.0);
+                        // Current subscription badge
+                        let tier_lbl = self.profile.tier_label();
+                        let is_active = self.profile.is_premium_active();
+                        let sub_info = if !is_active {
+                            "Реклама включена перед началом серии".to_string()
+                        } else if self.profile.permanent {
+                            "Активна навсегда • без рекламы".to_string()
+                        } else {
+                            let date_str = format_unix_date(self.profile.expires_at);
+                            let days = self.profile.days_left().unwrap_or(0);
+                            format!("До {date_str} • осталось {days} дн. • без рекламы")
+                        };
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(22, 30, 51))
+                            .stroke(Stroke::new(
+                                1.0,
+                                if is_active {
+                                    Color32::from_rgb(168, 85, 247)
+                                } else {
+                                    Color32::from_rgb(35, 46, 74)
+                                },
+                            ))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(egui::Margin::same(10.0))
+                            .show(ui, |ui| {
+                                ui.set_width((content_w - 20.0).max(260.0));
                                 ui.label(
                                     RichText::new(format!("Тариф: {tier_lbl}"))
                                         .size(14.5)
@@ -4942,116 +5062,146 @@ impl AniLibertyApp {
                                             Color32::from_rgb(226, 232, 240)
                                         }),
                                 );
+                                ui.label(
+                                    RichText::new(sub_info)
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(165, 180, 205)),
+                                );
                             });
-                            ui.label(
-                                RichText::new(sub_info)
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(165, 180, 205)),
-                            );
-                        });
 
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("✦ Подписка Premium (без рекламы в плеере)")
-                            .size(13.5)
-                            .strong()
-                            .color(Color32::from_rgb(236, 244, 255)),
-                    );
-                    ui.add_space(6.0);
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("✦ Подписка Premium (без рекламы в плеере)")
+                                .size(13.5)
+                                .strong()
+                                .color(Color32::from_rgb(236, 244, 255)),
+                        );
+                        ui.add_space(6.0);
 
-                    // 4 plan cards (2x2 grid)
-                    let plans: [(&str, &str, &str, Option<&str>, Option<&str>); 4] = [
-                        ("1m", "1 месяц", "150 ₽ / 85 ★", None, None),
-                        ("3m", "3 месяца", "450 ₽ / 255 ★", None, None),
-                        ("6m", "6 месяцев", "900 ₽ / 510 ★", None, None),
-                        ("12m", "1 год", "1 620 ₽ / 920 ★", Some("1 800 ₽"), Some("−10%")),
-                    ];
-                    egui::Grid::new("premium_plans_grid")
-                        .num_columns(2)
-                        .spacing([8.0, 8.0])
-                        .show(ui, |ui| {
-                            for (idx, (id, title, price, old_p, badge)) in plans.iter().enumerate() {
-                                let selected = self.selected_plan == *id;
-                                let resp = egui::Frame::none()
-                                    .fill(if selected {
-                                        Color32::from_rgb(24, 38, 66)
-                                    } else {
-                                        Color32::from_rgb(22, 30, 51)
-                                    })
-                                    .stroke(Stroke::new(
-                                        if selected { 1.8 } else { 1.0 },
+                        // 4 plan cards (2x2 grid bound strictly to available_width) with smooth glow/border animation
+                        let plans: [(&str, &str, &str, Option<&str>, Option<&str>); 4] = [
+                            ("1m", "1 мес.", "150 ₽ / 85 ★", None, None),
+                            ("3m", "3 мес.", "450 ₽ / 255 ★", None, None),
+                            ("6m", "6 мес.", "900 ₽ / 510 ★", None, None),
+                            ("12m", "1 год", "1 620 ₽ / 920 ★", Some("1 800 ₽"), Some("−10%")),
+                        ];
+                        let spacing = 8.0_f32;
+                        let col_w = ((content_w - spacing) / 2.0).max(130.0);
+                        let inner_w = (col_w - 20.0).max(110.0);
+
+                        for row in 0..2 {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = spacing;
+                                for col in 0..2 {
+                                    let idx = row * 2 + col;
+                                    let (id, title, price, old_p, badge) = plans[idx];
+                                    let selected = self.selected_plan == id;
+                                    let sel_t = ctx.animate_bool_with_time(
+                                        egui::Id::new(("plan_sel", id)),
+                                        selected,
+                                        0.18,
+                                    );
+                                    let hov_id = egui::Id::new(("plan_hov_state", id));
+                                    let prev_hov = ctx.data(|d| d.get_temp::<bool>(hov_id).unwrap_or(false));
+                                    let hov_t = ctx.animate_bool_with_time(
+                                        egui::Id::new(("plan_hov", id)),
+                                        prev_hov,
+                                        0.14,
+                                    );
+                                    let glow = sel_t.max(hov_t * 0.45);
+                                    if (sel_t > 0.0 && sel_t < 1.0) || (hov_t > 0.0 && hov_t < 1.0) {
+                                        ctx.request_repaint();
+                                    }
+
+                                    let bg = lerp_color(
+                                        Color32::from_rgb(20, 27, 46),
+                                        Color32::from_rgb(26, 42, 74),
+                                        glow,
+                                    );
+                                    let border = lerp_color(
+                                        Color32::from_rgb(35, 46, 74),
                                         if selected {
                                             Color32::from_rgb(56, 189, 248)
                                         } else {
-                                            Color32::from_rgb(35, 46, 74)
+                                            Color32::from_rgb(168, 85, 247)
                                         },
-                                    ))
-                                    .rounding(Rounding::same(10.0))
-                                    .inner_margin(egui::Margin::same(10.0))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(214.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(*title)
-                                                    .size(13.5)
-                                                    .strong()
-                                                    .color(Color32::from_rgb(240, 246, 255)),
-                                            );
-                                            if let Some(b) = badge {
-                                                egui::Frame::none()
-                                                    .fill(Color32::from_rgb(236, 72, 153))
-                                                    .rounding(Rounding::same(4.0))
-                                                    .inner_margin(egui::Margin::symmetric(5.0, 1.0))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            RichText::new(*b)
-                                                                .size(10.5)
-                                                                .strong()
-                                                                .color(Color32::WHITE),
-                                                        );
-                                                    });
-                                            }
-                                        });
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(*price)
-                                                    .size(13.0)
-                                                    .strong()
-                                                    .color(Color32::from_rgb(56, 189, 248)),
-                                            );
-                                            if let Some(op) = old_p {
-                                                ui.label(
-                                                    RichText::new(*op)
-                                                        .size(11.5)
-                                                        .strikethrough()
-                                                        .color(Color32::from_rgb(130, 145, 170)),
-                                                );
-                                            }
-                                        });
-                                    })
-                                    .response
-                                    .interact(egui::Sense::click())
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if resp.clicked() {
-                                    self.selected_plan = (*id).to_string();
-                                }
-                                if idx % 2 == 1 {
-                                    ui.end_row();
-                                }
-                            }
-                        });
+                                        glow,
+                                    );
+                                    let stroke_w = 1.0 + 0.8 * sel_t + 0.3 * hov_t * (1.0 - sel_t);
 
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                                    let resp = egui::Frame::none()
+                                        .fill(bg)
+                                        .stroke(Stroke::new(stroke_w, border))
+                                        .rounding(Rounding::same(10.0))
+                                        .inner_margin(egui::Margin::same(10.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(inner_w);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(title)
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(Color32::from_rgb(240, 246, 255)),
+                                                );
+                                                if let Some(b) = badge {
+                                                    egui::Frame::none()
+                                                        .fill(Color32::from_rgb(236, 72, 153))
+                                                        .rounding(Rounding::same(4.0))
+                                                        .inner_margin(egui::Margin::symmetric(5.0, 1.0))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new(b)
+                                                                    .size(10.5)
+                                                                    .strong()
+                                                                    .color(Color32::WHITE),
+                                                            );
+                                                        });
+                                                }
+                                            });
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new(price)
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(Color32::from_rgb(56, 189, 248)),
+                                                );
+                                                if let Some(op) = old_p {
+                                                    ui.label(
+                                                        RichText::new(op)
+                                                            .size(11.0)
+                                                            .strikethrough()
+                                                            .color(Color32::from_rgb(130, 145, 170)),
+                                                    );
+                                                }
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                                    ctx.data_mut(|d| d.insert_temp(hov_id, resp.hovered()));
+                                    if resp.clicked() {
+                                        self.selected_plan = id.to_string();
+                                    }
+                                }
+                            });
+                            if row == 0 {
+                                ui.add_space(spacing);
+                            }
+                        }
+
+                        ui.add_space(10.0);
+                        // Full-width action buttons so neither button clips horizontally
                         if ui
                             .add_enabled(
                                 !self.profile_busy,
                                 egui::Button::new(
                                     RichText::new("✨ Оформить / Продлить в Telegram")
-                                        .size(13.0)
+                                        .size(13.5)
                                         .strong()
                                         .color(Color32::from_rgb(11, 15, 25)),
                                 )
+                                .min_size(Vec2::new(content_w, 34.0))
                                 .fill(Color32::from_rgb(56, 189, 248))
                                 .rounding(Rounding::same(8.0)),
                             )
@@ -5060,6 +5210,7 @@ impl AniLibertyApp {
                         {
                             buy_plan = Some(self.selected_plan.clone());
                         }
+                        ui.add_space(6.0);
                         if ui
                             .add_enabled(
                                 !self.profile_busy,
@@ -5068,6 +5219,7 @@ impl AniLibertyApp {
                                         .size(12.5)
                                         .color(Color32::from_rgb(200, 230, 255)),
                                 )
+                                .min_size(Vec2::new(content_w, 30.0))
                                 .fill(Color32::from_rgb(22, 30, 51))
                                 .stroke(Stroke::new(1.0, Color32::from_rgb(35, 46, 74)))
                                 .rounding(Rounding::same(8.0)),
@@ -5077,124 +5229,124 @@ impl AniLibertyApp {
                         {
                             check_pay = true;
                         }
-                    });
 
-                    if let Some((msg, is_err)) = &self.profile_notice {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(msg).size(12.0).color(if *is_err {
-                                Color32::from_rgb(248, 113, 113)
-                            } else {
-                                Color32::from_rgb(120, 225, 165)
-                            }),
-                        );
-                    }
+                        if let Some((msg, is_err)) = &self.profile_notice {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(msg).size(12.0).color(if *is_err {
+                                    Color32::from_rgb(248, 113, 113)
+                                } else {
+                                    Color32::from_rgb(120, 225, 165)
+                                }),
+                            );
+                        }
 
-                    // Admin panel strictly for aleksandrlapoha53@gmail.com
-                    if sess.email.trim().eq_ignore_ascii_case(firebase::ADMIN_EMAIL) {
-                        ui.add_space(12.0);
-                        egui::Frame::none()
-                            .fill(Color32::from_rgb(24, 18, 42))
-                            .stroke(Stroke::new(1.2, Color32::from_rgb(168, 85, 247)))
-                            .rounding(Rounding::same(10.0))
-                            .inner_margin(egui::Margin::same(10.0))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(
-                                    RichText::new("👑 Админ-панель: Выдача подписки")
-                                        .size(13.5)
-                                        .strong()
-                                        .color(Color32::from_rgb(232, 180, 255)),
-                                );
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    ui.label("Email:");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.admin_email_buf)
-                                            .desired_width(300.0)
-                                            .hint_text("user@example.com"),
+                        // Admin panel strictly for aleksandrlapoha53@gmail.com
+                        if sess.email.trim().eq_ignore_ascii_case(firebase::ADMIN_EMAIL) {
+                            ui.add_space(12.0);
+                            egui::Frame::none()
+                                .fill(Color32::from_rgb(24, 18, 42))
+                                .stroke(Stroke::new(1.2, Color32::from_rgb(168, 85, 247)))
+                                .rounding(Rounding::same(10.0))
+                                .inner_margin(egui::Margin::same(10.0))
+                                .show(ui, |ui| {
+                                    let admin_w = (content_w - 20.0).max(260.0);
+                                    ui.set_width(admin_w);
+                                    ui.label(
+                                        RichText::new("👑 Админ-панель: Выдача подписки")
+                                            .size(13.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(232, 180, 255)),
                                     );
-                                });
-                                ui.add_space(5.0);
-                                let durs = ["30 дней", "90 дней", "180 дней", "365 дней", "Навсегда"];
-                                ui.horizontal_wrapped(|ui| {
-                                    for (i, d) in durs.iter().enumerate() {
-                                        let sel = self.admin_duration_idx == i;
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label("Email:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.admin_email_buf)
+                                                .desired_width((admin_w - 60.0).max(150.0))
+                                                .hint_text("user@example.com"),
+                                        );
+                                    });
+                                    ui.add_space(5.0);
+                                    let durs = ["30 дней", "90 дней", "180 дней", "365 дней", "Навсегда"];
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (i, d) in durs.iter().enumerate() {
+                                            let sel = self.admin_duration_idx == i;
+                                            if ui
+                                                .selectable_label(sel, *d)
+                                                .clicked()
+                                            {
+                                                self.admin_duration_idx = i;
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
                                         if ui
-                                            .selectable_label(sel, *d)
+                                            .add_enabled(
+                                                !self.admin_busy,
+                                                egui::Button::new(
+                                                    RichText::new("Выдать тариф «Специальный»")
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(Color32::from_rgb(138, 60, 215))
+                                                .rounding(Rounding::same(7.0)),
+                                            )
                                             .clicked()
                                         {
-                                            self.admin_duration_idx = i;
+                                            admin_grant = true;
                                         }
+                                        if ui
+                                            .add_enabled(
+                                                !self.admin_busy,
+                                                egui::Button::new(
+                                                    RichText::new("Отозвать подписку")
+                                                        .color(Color32::from_rgb(255, 180, 180)),
+                                                )
+                                                .fill(Color32::from_rgb(64, 24, 38))
+                                                .stroke(Stroke::new(1.0, Color32::from_rgb(225, 100, 120)))
+                                                .rounding(Rounding::same(7.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            admin_revoke = true;
+                                        }
+                                    });
+                                    if let Some((msg, is_err)) = &self.admin_notice {
+                                        ui.add_space(5.0);
+                                        ui.label(
+                                            RichText::new(msg).size(12.0).color(if *is_err {
+                                                Color32::from_rgb(248, 113, 113)
+                                            } else {
+                                                Color32::from_rgb(120, 225, 165)
+                                            }),
+                                        );
                                     }
                                 });
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !self.admin_busy,
-                                            egui::Button::new(
-                                                RichText::new("Выдать тариф «Специальный»")
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(Color32::from_rgb(138, 60, 215))
-                                            .rounding(Rounding::same(7.0)),
+                        }
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button("☁ Настройки синхронизации").clicked() {
+                                open_cloud = true;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Выйти")
+                                                .color(Color32::from_rgb(255, 175, 175)),
                                         )
-                                        .clicked()
-                                    {
-                                        admin_grant = true;
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !self.admin_busy,
-                                            egui::Button::new(
-                                                RichText::new("Отозвать подписку")
-                                                    .color(Color32::from_rgb(255, 180, 180)),
-                                            )
-                                            .fill(Color32::from_rgb(64, 24, 38))
-                                            .stroke(Stroke::new(1.0, Color32::from_rgb(225, 100, 120)))
-                                            .rounding(Rounding::same(7.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        admin_revoke = true;
-                                    }
-                                });
-                                if let Some((msg, is_err)) = &self.admin_notice {
-                                    ui.add_space(5.0);
-                                    ui.label(
-                                        RichText::new(msg).size(12.0).color(if *is_err {
-                                            Color32::from_rgb(248, 113, 113)
-                                        } else {
-                                            Color32::from_rgb(120, 225, 165)
-                                        }),
-                                    );
+                                        .fill(Color32::from_rgb(56, 26, 43)),
+                                    )
+                                    .clicked()
+                                {
+                                    do_logout = true;
                                 }
                             });
-                    }
-
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui.button("☁ Настройки синхронизации").clicked() {
-                            open_cloud = true;
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Выйти")
-                                            .color(Color32::from_rgb(255, 175, 175)),
-                                    )
-                                    .fill(Color32::from_rgb(56, 26, 43)),
-                                )
-                                .clicked()
-                            {
-                                do_logout = true;
-                            }
                         });
                     });
-                });
             });
 
         self.show_profile_window = open;
@@ -5248,6 +5400,7 @@ impl AniLibertyApp {
     }
 
     fn render_mark_episodes_modal(&mut self, ctx: &egui::Context) {
+        let (alpha, dy) = modal_anim(ctx, "modal_mark", self.show_mark_window);
         if !self.show_mark_window {
             return;
         }
@@ -5302,14 +5455,15 @@ impl AniLibertyApp {
             .collapsible(false)
             .resizable(false)
             .default_width(480.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, dy])
             .frame(
                 egui::Frame::window(&ctx.style())
-                    .fill(Color32::from_rgb(18, 24, 41))
-                    .stroke(Stroke::new(1.2, Color32::from_rgb(56, 189, 248)))
+                    .fill(scale_alpha(Color32::from_rgb(18, 24, 41), alpha))
+                    .stroke(Stroke::new(1.2, scale_alpha(Color32::from_rgb(56, 189, 248), alpha)))
                     .rounding(Rounding::same(12.0)),
             )
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
                 ui.label(
                     RichText::new(format!(
                         "{} • отмечено {} из {}",

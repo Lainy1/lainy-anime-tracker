@@ -3,9 +3,9 @@
 const crypto = require("crypto");
 const admin = require("firebase-admin");
 
-const MINIAPP_URL = "https://sashalainy.github.io/lainy-anime-tracker/miniapp/";
+const MINIAPP_URL = "https://lainy1.github.io/lainy-anime-tracker/miniapp/";
 const ALLOWED_ORIGINS = new Set([
-  "https://sashalainy.github.io",
+  "https://lainy1.github.io",
   "https://lainy1.github.io",
   "https://Lainy1.github.io",
 ]);
