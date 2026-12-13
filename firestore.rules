@@ -1,0 +1,42 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isAdmin() {
+      return signedIn()
+        && request.auth.token.email.lower() == 'aleksandrlapoha53@gmail.com';
+    }
+    // Fields a regular user may change on their own document.
+    function userFieldsOnly() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['nickname', 'avatar', 'email', 'watched_json', 'updated_at']);
+    }
+    function subscriptionFieldsOnly() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['subscription_tier', 'subscription_expires_at', 'subscription_permanent', 'granted_by']);
+    }
+    function noSubscriptionOnCreate() {
+      return !request.resource.data.keys().hasAny(
+        ['subscription_tier', 'subscription_expires_at', 'subscription_permanent', 'granted_by', 'subscription_plan']);
+    }
+
+    match /users/{uid} {
+      // Admin must be able to look users up by email (runQuery).
+      allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if signedIn() && request.auth.uid == uid && noSubscriptionOnCreate();
+      allow update: if signedIn() && (
+        (request.auth.uid == uid && userFieldsOnly()) ||
+        (isAdmin() && (subscriptionFieldsOnly() || userFieldsOnly()))
+      );
+      allow delete: if false;
+    }
+
+    // Written only by the payment webhook (Admin SDK bypasses rules).
+    match /payments/{paymentId} {
+      allow read, write: if false;
+    }
+  }
+}

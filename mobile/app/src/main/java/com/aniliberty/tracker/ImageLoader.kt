@@ -22,9 +22,11 @@ import java.util.concurrent.Executors
 import kotlin.math.abs
 
 object ImageLoader {
-    private const val USER_AGENT = "LainyAnimeTracker/1.6.3"
+    private const val USER_AGENT = "LainyAnimeTracker/1.7.0"
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pool = Executors.newFixedThreadPool(3)
+    // Dedicated download queue (4 workers) for calendar posters
+    val calendarPool: java.util.concurrent.ExecutorService = Executors.newFixedThreadPool(4)
 
     private val memCache = object : LruCache<String, Bitmap>(
         (Runtime.getRuntime().maxMemory() / 1024L / 8L).toInt().coerceAtMost(12 * 1024)
@@ -351,7 +353,8 @@ object ImageLoader {
         fallbackUrl: String? = null,
         title: String? = null,
         englishTitle: String? = null,
-        year: Int? = null
+        year: Int? = null,
+        executor: java.util.concurrent.Executor = pool
     ) {
         val cleanUrl = url?.trim()?.takeIf { it.isNotEmpty() && !isMissingOr404Url(it) }
         val tagKey = cleanUrl ?: if (!title.isNullOrBlank()) "fallback:${title.trim()}" else ""
@@ -374,7 +377,7 @@ object ImageLoader {
         imageView.setImageBitmap(null)
         val appCtx = context.applicationContext
 
-        pool.execute {
+        executor.execute {
             val file = cacheFile(appCtx, tagKey, shikimoriId, isThumb)
             var bytes: ByteArray? = if (!forceRefresh && file.exists()) {
                 val diskBytes = try { file.readBytes() } catch (_: Exception) { null }

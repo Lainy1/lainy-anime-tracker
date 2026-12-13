@@ -1,4 +1,4 @@
-/target/
+﻿/target/
 *.exe
 *.apk
 *.aab
@@ -10,3 +10,10 @@ mobile/.gradle/
 mobile/app/build/
 mobile/build/
 mobile/local.properties
+
+# Secrets
+.env
+.env.*
+!.env.example
+serviceAccountKey.json
+*-firebase-adminsdk-*.json

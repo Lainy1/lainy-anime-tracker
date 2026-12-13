@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+﻿use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -14,7 +14,7 @@ use crate::models::{
     SHIKIMORI_FALLBACK_URL, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.6.3";
+const USER_AGENT: &str = "LainyAnimeTracker/1.7.0";
 const KODIK_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone)]
@@ -2061,7 +2061,12 @@ pub fn fetch_shikimori_user_list(nickname: &str) -> Result<Vec<WatchedEntry>, St
         if anime.id == 0 {
             continue;
         }
-        let release = anime.into_release_with_base(&base);
+        let effective_base = if base.trim().is_empty() {
+            crate::models::SHIKIMORI_BASE_URL
+        } else {
+            base.as_str()
+        };
+        let release = anime.into_release_with_base(effective_base);
         let mapped_status = map_shikimori_rate_status(&rate.status);
         let mut entry = WatchedEntry::from_release_with_status(&release, mapped_status);
         entry.current_episode = rate.episodes;
@@ -2135,7 +2140,12 @@ pub fn fetch_shikimori_related(shikimori_id: u64) -> Result<Vec<RelatedAnime>, S
             continue;
         }
         let (mut label, order) = relation_meta(&item.relation, item.relation_russian.as_deref());
-        let release = anime.into_release_with_base(&base);
+        let effective_base = if base.trim().is_empty() {
+            crate::models::SHIKIMORI_BASE_URL
+        } else {
+            base.as_str()
+        };
+        let release = anime.into_release_with_base(effective_base);
         if order >= 6 {
             if let Some(t) = release.type_label() {
                 if matches!(t, "Фильм" | "OVA" | "ONA" | "Спешл") {
@@ -2308,7 +2318,12 @@ pub fn fetch_shikimori_calendar() -> Result<Vec<CalendarAnimeItem>, String> {
         } else {
             (0, "--:--".to_string(), "".to_string())
         };
-        let release = anime.into_release_with_base(&base);
+        let effective_base = if base.trim().is_empty() {
+            crate::models::SHIKIMORI_BASE_URL
+        } else {
+            base.as_str()
+        };
+        let release = anime.into_release_with_base(effective_base);
         out.push(CalendarAnimeItem {
             next_episode: raw.next_episode.max(1),
             next_episode_at: next_at,

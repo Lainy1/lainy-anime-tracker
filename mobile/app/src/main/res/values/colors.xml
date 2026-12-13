@@ -1,18 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#0B0D13</color>
-    <color name="bg_dark">#0B0D13</color>
-    <color name="bg_card">#161B2A</color>
-    <color name="bg_card_alt">#10131E</color>
-    <color name="bg_input">#10131E</color>
-    <color name="bg_button">#1B2236</color>
-    <color name="bg_chip">#1F2740</color>
-    <color name="bg_cloud_ok">#173442</color>
+    <color name="ic_launcher_background">#0B0F19</color>
+    <color name="bg_dark">#0B0F19</color>
+    <color name="bg_card">#121829</color>
+    <color name="bg_card_alt">#161E33</color>
+    <color name="bg_input">#101626</color>
+    <color name="bg_button">#161E33</color>
+    <color name="bg_chip">#1A243E</color>
+    <color name="bg_cloud_ok">#123042</color>
     <color name="bg_delete">#381A2B</color>
-    <color name="accent_blue">#00E5FF</color>
-    <color name="accent_purple">#D500F9</color>
-    <color name="accent_pink">#FF007F</color>
-    <color name="border_subtle">#2D3754</color>
+    <color name="accent_blue">#38BDF8</color>
+    <color name="accent_purple">#A855F7</color>
+    <color name="accent_pink">#EC4899</color>
+    <color name="border_subtle">#232E4A</color>
     <color name="text_primary">#F0F4FA</color>
     <color name="text_secondary">#B9C4D7</color>
     <color name="text_muted">#78808E</color>

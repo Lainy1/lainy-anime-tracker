@@ -173,16 +173,22 @@ class MainActivity : Activity() {
 
     private lateinit var searchAdapter: SearchAdapter
     private lateinit var watchedAdapter: WatchedAdapter
+    private var userProfile: UserProfile = UserProfile()
+    private lateinit var profileScreen: ProfileScreen
+    private lateinit var headerAvatarView: ImageView
+    private lateinit var detailMarkEpsBtn: TextView
 
     companion object {
         private const val REQ_EXPORT_TXT = 1001
         private const val REQ_IMPORT_TXT = 1002
         private const val REQ_EXPORT_JSON = 1003
         private const val REQ_IMPORT_JSON = 1004
-        private const val APP_VERSION = "v1.6.3"
-        private const val APP_VERSION_NUM = "1.6.3"
+        private const val REQ_PICK_AVATAR = 1005
+        private const val APP_VERSION = "v1.7.0"
+        private const val APP_VERSION_NUM = "1.7.0"
         private const val GITHUB_OWNER = "Lainy1"
         private const val GITHUB_REPO = "lainy-anime-tracker"
+        private const val PLAYER_VAST_TAG_URL = "https://sashalainy.github.io/lainy-anime-tracker/vast.xml"
         private const val AUTO_SYNC_INTERVAL_MS = 300_000L
     }
 
@@ -197,6 +203,7 @@ class MainActivity : Activity() {
 
         watched = Storage.loadWatched(this)
         session = FirebaseClient.loadSession(this)
+        userProfile = ProfileStore.load(this)
         localUpdatedAt = Storage.loadLocalUpdatedAt(this)
 
         ImageLoader.cleanupCache(this)
@@ -206,6 +213,7 @@ class MainActivity : Activity() {
 
         if (session != null) {
             runAutoSyncCycle(silent = true)
+            profileScreen.refresh(manual = false)
         }
         startOngoingCheck()
         checkGithubUpdates()
@@ -214,6 +222,9 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         startAutoSyncLoop()
+        if (::profileScreen.isInitialized) {
+            profileScreen.onResume()
+        }
         if (session != null && System.currentTimeMillis() - lastAutoSyncCheckMs >= 15_000L) {
             runAutoSyncCycle(silent = true)
         }
@@ -294,6 +305,7 @@ class MainActivity : Activity() {
     private fun handleBackPress() {
         when {
             customVideoView != null -> hideCustomVideoView()
+            ::profileScreen.isInitialized && profileScreen.isShown -> profileScreen.close()
             detailView.visibility == View.VISIBLE -> closeDetail()
             else -> @Suppress("DEPRECATION") super.onBackPressed()
         }
@@ -340,6 +352,10 @@ class MainActivity : Activity() {
             } catch (e: Exception) {
                 showToast("Ошибка экспорта JSON: ${e.message}")
             }
+        } else if (requestCode == REQ_PICK_AVATAR) {
+            if (::profileScreen.isInitialized) {
+                profileScreen.onAvatarPicked(uri)
+            }
         } else if (requestCode == REQ_IMPORT_JSON) {
             try {
                 val content = contentResolver.openInputStream(uri)?.use { inp ->
@@ -372,7 +388,7 @@ class MainActivity : Activity() {
 
     private fun buildUi() {
         rootContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0D13"))
+            setBackgroundColor(Color.parseColor("#0B0F19"))
             descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
             setOnApplyWindowInsetsListener { v, insets ->
                 if (customVideoView != null) {
@@ -431,16 +447,26 @@ class MainActivity : Activity() {
         titleCol.addView(appTitle)
         titleCol.addView(appVersion)
 
+        headerAvatarView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = roundedBg(Color.parseColor("#161E33"), 14, Color.parseColor("#38BDF8"))
+            circleOutline(this)
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(8) }
+            visibility = View.GONE
+            setOnClickListener { openProfileOrAuth() }
+        }
+
         countBadge = TextView(this).apply {
             text = "✦ Всего: 0"
             textSize = 12f
-            setTextColor(Color.parseColor("#00E5FF"))
-            background = roundedBg(Color.parseColor("#161B2A"), 8, Color.parseColor("#00E5FF"))
+            setTextColor(Color.parseColor("#38BDF8"))
+            background = roundedBg(Color.parseColor("#121829"), 8, Color.parseColor("#38BDF8"))
             setPadding(dp(10), dp(5), dp(10), dp(5))
         }
 
         topRow.addView(logoView)
         topRow.addView(titleCol)
+        topRow.addView(headerAvatarView)
         topRow.addView(countBadge)
         homeView.addView(topRow)
 
@@ -461,8 +487,8 @@ class MainActivity : Activity() {
         updateBtn.setTypeface(null, Typeface.BOLD)
         updateBtn.visibility = View.GONE
 
-        cloudBtn = makeChipButton("✨ Войти / Облако", "#2A163E", "#F5C8FF") {
-            showAuthDialog()
+        cloudBtn = makeChipButton("✨ Войти / Облако", "#1E1638", "#F5C8FF") {
+            openProfileOrAuth()
         }
         syncNowBtn = makeChipButton("↻ Синхр.", "#142C3A", "#00E5FF") {
             runAutoSyncCycle(silent = false)
@@ -740,14 +766,59 @@ class MainActivity : Activity() {
         detailView = buildDetailView()
         detailView.visibility = View.GONE
 
+        // --- PROFILE SCREEN ---
+        profileScreen = ProfileScreen(
+            activity = this,
+            pool = bgPool,
+            getSession = { session },
+            setSession = { s ->
+                session = s
+                FirebaseClient.saveSession(this, s)
+            },
+            getProfile = { userProfile },
+            onProfileChanged = { pr ->
+                val wasPrem = userProfile.isActive()
+                userProfile = pr
+                ProfileStore.save(this, pr)
+                updateCloudHeader()
+                if (wasPrem != pr.isActive() && currentDetail != null) {
+                    pushSourcesToWebView()
+                }
+            },
+            onClose = {
+                profileScreen.close()
+            },
+            onAccount = {
+                profileScreen.close()
+                showAuthDialog()
+            },
+            pickAvatar = {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "image/*"
+                }
+                startActivityForResult(intent, REQ_PICK_AVATAR)
+            }
+        )
+
         rootContainer.addView(homeView)
         rootContainer.addView(detailView)
+        rootContainer.addView(profileScreen.root)
         setContentView(rootContainer)
+    }
+
+    private fun openProfileOrAuth() {
+        if (session != null) {
+            profileScreen.show()
+            profileScreen.refresh(manual = false)
+        } else {
+            showAuthDialog()
+        }
     }
 
     private fun buildDetailView(): ScrollView {
         val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#11141B"))
+            setBackgroundColor(Color.parseColor("#0B0F19"))
             isFillViewport = true
         }
         val container = LinearLayout(this).apply {
@@ -764,22 +835,28 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
-        val backBtn = makeChipButton("← Назад к списку", "#232936", "#D7E0F0") {
+        val backBtn = makeChipButton("← Назад", "#161E33", "#D7E0F0") {
             closeDetail()
         }
         val spacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
+        }
+        detailMarkEpsBtn = makeChipButton("✓ Серии", "#122C24", "#BEF5D7") {
+            showMarkEpisodesDialog()
+        }.apply {
+            background = roundedBg(Color.parseColor("#122C24"), 7, Color.parseColor("#34BE82"))
         }
         detailTrailerBtn = makeChipButton("🎬 Трейлер", "#2A143A", "#FFC8F5") {
             openCurrentTrailer()
         }.apply {
             visibility = View.GONE
         }
-        detailRefreshBtn = makeChipButton("↻ Обновить данные", "#142230", "#00E5FF") {
+        detailRefreshBtn = makeChipButton("↻ Обновить", "#12243A", "#38BDF8") {
             forceRefreshCurrentDetail()
         }
         topDetailRow.addView(backBtn)
         topDetailRow.addView(spacer)
+        topDetailRow.addView(detailMarkEpsBtn, marginEndParams(dp(6)))
         topDetailRow.addView(detailTrailerBtn, marginEndParams(dp(6)))
         topDetailRow.addView(detailRefreshBtn)
         container.addView(topDetailRow)
@@ -1082,6 +1159,13 @@ class MainActivity : Activity() {
                     currentBrowserUrl = url
                     updateBrowserButtonVisibility()
                 }
+            }
+        }
+
+        @JavascriptInterface
+        fun openProfile() {
+            mainHandler.post {
+                openProfileOrAuth()
             }
         }
     }
@@ -1880,6 +1964,14 @@ class MainActivity : Activity() {
         val browserUrl = kodikCatalog?.browserUrl
             ?: shId?.let { "https://kodik.info/find-player?shikimoriID=$it" }
 
+        val watchedEpsArr = JSONArray()
+        currentDetail?.let { rel ->
+            val idx = findWatchedIndex(rel)
+            if (idx >= 0) {
+                watched[idx].watchedEpisodes.forEach { watchedEpsArr.put(it) }
+            }
+        }
+
         return JSONObject().apply {
             put("token", currentDetailToken)
             put("shikimoriId", shId ?: JSONObject.NULL)
@@ -1892,6 +1984,9 @@ class MainActivity : Activity() {
             put("kodikBrowserUrl", browserUrl ?: JSONObject.NULL)
             put("alEpisodes", alArr)
             put("kodikTranslations", kodikArr)
+            put("premium", userProfile.isActive())
+            put("vastUrl", PLAYER_VAST_TAG_URL)
+            put("watchedEpisodes", watchedEpsArr)
         }.toString()
     }
 
@@ -2021,6 +2116,30 @@ class MainActivity : Activity() {
   }
   #trailerTitle { font-size: 12px; font-weight: 700; color: #F5C8FF; }
   #trailerFrame { flex: 1 1 auto; width: 100%; height: 100%; border: 0; background: #000; }
+  #adOverlay {
+    position: absolute; inset: 0; z-index: 40; display: none; background: #000;
+    align-items: center; justify-content: center; flex-direction: column;
+  }
+  #adVideo { width: 100%; height: 100%; background: #000; object-fit: contain; }
+  #adBadge {
+    position: absolute; top: 8px; left: 8px; z-index: 42; padding: 2px 8px; border-radius: 6px;
+    background: rgba(11, 15, 25, 0.85); color: #38BDF8; border: 1px solid #38BDF8; font-size: 11px; font-weight: 700;
+  }
+  #adSkipBtn {
+    position: absolute; right: 10px; bottom: 12px; z-index: 42; height: 34px; padding: 0 14px; border-radius: 8px;
+    background: rgba(18, 24, 41, 0.92); color: #EAF1FF; border: 1.5px solid #38BDF8; font-weight: 700; font-size: 12px;
+  }
+  #adSkipBtn:disabled { opacity: 0.6; color: #9AA5B8; border-color: #232E4A; }
+  #adPromo {
+    position: absolute; inset: 0; z-index: 41; display: none; flex-direction: column; align-items: center;
+    justify-content: center; gap: 12px; padding: 16px; text-align: center;
+    background: linear-gradient(135deg, #0B0F19, #1A1233);
+  }
+  #adPromoText { font-size: 14px; color: #C7D4EC; line-height: 1.4; }
+  #adPromoBtn {
+    height: 38px; padding: 0 16px; border: 0; border-radius: 10px; font-weight: 700; font-size: 13px; color: #0B0F19;
+    background: linear-gradient(90deg, #38BDF8, #A855F7);
+  }
 </style>
 <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
 </head>
@@ -2056,6 +2175,15 @@ class MainActivity : Activity() {
         </div>
       </div>
       <iframe id="trailerFrame" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin"></iframe>
+    </div>
+    <div id="adOverlay">
+      <video id="adVideo" playsinline webkit-playsinline></video>
+      <div id="adPromo">
+        <div id="adPromoText">Реклама недоступна.<br/>Premium отключает рекламу перед сериями.</div>
+        <button id="adPromoBtn" type="button">Убрать рекламу — от 135 ₽/мес</button>
+      </div>
+      <span id="adBadge">Реклама</span>
+      <button id="adSkipBtn" type="button" disabled>Пропустить через 15 с...</button>
     </div>
     <div id="noticeBanner">
       <span id="noticeText"></span>
@@ -2119,6 +2247,126 @@ class MainActivity : Activity() {
   let nextEpCountdown = 0;
   let nextEpCancelledForEp = -1;
   let trailerWatchUrl = '';
+
+  // ---------- Pre-roll VAST ad (episode start only; never for premium/special) ----------
+  const adOverlay = document.getElementById('adOverlay');
+  const adVideo = document.getElementById('adVideo');
+  const adSkipBtn = document.getElementById('adSkipBtn');
+  const adPromo = document.getElementById('adPromo');
+  const adPromoBtn = document.getElementById('adPromoBtn');
+  let adDoneEp = -1;
+  let adActive = false;
+  let adPending = null;
+  let adFinishFn = null;
+
+  function firePixel(u) {
+    if (!u) return;
+    try { const im = new Image(); im.src = u; } catch (_) {}
+  }
+  function parseVast(txt) {
+    const doc = new DOMParser().parseFromString(txt, 'application/xml');
+    const tx = (n) => ((n && n.textContent) || '').trim();
+    const out = { media: '', impr: [], click: '', track: [], wrapper: '' };
+    doc.querySelectorAll('Impression').forEach((n) => { const u = tx(n); if (u) out.impr.push(u); });
+    const files = Array.from(doc.querySelectorAll('MediaFile')).map((n) => ({
+      u: tx(n), t: (n.getAttribute('type') || ''), w: Number(n.getAttribute('width')) || 0
+    })).filter((f) => f.u && (f.t.indexOf('mp4') !== -1 || /\.mp4(\?|${'$'})/i.test(f.u)));
+    files.sort((a, b) => Math.abs(a.w - 720) - Math.abs(b.w - 720));
+    if (files.length) out.media = files[0].u;
+    out.click = tx(doc.querySelector('ClickThrough'));
+    doc.querySelectorAll('ClickTracking').forEach((n) => { const u = tx(n); if (u) out.track.push(u); });
+    out.wrapper = tx(doc.querySelector('VASTAdTagURI'));
+    return out;
+  }
+  async function loadVast(url) {
+    const acc = { media: '', impr: [], click: '', track: [] };
+    let cur = url;
+    for (let depth = 0; depth < 3 && cur; depth++) {
+      const r = await fetch(cur, { cache: 'no-store' });
+      if (!r.ok) throw new Error('vast http ' + r.status);
+      const v = parseVast(await r.text());
+      acc.impr = acc.impr.concat(v.impr);
+      acc.track = acc.track.concat(v.track);
+      if (v.click) acc.click = v.click;
+      if (v.media) { acc.media = v.media; return acc; }
+      cur = v.wrapper;
+    }
+    throw new Error('vast: no mp4 media');
+  }
+
+  function runPreroll() {
+    adActive = true;
+    adOverlay.style.display = 'flex';
+    adPromo.style.display = 'none';
+    adVideo.style.display = 'block';
+    let finished = false;
+    let skipLeft = 15;
+    let impSent = false;
+    let promoTimer = null;
+    function setSkip() {
+      if (skipLeft > 0) {
+        adSkipBtn.disabled = true;
+        adSkipBtn.textContent = 'Пропустить через ' + skipLeft + ' с...';
+      } else {
+        adSkipBtn.disabled = false;
+        adSkipBtn.textContent = 'Пропустить рекламу';
+      }
+    }
+    setSkip();
+    const skipTimer = setInterval(() => { if (skipLeft > 0) { skipLeft--; setSkip(); } }, 1000);
+    function finish() {
+      if (finished) return;
+      finished = true;
+      clearInterval(skipTimer);
+      if (promoTimer) clearTimeout(promoTimer);
+      try { adVideo.pause(); adVideo.removeAttribute('src'); adVideo.load(); } catch (_) {}
+      adOverlay.style.display = 'none';
+      adPromo.style.display = 'none';
+      adActive = false;
+      adFinishFn = null;
+      const next = adPending;
+      adPending = null;
+      if (next) next();
+    }
+    adFinishFn = finish;
+    adSkipBtn.onclick = () => { if (skipLeft <= 0) finish(); };
+    function promo() {
+      if (finished || adPromo.style.display === 'flex') return;
+      try { adVideo.pause(); } catch (_) {}
+      adVideo.style.display = 'none';
+      adPromo.style.display = 'flex';
+      if (!promoTimer) promoTimer = setTimeout(finish, 15000);
+    }
+    adPromoBtn.onclick = () => { try { window.LainyPlayer?.openProfile(); } catch (_) {} };
+    loadVast(state.vastUrl || '').then((v) => {
+      if (finished) return;
+      adVideo.onplaying = () => { if (!impSent) { impSent = true; v.impr.forEach(firePixel); } };
+      adVideo.onended = finish;
+      adVideo.onerror = promo;
+      adVideo.onclick = () => {
+        if (!v.click) return;
+        v.track.forEach(firePixel);
+        try { window.LainyPlayer?.openExternalUrl(v.click); } catch (_) {}
+      };
+      adVideo.src = v.media;
+      adVideo.play().catch(() => {});
+      setTimeout(() => { if (!finished && !impSent && adPromo.style.display !== 'flex') promo(); }, 8000);
+    }).catch(() => promo());
+  }
+
+  /** Returns true when an ad is (or just started) blocking playback; fn is replayed after the ad. */
+  function adGate(fn) {
+    if (state.premium) return false;
+    if (adActive) { adPending = fn; return true; }
+    if (adDoneEp === currentEpisode) return false;
+    adDoneEp = currentEpisode;
+    adPending = fn;
+    stopHlsVideo();
+    stopKodikFrame();
+    hideStatus();
+    runPreroll();
+    return true;
+  }
 
   function syncAutoSkipBtn() {
     autoSkipOpBtn.classList.toggle('active', autoSkipOp);
@@ -2334,6 +2582,7 @@ class MainActivity : Activity() {
     const maxEp = computeMaxEpisodes();
     if (currentEpisode > maxEp) currentEpisode = maxEp;
     if (currentEpisode < 1) currentEpisode = 1;
+    const watchedSet = new Set(Array.isArray(state.watchedEpisodes) ? state.watchedEpisodes.map(Number) : []);
     episodeSelect.innerHTML = '';
     const v = getActiveVoice();
     if (v && v.kind === 'al' && Array.isArray(state.alEpisodes) && state.alEpisodes.length > 0) {
@@ -2341,7 +2590,7 @@ class MainActivity : Activity() {
         const num = Number(ep.ordinal) || (idx + 1);
         const opt = document.createElement('option');
         opt.value = String(num);
-        opt.textContent = 'Серия ' + (ep.label || num);
+        opt.textContent = 'Серия ' + (ep.label || num) + (watchedSet.has(num) ? ' ✓' : '');
         if (num === currentEpisode) opt.selected = true;
         episodeSelect.appendChild(opt);
       });
@@ -2354,7 +2603,7 @@ class MainActivity : Activity() {
       for (let i = 1; i <= maxEp; i++) {
         const opt = document.createElement('option');
         opt.value = String(i);
-        opt.textContent = 'Серия ' + i;
+        opt.textContent = 'Серия ' + i + (watchedSet.has(i) ? ' ✓' : '');
         if (i === currentEpisode) opt.selected = true;
         episodeSelect.appendChild(opt);
       }
@@ -2397,6 +2646,7 @@ class MainActivity : Activity() {
   }
 
   function playAniLiberty(resumeTimeOverride, shouldAutoPlay) {
+    if (adGate(() => playAniLiberty(resumeTimeOverride, shouldAutoPlay))) return;
     stopKodikFrame();
     qualitySelect.style.display = 'inline-block';
     qualitySelect.value = String(selectedQuality);
@@ -2454,6 +2704,7 @@ class MainActivity : Activity() {
   }
 
   function playKodik(voiceObj, forceReload) {
+    if (adGate(() => playKodik(voiceObj, forceReload))) return;
     stopHlsVideo();
     qualitySelect.style.display = 'none';
     const embedUrl = buildKodikEmbedUrl(voiceObj, currentEpisode);
@@ -2573,7 +2824,9 @@ class MainActivity : Activity() {
   window.__lainyUpdateSources = function(nextState) {
     if (!nextState || nextState.token !== state.token) return;
     state = nextState;
+    if (state.premium && adActive && adFinishFn) adFinishFn();
     voices = buildVoices(state);
+    renderEpisodeSelect();
     const prefNow = !userSelectedVoice ? findVoiceByPreferredDub(state.preferredDub) : null;
     const activeStillExists = !!(activeVoiceId && voices.some(v => v.id === activeVoiceId));
     if (!activeStillExists || (prefNow && activeVoiceId !== prefNow.id)) {
@@ -2839,17 +3092,171 @@ class MainActivity : Activity() {
             nextSec = 0
             showToast("Сезон завершён! Перенесено в «Просмотрено»")
         }
+        val nextWatchedEps = if (ended && episode !in prev.watchedEpisodes) {
+            (prev.watchedEpisodes + episode).distinct().sorted()
+        } else {
+            prev.watchedEpisodes
+        }
         watched[idx] = prev.copy(
             status = nextStatus,
             currentEpisode = episode,
             timestampSec = nextSec,
             totalEpisodes = nextTotal,
             episodesTotal = nextTotal.takeIf { it > 0 } ?: prev.episodesTotal,
-            hasNewEpisode = false
+            hasNewEpisode = false,
+            watchedEpisodes = nextWatchedEps
         )
         persistAndSync()
         refreshWatchedUi()
         updateDetailControls()
+        if (nextWatchedEps != prev.watchedEpisodes) {
+            pushSourcesToWebView()
+        }
+    }
+
+    private fun showMarkEpisodesDialog() {
+        val release = currentDetail ?: return
+        val existingIdx = findWatchedIndex(release)
+        val existingTotal = if (existingIdx >= 0) watched[existingIdx].effectiveTotalEpisodes() else 0
+        val kodikMax = kodikCatalog?.translations?.maxOfOrNull { it.episodesCount } ?: 0
+        val total = maxOf(existingTotal, release.episodesTotal ?: 0, alEpisodes.size, kodikMax, 12)
+        val selected = LinkedHashSet<Int>().apply {
+            if (existingIdx >= 0) addAll(watched[existingIdx].watchedEpisodes)
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(10))
+            setBackgroundColor(Color.parseColor("#121829"))
+        }
+        val summary = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#C7D4EC"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        root.addView(summary)
+
+        val rangeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        val nInput = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText((if (existingIdx >= 0) watched[existingIdx].currentEpisode.coerceAtLeast(1) else 1).coerceAtMost(total).toString())
+            setTextColor(Color.parseColor("#F0F4FA"))
+            setHintTextColor(Color.parseColor("#78808E"))
+            background = roundedBg(Color.parseColor("#161E33"), 6, Color.parseColor("#232E4A"))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) }
+        }
+        lateinit var renderGrid: () -> Unit
+        val rangeBtn = makeChipButton("С 1-й по N-ю", "#162A44", "#38BDF8") {
+            val n = (nInput.text?.toString()?.toIntOrNull() ?: 1).coerceIn(1, total)
+            for (ep in 1..n) selected.add(ep)
+            renderGrid()
+        }
+        val allBtn = makeChipButton("Все", "#122C24", "#BEF5D7") {
+            for (ep in 1..total) selected.add(ep)
+            renderGrid()
+        }
+        val clearBtn = makeChipButton("Сбросить", "#381A2B", "#FFB4B4") {
+            selected.clear()
+            renderGrid()
+        }
+        rangeRow.addView(nInput)
+        rangeRow.addView(rangeBtn, marginEndParams(dp(5)))
+        rangeRow.addView(allBtn, marginEndParams(dp(5)))
+        rangeRow.addView(clearBtn)
+        root.addView(rangeRow)
+
+        val gridContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val gridScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(280))
+            addView(gridContainer)
+        }
+        root.addView(gridScroll)
+
+        renderGrid = {
+            summary.text = "${release.displayTitle()} • отмечено ${selected.size} из $total"
+            gridContainer.removeAllViews()
+            val cols = 5
+            var row: LinearLayout? = null
+            for (ep in 1..total) {
+                if ((ep - 1) % cols == 0) {
+                    row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(5) }
+                    }
+                    gridContainer.addView(row)
+                }
+                val isW = ep in selected
+                val btn = TextView(this).apply {
+                    text = if (isW) "✓ $ep" else "$ep"
+                    textSize = 12.5f
+                    gravity = Gravity.CENTER
+                    setTypeface(null, if (isW) Typeface.BOLD else Typeface.NORMAL)
+                    setTextColor(Color.parseColor(if (isW) "#0B0F19" else "#D7E4FA"))
+                    background = roundedBg(
+                        Color.parseColor(if (isW) "#38BDF8" else "#161E33"),
+                        6,
+                        Color.parseColor(if (isW) "#A855F7" else "#232E4A")
+                    )
+                    setPadding(dp(4), dp(8), dp(4), dp(8))
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (ep % cols != 0) marginEnd = dp(5)
+                    }
+                    setOnClickListener {
+                        if (ep in selected) selected.remove(ep) else selected.add(ep)
+                        renderGrid()
+                    }
+                }
+                row!!.addView(btn)
+            }
+        }
+        renderGrid()
+
+        AlertDialog.Builder(this)
+            .setTitle("✓ Отметить серии")
+            .setView(root)
+            .setPositiveButton("Сохранить") { _, _ ->
+                val sorted = selected.sorted()
+                var idx = findWatchedIndex(release)
+                if (idx < 0) {
+                    watched.add(release.toWatchedEntry(STATUS_WATCHING))
+                    idx = watched.size - 1
+                }
+                val prev = watched[idx]
+                val maxEp = sorted.lastOrNull() ?: prev.currentEpisode
+                val nextStatus = when {
+                    total > 0 && sorted.size >= total -> STATUS_WATCHED
+                    sorted.isNotEmpty() && normalizeStatus(prev.status) == STATUS_PLANNED -> STATUS_WATCHING
+                    else -> prev.status
+                }
+                watched[idx] = prev.copy(
+                    status = nextStatus,
+                    currentEpisode = maxEp,
+                    totalEpisodes = maxOf(prev.totalEpisodes, total),
+                    watchedEpisodes = sorted
+                )
+                persistAndSync()
+                refreshWatchedUi()
+                updateDetailControls()
+                pushSourcesToWebView()
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
     }
 
     private fun savePreferredDub(dub: String) {
@@ -3376,9 +3783,14 @@ class MainActivity : Activity() {
     }
 
     private fun renderCalendarView() {
+        calendarView.isFillViewport = true
         calendarView.removeAllViews()
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
             setPadding(0, dp(4), 0, dp(20))
         }
 
@@ -3475,9 +3887,9 @@ class MainActivity : Activity() {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     background = roundedBg(
-                        Color.parseColor(if (isWatching) "#101E2C" else "#141824"),
-                        8,
-                        Color.parseColor(if (isWatching) "#00E5FF" else "#262E42")
+                        Color.parseColor(if (isWatching) "#161E33" else "#121829"),
+                        10,
+                        Color.parseColor(if (isWatching) "#38BDF8" else "#232E4A")
                     )
                     setPadding(dp(10), dp(8), dp(10), dp(8))
                     layoutParams = LinearLayout.LayoutParams(
@@ -3488,8 +3900,8 @@ class MainActivity : Activity() {
                 }
                 val thumb = ImageView(this).apply {
                     scaleType = ImageView.ScaleType.CENTER_CROP
-                    background = roundedBg(Color.parseColor("#10141E"), 4)
-                    layoutParams = LinearLayout.LayoutParams(dp(36), dp(50)).apply { marginEnd = dp(10) }
+                    background = roundedBg(Color.parseColor("#0B0F19"), 5)
+                    layoutParams = LinearLayout.LayoutParams(dp(38), dp(52)).apply { marginEnd = dp(10) }
                 }
                 ImageLoader.loadInto(
                     this,
@@ -3501,7 +3913,8 @@ class MainActivity : Activity() {
                     fallbackUrl = item.release.posterUrl,
                     title = item.release.displayTitle(),
                     englishTitle = item.release.englishTitle,
-                    year = item.release.year
+                    year = item.release.year,
+                    executor = ImageLoader.calendarPool
                 )
                 val col = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
@@ -3946,16 +4359,35 @@ class MainActivity : Activity() {
     private fun updateCloudHeader() {
         val s = session
         if (s != null) {
-            cloudBtn.text = "✨ ${s.email}"
-            cloudBtn.background = roundedBg(Color.parseColor("#142C3A"), 6, Color.parseColor("#00E5FF"))
-            cloudBtn.setTextColor(Color.parseColor("#A0F8FF"))
+            val nick = userProfile.nickname.trim().ifEmpty { s.email }
+            val badge = when (userProfile.effectiveTier()) {
+                "premium" -> " ✦"
+                "special" -> " 👑"
+                else -> ""
+            }
+            cloudBtn.text = "👤 $nick$badge"
+            cloudBtn.background = roundedBg(
+                Color.parseColor("#121829"),
+                8,
+                Color.parseColor(if (userProfile.isActive()) "#A855F7" else "#38BDF8")
+            )
+            cloudBtn.setTextColor(Color.parseColor("#E6F2FF"))
             syncNowBtn.visibility = View.VISIBLE
+            val bmp = ProfileStore.decodeAvatar(userProfile.avatarB64)
+            if (bmp != null) {
+                headerAvatarView.setImageBitmap(bmp)
+                headerAvatarView.visibility = View.VISIBLE
+            } else {
+                headerAvatarView.setImageResource(R.drawable.ic_header_logo)
+                headerAvatarView.visibility = View.VISIBLE
+            }
         } else {
             cloudBtn.text = "✨ Войти / Облако"
-            cloudBtn.background = roundedBg(Color.parseColor("#2A163E"), 6, Color.parseColor("#D500F9"))
+            cloudBtn.background = roundedBg(Color.parseColor("#1E1638"), 8, Color.parseColor("#A855F7"))
             cloudBtn.setTextColor(Color.parseColor("#F5C8FF"))
             syncNowBtn.visibility = View.GONE
             cloudStatusText.visibility = View.GONE
+            headerAvatarView.visibility = View.GONE
         }
     }
 

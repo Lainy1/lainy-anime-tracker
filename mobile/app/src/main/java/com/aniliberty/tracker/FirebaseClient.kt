@@ -25,6 +25,28 @@ data class CloudSnapshot(
     val updatedAt: Long
 )
 
+data class UserProfile(
+    val nickname: String = "",
+    val avatarB64: String = "",
+    val tier: String = "free",
+    val expiresAt: Long = 0L,
+    val permanent: Boolean = false,
+    val grantedBy: String = ""
+) {
+    /** "free" | "premium" | "special" after expiry check. */
+    fun effectiveTier(now: Long = nowUnix()): String {
+        val t = tier.lowercase()
+        if (t != "premium" && t != "special") return "free"
+        return if (permanent || expiresAt > now) t else "free"
+    }
+    fun isActive(now: Long = nowUnix()) = effectiveTier(now) != "free"
+    fun daysLeft(now: Long = nowUnix()): Long = if (permanent) -1L else maxOf(0L, (expiresAt - now + 86399L) / 86400L)
+    fun tierLabel(now: Long = nowUnix()): String = when (effectiveTier(now)) {
+        "premium" -> "Premium"
+        "special" -> "Специальный"
+        else -> "Бесплатный"
+    }
+}
 sealed class ApiResult<out T> {
     data class Ok<T>(val value: T) : ApiResult<T>()
     data class Err(val message: String) : ApiResult<Nothing>()
@@ -37,7 +59,7 @@ object FirebaseClient {
     private const val KEY_ID_TOKEN = "id_token"
     private const val KEY_REFRESH_TOKEN = "refresh_token"
     private const val KEY_EXPIRES_AT = "expires_at_unix"
-    private const val USER_AGENT = "LainyAnimeTracker/1.6.3"
+    private const val USER_AGENT = "LainyAnimeTracker/1.7.0"
 
     fun loadSession(context: Context): AuthSession? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -282,13 +304,14 @@ object FirebaseClient {
             is ApiResult.Ok -> r.value
             is ApiResult.Err -> return r
         }
-        val url = "${firestoreDocUrl(active.userId)}?updateMask.fieldPaths=watched_json&updateMask.fieldPaths=updated_at"
+        val url = "${firestoreDocUrl(active.userId)}?updateMask.fieldPaths=watched_json&updateMask.fieldPaths=updated_at&updateMask.fieldPaths=email"
         val ts = if (updatedAt > 0L) updatedAt else nowUnix()
         val watchedJson = WatchedEntry.listToJsonString(entries)
         val payload = JSONObject().apply {
             put("fields", JSONObject().apply {
                 put("watched_json", JSONObject().put("stringValue", watchedJson))
                 put("updated_at", JSONObject().put("integerValue", ts.toString()))
+                put("email", JSONObject().put("stringValue", active.email.trim().lowercase()))
             })
         }.toString()
 
@@ -356,5 +379,174 @@ object FirebaseClient {
             return ApiResult.Err(translateFirebaseError(authResp.second))
         }
         return ApiResult.Ok(Unit)
+    }
+
+    // ---------------------------------------------------------------- profile / subscription (v1.7.0)
+
+    private fun docUrlFor(uid: String) =
+        "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents/users/$uid"
+
+    /** Authorized request with token refresh + one 401 retry. Returns refreshed session and (status, body). */
+    private fun authed(
+        session: AuthSession,
+        url: String,
+        method: String,
+        body: String? = null
+    ): ApiResult<Pair<AuthSession, Pair<Int, String>>> {
+        var active = when (val r = ensureFreshSession(session)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        fun headers(s: AuthSession): Map<String, String> {
+            val h = HashMap<String, String>()
+            h["Authorization"] = "Bearer ${s.idToken}"
+            if (body != null) h["Content-Type"] = "application/json"
+            return h
+        }
+        var resp = when (val r = executeHttp(url, method, headers(active), body)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first == 401) {
+            active = when (val r = refreshSession(active)) {
+                is ApiResult.Ok -> r.value
+                is ApiResult.Err -> return r
+            }
+            resp = when (val r = executeHttp(url, method, headers(active), body)) {
+                is ApiResult.Ok -> r.value
+                is ApiResult.Err -> return r
+            }
+        }
+        return ApiResult.Ok(active to resp)
+    }
+
+    private fun parseProfile(fields: JSONObject?): UserProfile {
+        fun str(k: String) = fields?.optJSONObject(k)?.optString("stringValue", "") ?: ""
+        fun long(k: String) = fields?.optJSONObject(k)?.optString("integerValue", "0")?.toLongOrNull() ?: 0L
+        fun bool(k: String) = fields?.optJSONObject(k)?.optBoolean("booleanValue", false) ?: false
+        return UserProfile(
+            nickname = str("nickname"),
+            avatarB64 = str("avatar"),
+            tier = str("subscription_tier").ifBlank { "free" },
+            expiresAt = long("subscription_expires_at"),
+            permanent = bool("subscription_permanent"),
+            grantedBy = str("granted_by")
+        )
+    }
+
+    fun fetchProfile(session: AuthSession): ApiResult<Pair<AuthSession, UserProfile>> {
+        val (s, resp) = when (val r = authed(session, docUrlFor(session.userId), "GET")) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first == 404) return ApiResult.Ok(s to UserProfile())
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return try {
+            ApiResult.Ok(s to parseProfile(JSONObject(resp.second).optJSONObject("fields")))
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка разбора профиля: ${e.message}")
+        }
+    }
+
+    /** Writes only the given own-profile fields (nickname / avatar / email) using updateMask. */
+    fun pushProfileFields(session: AuthSession, strings: Map<String, String>): ApiResult<AuthSession> {
+        val allowed = setOf("nickname", "avatar", "email")
+        val safe = strings.filterKeys { it in allowed }
+        if (safe.isEmpty()) return ApiResult.Ok(session)
+        val mask = safe.keys.joinToString("&") { "updateMask.fieldPaths=$it" }
+        val fields = JSONObject()
+        for ((k, v) in safe) fields.put(k, JSONObject().put("stringValue", v))
+        val payload = JSONObject().put("fields", fields).toString()
+        val (s, resp) = when (val r = authed(session, "${docUrlFor(session.userId)}?$mask", "PATCH", payload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return ApiResult.Ok(s)
+    }
+
+    /** Admin: find users/{uid} by `email` field via structured query. Returns uid or null. */
+    fun findUidByEmail(session: AuthSession, email: String): ApiResult<Pair<AuthSession, String?>> {
+        val url = "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents:runQuery"
+        val query = JSONObject().put(
+            "structuredQuery", JSONObject()
+                .put("from", org.json.JSONArray().put(JSONObject().put("collectionId", "users")))
+                .put(
+                    "where", JSONObject().put(
+                        "fieldFilter", JSONObject()
+                            .put("field", JSONObject().put("fieldPath", "email"))
+                            .put("op", "EQUAL")
+                            .put("value", JSONObject().put("stringValue", email.trim().lowercase()))
+                    )
+                )
+                .put("limit", 1)
+        ).toString()
+        val (s, resp) = when (val r = authed(session, url, "POST", query)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return try {
+            val arr = org.json.JSONArray(resp.second)
+            var uid: String? = null
+            for (i in 0 until arr.length()) {
+                val name = arr.optJSONObject(i)?.optJSONObject("document")?.optString("name", "")
+                if (!name.isNullOrEmpty()) { uid = name.substringAfterLast('/'); break }
+            }
+            ApiResult.Ok(s to uid)
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка разбора ответа поиска: ${e.message}")
+        }
+    }
+
+    /** Admin only: write subscription fields to another user's document. */
+    fun adminSetSubscription(
+        session: AuthSession,
+        targetUid: String,
+        tier: String,
+        expiresAt: Long,
+        permanent: Boolean
+    ): ApiResult<AuthSession> {
+        val mask = listOf("subscription_tier", "subscription_expires_at", "subscription_permanent", "granted_by")
+            .joinToString("&") { "updateMask.fieldPaths=$it" }
+        val fields = JSONObject()
+            .put("subscription_tier", JSONObject().put("stringValue", tier))
+            .put("subscription_expires_at", JSONObject().put("integerValue", expiresAt.toString()))
+            .put("subscription_permanent", JSONObject().put("booleanValue", permanent))
+            .put("granted_by", JSONObject().put("stringValue", ADMIN_EMAIL))
+        val payload = JSONObject().put("fields", fields).toString()
+        val (s, resp) = when (val r = authed(session, "${docUrlFor(targetUid)}?$mask", "PATCH", payload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return ApiResult.Ok(s)
+    }
+
+    /** POST {PAYMENT_API_URL}/create-payment -> (confirmation_url, payment_id) */
+    fun createPayment(session: AuthSession, plan: String): ApiResult<Pair<String, String>> {
+        val payload = JSONObject()
+            .put("uid", session.userId)
+            .put("email", session.email.lowercase())
+            .put("plan", plan)
+            .put("return_url", PAYMENT_RETURN_URL)
+            .toString()
+        val resp = when (
+            val r = executeHttp(
+                "${PAYMENT_API_URL.trimEnd('/')}/create-payment", "POST",
+                mapOf("Content-Type" to "application/json"), payload
+            )
+        ) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) return ApiResult.Err("Ошибка платёжного сервиса (${resp.first})")
+        return try {
+            val o = JSONObject(resp.second)
+            val url = o.getString("confirmation_url")
+            ApiResult.Ok(url to o.optString("payment_id", ""))
+        } catch (e: Exception) {
+            ApiResult.Err("Некорректный ответ платёжного сервиса: ${e.message}")
+        }
     }
 }

@@ -5,8 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
   <title>Lainy Anime Tracker — Центр просмотра и учёта аниме для Windows и Android</title>
-  <meta name="description" content="Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с приоритетным плеером Kodik и автопереключением на AniLiberty (1080p HLS), импортом со Shikimori, календарём онгоингов и облачной синхронизацией." />
+  <meta name="description" content="Кроссплатформенный центр просмотра и учёта аниме для Windows и Android: неоновый интерфейс, личный профиль, Telegram Mini App с Premium, плеер Kodik + AniLiberty (1080p HLS), календарь онгоингов и облачная синхронизация." />
   <link rel="icon" type="image/png" href="assets/icon.png" />
+  <link rel="apple-touch-icon" href="assets/icon.png" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -24,6 +25,7 @@
         <a href="#features">Возможности</a>
         <a href="#changelog">Что нового</a>
         <a href="#install">Установка</a>
+        <a href="miniapp/">Premium</a>
         <a id="nav-repo" href="https://github.com/Lainy1/lainy-anime-tracker" target="_blank" rel="noopener">GitHub</a>
       </nav>
     </div>
@@ -35,10 +37,10 @@
         <div class="hero-logo-wrap">
           <img src="assets/icon.png" alt="Логотип Lainy Anime Tracker" class="hero-logo" width="128" height="128" />
         </div>
-        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.6.3</div>
+        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.7.0</div>
         <h1>Lainy Anime Tracker</h1>
         <p class="hero-subtitle">
-          Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с единым встроенным онлайн-плеером, запоминанием таймкода и автосинхронизацией прогресса
+          Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с неоновым дизайном, личным профилем, встроенным онлайн-плеером и автосинхронизацией прогресса
         </p>
 
         <div class="download-actions">
@@ -48,7 +50,7 @@
             </svg>
             <span class="btn-text">
               <strong>Скачать для Windows (.exe)</strong>
-              <small id="win-size">Windows 10 / 11 • ~5.2 МБ</small>
+              <small id="win-size">Windows 10 / 11 • ~5.3 МБ</small>
             </span>
           </a>
 
@@ -58,7 +60,7 @@
             </svg>
             <span class="btn-text">
               <strong>Скачать для Android (.apk)</strong>
-              <small id="android-size">Android 7.0+ • ~586 КБ</small>
+              <small id="android-size">Android 7.0+ • ~650 КБ</small>
             </span>
           </a>
         </div>
@@ -71,38 +73,38 @@
         <div class="features-grid">
           <article class="card">
             <div class="card-icon cyan">▶</div>
-            <h3>Приоритетный плеер Kodik + AniLiberty (1080p HLS)</h3>
-            <p>Озвучки и субтитры Kodik запускаются первыми по <code>shikimori_id</code> (с основным доменом <code>kodik.info</code> и зеркалом <code>aniqit.com</code>), пункт <code>Kodik (Все озвучки)</code> всегда доступен в списке, а <strong>AniLiberty (1080p HLS)</strong> включается вручную или когда у тайтла нет <code>shikimori_id</code>. Запоминание озвучки, пропуск OP/ED, автопереход, горячие клавиши, PiP и трейлеры.</p>
+            <h3>Плеер Kodik + AniLiberty (1080p HLS)</h3>
+            <p>Озвучки и субтитры Kodik запускаются первыми по <code>shikimori_id</code>, пункт <code>Kodik (Все озвучки)</code> всегда доступен в списке, а <strong>AniLiberty (1080p HLS)</strong> включается вручную или при отсутствии <code>shikimori_id</code>. Skip OP/ED, автопереход, PiP и трейлеры.</p>
           </article>
 
           <article class="card">
-            <div class="card-icon purple">☁</div>
-            <h3>Умное восстановление обложек и офлайн-кэш</h3>
-            <p>Проверка HTTP 200, <code>image/*</code> и защита от заглушек <code>404 not found</code>: каскадный подбор через <code>shikimori.io</code>, preview/x96 и обложки AniLiberty, очистка битого кэша <code>covers_cache</code> при старте, стильные градиентные заглушки и синхронизация с Firestore.</p>
+            <div class="card-icon purple">👤</div>
+            <h3>Личный профиль и Telegram Mini App</h3>
+            <p>Настраивайте аватарку и никнейм с синхронизацией в Firestore, следите за таймером подписки (дни и часы) и оформляйте <strong>Premium</strong> на 1, 3, 6 или 12 месяцев (−10%) через <strong>Telegram Stars</strong> или <strong>Карту РФ / СБП</strong>.</p>
           </article>
 
           <article class="card">
-            <div class="card-icon pink">★</div>
-            <h3>Импорт со Shikimori, JSON-бэкап и списки</h3>
-            <p>Импорт всей коллекции пользователя со Shikimori по нику, полный экспорт/импорт резервных копий в <code>.json</code> и <code>.txt</code> без дубликатов, статусы, личный рейтинг 1–10 ★ и заметки.</p>
+            <div class="card-icon pink">✓</div>
+            <h3>Отметка серий из других источников</h3>
+            <p>Смотрите аниме на ТВ, другом сайте или офлайн? Быстрая кнопка отметки серий позволяет в пару кликов обновить прогресс, перевести тайтл в «Просмотрено» и синхронизировать статус между ПК и Android.</p>
           </article>
 
           <article class="card">
             <div class="card-icon cyan">📅</div>
-            <h3>Календарь онгоингов и уведомления</h3>
-            <p>Вкладка <code>📅 Календарь</code> с расписанием выхода серий по дням недели (Пн–Вс), закреплением ваших тайтлов из «Смотрю» с неоновой подсветкой и уведомлениями о новых эпизодах.</p>
+            <h3>Обновлённый календарь онгоингов</h3>
+            <p>Вкладка <code>📅 Календарь</code> с расписанием выхода серий по дням недели (Пн–Вс), исправленными обложками и карточками, закреплением ваших тайтлов из «Смотрю» и уведомлениями о новых эпизодах.</p>
           </article>
 
           <article class="card">
-            <div class="card-icon purple">🔎</div>
-            <h3>Умный подбор, привязка и хронология</h3>
-            <p>Нечёткое сравнение названий (Fuzzy Matching) вместо слепого выбора, ручная привязка по прямой ссылке или ID Shikimori, точный поиск Kodik по <code>shikimori_id</code> и лента хронологии франшиз (приквелы, сиквелы, фильмы, OVA) в карточке.</p>
+            <div class="card-icon purple">★</div>
+            <h3>Импорт со Shikimori и JSON-бэкап</h3>
+            <p>Импорт всей коллекции со Shikimori по нику, нечёткое сравнение названий, ручная привязка по ссылке, лента хронологии франшиз, экспорт/импорт в <code>.json</code> и <code>.txt</code> без дубликатов.</p>
           </article>
 
           <article class="card">
-            <div class="card-icon pink">🎲</div>
-            <h3>Фильтры, сортировка и случайный выбор</h3>
-            <p>Сортировка по дате добавления, оценке (10→1), названию (А–Я) и году, фильтр по жанрам коллекции, кнопка <code>🎲 Случайный тайтл</code> во вкладке «В планах» и личная статистика на нативном Rust и Kotlin.</p>
+            <div class="card-icon pink">⚡</div>
+            <h3>Нативная скорость и офлайн-кэш</h3>
+            <p>Написано на чистом <strong>Rust (eframe)</strong> и <strong>Kotlin</strong> без тяжёлых движков. Параллельная загрузка постеров с каскадным восстановлением, офлайн-кэш <code>covers_cache</code> и облачная синхронизация.</p>
           </article>
         </div>
       </div>
@@ -110,18 +112,18 @@
 
     <section id="changelog" class="section">
       <div class="container">
-        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.6.3</h2>
+        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.7.0</h2>
         <div class="card changelog-card">
           <div class="changelog-head">
-            <span class="changelog-tag">v1.6.3</span>
-            <span class="changelog-sub">Хотфикс: восстановлена стабильная работа встроенного плеера Kodik на Windows и Android</span>
+            <span class="changelog-tag">v1.7.0</span>
+            <span class="changelog-sub">Новый фирменный стиль, личный профиль, Telegram Mini App с автооплатой и улучшения календаря</span>
           </div>
           <ul class="changelog-list">
-            <li><strong>Убрано ложное автопереключение Kodik:</strong> удалены попытки чтения cross-origin <code>contentDocument</code> внутри iframe и жёсткий 5-секундный таймаут, из-за которых плеер ошибочно скрывался или сбрасывался на AniLiberty при инициализации.</li>
-            <li><strong>Гарантированный пункт <code>Kodik (Все озвучки)</code>:</strong> всегда остаётся в выпадающем списке озвучек для любого тайтла с <code>shikimori_id</code> (основной адрес <code>kodik.info</code> и фолбэк на <code>aniqit.com</code>), даже если список отдельных студий не вернулся.</li>
-            <li><strong>Корректный <code>Referer</code> и сохранность <code>shikimori_id</code>:</strong> в <code>WebView2</code> на Windows и <code>WebView</code> на Android передаётся <code>Referer: https://shikimori.one/</code>, а <code>shikimori_id</code> больше не затирается нулём при открытии карточки.</li>
-            <li><strong>Умное переключение на AniLiberty (1080p HLS):</strong> автоматический переход теперь срабатывает только если у тайтла отсутствует <code>shikimori_id</code>, либо при ручном выборе пользователя.</li>
-            <li><strong>Включает все улучшения v1.6.2:</strong> выровненная лента хронологии франшизы (2:3), защита кэша <code>covers_cache</code> от заглушек <code>404</code> и каскадный подбор обложек.</li>
+            <li><strong>Новый фирменный логотип-сквиркл и неоновый редизайн:</strong> обновлённая иконка в форме закруглённого квадрата, глубокий тёмно-синий фон (<code>#0B0F19</code>) и цианово-фиолетовые градиенты (<code>#38BDF8 → #A855F7</code>) в приложениях на Windows, Android и на сайте.</li>
+            <li><strong>Личный профиль с аватаркой и ником:</strong> новый экран «Профиль» с загрузкой аватара (автообрезка и синхронизация через Firestore), редактированием никнейма и отображением статуса подписки.</li>
+            <li><strong>Telegram Mini App с таймером подписки и автооплатой Premium:</strong> встроенный Mini App (<code>@lainy_pay_bot</code>) показывает остаток дней и часов подписки и позволяет мгновенно оформить Premium на <strong>1, 3, 6 или 12 месяцев со скидкой 10%</strong> через Telegram Stars или Карту РФ / СБП.</li>
+            <li><strong>Кнопка отметки серий из других источников:</strong> удобная быстрая отметка просмотренных серий без запуска встроенного плеера.</li>
+            <li><strong>Исправление обложек и карточек в календаре онгоингов:</strong> стабильная параллельная загрузка постеров, ровная сетка карточек и корректная подстановка обложек на Windows и Android.</li>
           </ul>
         </div>
       </div>
@@ -145,7 +147,7 @@
             <ol>
               <li>Скачайте файл <strong>Lainy Anime Tracker.apk</strong> на смартфон.</li>
               <li>Откройте файл из уведомлений или «Загрузок» и разрешите установку из неизвестных источников для браузера/файлового менеджера.</li>
-              <li>Подтвердите установку и войдите в облачный аккаунт, чтобы подхватить список с ПК.</li>
+              <li>Подтвердите установку и войдите в облачный аккаунт, чтобы подхватить список и профиль с ПК.</li>
             </ol>
           </div>
         </div>
@@ -157,6 +159,7 @@
     <div class="container footer-inner">
       <span>Developed by <strong>Lainy</strong> ✦</span>
       <div class="footer-links">
+        <a href="miniapp/">Telegram Mini App</a>
         <a id="footer-repo" href="https://github.com/Lainy1/lainy-anime-tracker" target="_blank" rel="noopener">Репозиторий GitHub</a>
         <a id="footer-issues" href="https://github.com/Lainy1/lainy-anime-tracker/issues" target="_blank" rel="noopener">Issues / Сообщить об ошибке</a>
       </div>

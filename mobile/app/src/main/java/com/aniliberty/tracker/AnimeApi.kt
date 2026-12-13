@@ -38,7 +38,7 @@ data class ReleaseUpdate(
 )
 
 object AnimeApi {
-    private const val USER_AGENT = "LainyAnimeTracker/1.6.3"
+    private const val USER_AGENT = "LainyAnimeTracker/1.7.0"
     private const val KODIK_BROWSER_UA =
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
     private val searchPool = Executors.newFixedThreadPool(4)
@@ -1232,8 +1232,8 @@ object AnimeApi {
             releaseType = kind,
             year = year,
             episodesTotal = episodes,
-            posterUrl = fullPath?.let { normalizeShikimoriUrlWithBase(it, activeBase) },
-            thumbUrl = thumbPath?.let { normalizeShikimoriUrlWithBase(it, activeBase) },
+            posterUrl = fullPath?.let { normalizeShikimoriUrlWithBase(it, activeBase.ifBlank { SHIKIMORI_BASE_URL }) },
+            thumbUrl = thumbPath?.let { normalizeShikimoriUrlWithBase(it, activeBase.ifBlank { SHIKIMORI_BASE_URL }) },
             shikimoriId = id.takeIf { it > 0L }
         )
     }

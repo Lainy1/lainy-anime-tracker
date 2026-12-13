@@ -523,6 +523,14 @@ fn merge_watched_entry(target: &mut WatchedEntry, dup: WatchedEntry) {
         .known_released_episodes
         .max(dup.known_released_episodes);
     target.has_new_episode = target.has_new_episode || dup.has_new_episode;
+    if !dup.watched_episodes.is_empty() {
+        for ep in dup.watched_episodes {
+            if ep > 0 && !target.watched_episodes.contains(&ep) {
+                target.watched_episodes.push(ep);
+            }
+        }
+        target.watched_episodes.sort_unstable();
+    }
 }
 
 pub fn sanitize_and_dedup_watched(entries: Vec<WatchedEntry>) -> Vec<WatchedEntry> {

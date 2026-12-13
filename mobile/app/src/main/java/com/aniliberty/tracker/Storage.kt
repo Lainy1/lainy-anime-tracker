@@ -105,7 +105,8 @@ object Storage {
             preferredDub = nextDub,
             totalEpisodes = maxOf(target.totalEpisodes, dup.totalEpisodes),
             knownReleasedEpisodes = maxOf(target.knownReleasedEpisodes, dup.knownReleasedEpisodes),
-            hasNewEpisode = target.hasNewEpisode || dup.hasNewEpisode
+            hasNewEpisode = target.hasNewEpisode || dup.hasNewEpisode,
+            watchedEpisodes = (target.watchedEpisodes + dup.watchedEpisodes).distinct().sorted()
         )
     }
 
