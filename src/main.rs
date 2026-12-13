@@ -30,8 +30,8 @@ use models::{
     RelatedAnime, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const APP_VERSION: &str = "v1.6.1";
-const APP_VERSION_NUM: &str = "1.6.1";
+const APP_VERSION: &str = "v1.6.2";
+const APP_VERSION_NUM: &str = "1.6.2";
 const GITHUB_OWNER: &str = "Lainy1";
 const GITHUB_REPO: &str = "lainy-anime-tracker";
 
@@ -3781,7 +3781,8 @@ impl AniLibertyApp {
                                             .id_salt(("related_scroll", sid))
                                             .auto_shrink([false, true])
                                             .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
+                                                ui.horizontal_top(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 8.0;
                                                     for item in &items {
                                                         let lib_status = self
                                                             .find_watched_index(&item.release)
@@ -3795,136 +3796,141 @@ impl AniLibertyApp {
                                                         } else {
                                                             Color32::from_rgb(48, 58, 84)
                                                         };
-                                                        let card_resp = egui::Frame::none()
-                                                            .fill(Color32::from_rgb(20, 25, 38))
-                                                            .stroke(Stroke::new(1.0, border_col))
-                                                            .rounding(Rounding::same(8.0))
-                                                            .inner_margin(egui::Margin::same(6.0))
-                                                            .show(ui, |ui| {
-                                                                ui.set_width(178.0);
-                                                                ui.horizontal(|ui| {
-                                                                    let t_sz =
-                                                                        Vec2::new(34.0, 48.0);
-                                                                    let t_key = item
-                                                                        .release
-                                                                        .poster_thumb_url()
-                                                                        .unwrap_or_else(|| {
-                                                                            format!(
-                                                                                "fallback:{}",
-                                                                                item.release
-                                                                                    .display_title()
-                                                                            )
-                                                                        });
-                                                                    match self.get_or_load_poster(
-                                                                        ctx,
-                                                                        &t_key,
-                                                                        item.release
-                                                                            .effective_shikimori_id(
+                                                        let mut sub = Vec::new();
+                                                        if let Some(y) = item.release.year {
+                                                            sub.push(y.to_string());
+                                                        }
+                                                        if let Some(st) = lib_status.as_deref() {
+                                                            sub.push(status_label(st).to_string());
+                                                        }
+                                                        let hover_tip = format!(
+                                                            "{}\n{}",
+                                                            item.relation_label,
+                                                            item.release.display_title()
+                                                        );
+                                                        let card_resp = ui
+                                                            .allocate_ui_with_layout(
+                                                                egui::vec2(220.0, 74.0),
+                                                                egui::Layout::left_to_right(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    egui::Frame::none()
+                                                                        .fill(Color32::from_rgb(
+                                                                            20, 25, 38,
+                                                                        ))
+                                                                        .stroke(Stroke::new(
+                                                                            1.0_f32, border_col,
+                                                                        ))
+                                                                        .rounding(Rounding::same(
+                                                                            8.0,
+                                                                        ))
+                                                                        .inner_margin(
+                                                                            egui::Margin::symmetric(
+                                                                                8.0, 6.0,
                                                                             ),
-                                                                        true,
-                                                                        Some(
-                                                                            item.release
-                                                                                .display_title(),
-                                                                        ),
-                                                                        item.release
-                                                                            .name
-                                                                            .english
-                                                                            .as_deref(),
-                                                                        item.release.year,
-                                                                        item.release
-                                                                            .poster_fallback_url()
-                                                                            .as_deref(),
-                                                                    ) {
-                                                                        ImageState::Loaded(tex) => {
-                                                                            ui.add(
-                                                                                egui::Image::new(
-                                                                                    tex,
-                                                                                )
-                                                                                .fit_to_exact_size(
-                                                                                    t_sz,
-                                                                                )
-                                                                                .rounding(
-                                                                                    Rounding::same(
-                                                                                        4.0,
-                                                                                    ),
+                                                                        )
+                                                                        .show(ui, |ui| {
+                                                                            ui.set_min_size(
+                                                                                Vec2::new(
+                                                                                    204.0, 62.0,
                                                                                 ),
                                                                             );
-                                                                        }
-                                                                        _ => {
-                                                                            render_poster_placeholder(
-                                                                                ui,
-                                                                                t_sz,
-                                                                                item.release
-                                                                                    .display_title(),
-                                                                                4.0,
-                                                                            );
-                                                                        }
-                                                                    }
-                                                                    ui.vertical(|ui| {
-                                                                        ui.label(
-                                                                            RichText::new(
-                                                                                &item.relation_label,
-                                                                            )
-                                                                            .size(10.5)
-                                                                            .strong()
-                                                                            .color(
-                                                                                Color32::from_rgb(
-                                                                                    213, 128, 255,
-                                                                                ),
-                                                                            ),
-                                                                        );
-                                                                        ui.add(
-                                                                            egui::Label::new(
-                                                                                RichText::new(
-                                                                                    item.release
-                                                                                        .display_title(
-                                                                                        ),
-                                                                                )
-                                                                                .size(12.0)
-                                                                                .color(
-                                                                                    Color32::from_rgb(
-                                                                                        234, 240,
-                                                                                        250,
-                                                                                    ),
-                                                                                ),
-                                                                            )
-                                                                            .truncate(),
-                                                                        );
-                                                                        let mut sub = Vec::new();
-                                                                        if let Some(y) =
-                                                                            item.release.year
-                                                                        {
-                                                                            sub.push(y.to_string());
-                                                                        }
-                                                                        if let Some(st) =
-                                                                            lib_status.as_deref()
-                                                                        {
-                                                                            sub.push(
-                                                                                status_label(st)
-                                                                                    .to_string(),
-                                                                            );
-                                                                        }
-                                                                        if !sub.is_empty() {
-                                                                            ui.label(
-                                                                                RichText::new(
-                                                                                    sub.join(" • "),
-                                                                                )
-                                                                                .size(10.5)
-                                                                                .color(
-                                                                                    Color32::from_rgb(
-                                                                                        0, 229, 255,
-                                                                                    ),
+                                                                            ui.set_max_size(
+                                                                                Vec2::new(
+                                                                                    204.0, 62.0,
                                                                                 ),
                                                                             );
-                                                                        }
-                                                                    });
-                                                                });
-                                                            })
-                                                            .response
+                                                                            ui.horizontal_centered(|ui| {
+                                                                                let t_sz = Vec2::new(42.0, 60.0);
+                                                                                let t_key = item
+                                                                                    .release
+                                                                                    .poster_thumb_url()
+                                                                                    .unwrap_or_else(|| {
+                                                                                        format!(
+                                                                                            "fallback:{}",
+                                                                                            item.release.display_title()
+                                                                                        )
+                                                                                    });
+                                                                                match self.get_or_load_poster(
+                                                                                    ctx,
+                                                                                    &t_key,
+                                                                                    item.release.effective_shikimori_id(),
+                                                                                    true,
+                                                                                    Some(item.release.display_title()),
+                                                                                    item.release.name.english.as_deref(),
+                                                                                    item.release.year,
+                                                                                    item.release.poster_fallback_url().as_deref(),
+                                                                                ) {
+                                                                                    ImageState::Loaded(tex) => {
+                                                                                        let uv = center_crop_uv(
+                                                                                            tex.size_vec2(),
+                                                                                            t_sz,
+                                                                                        );
+                                                                                        ui.add(
+                                                                                            egui::Image::new(tex)
+                                                                                                .uv(uv)
+                                                                                                .maintain_aspect_ratio(false)
+                                                                                                .fit_to_exact_size(t_sz)
+                                                                                                .rounding(Rounding::same(4.0)),
+                                                                                        );
+                                                                                    }
+                                                                                    _ => {
+                                                                                        render_poster_placeholder(
+                                                                                            ui,
+                                                                                            t_sz,
+                                                                                            item.release.display_title(),
+                                                                                            4.0,
+                                                                                        );
+                                                                                    }
+                                                                                }
+                                                                                ui.add_space(6.0);
+                                                                                let text_w = 148.0;
+                                                                                ui.allocate_ui_with_layout(
+                                                                                    Vec2::new(text_w, 60.0),
+                                                                                    egui::Layout::top_down(egui::Align::Min),
+                                                                                    |ui| {
+                                                                                        ui.set_max_width(text_w);
+                                                                                        ui.add(
+                                                                                            egui::Label::new(
+                                                                                                RichText::new(&item.relation_label)
+                                                                                                    .size(10.5)
+                                                                                                    .strong()
+                                                                                                    .color(Color32::from_rgb(213, 128, 255)),
+                                                                                            )
+                                                                                            .truncate(),
+                                                                                        );
+                                                                                        ui.add(
+                                                                                            egui::Label::new(
+                                                                                                RichText::new(item.release.display_title())
+                                                                                                    .size(12.0)
+                                                                                                    .color(Color32::from_rgb(234, 240, 250)),
+                                                                                            )
+                                                                                            .truncate(),
+                                                                                        );
+                                                                                        if !sub.is_empty() {
+                                                                                            ui.add(
+                                                                                                egui::Label::new(
+                                                                                                    RichText::new(sub.join(" • "))
+                                                                                                        .size(10.5)
+                                                                                                        .color(Color32::from_rgb(0, 229, 255)),
+                                                                                                )
+                                                                                                .truncate(),
+                                                                                            );
+                                                                                        }
+                                                                                    },
+                                                                                );
+                                                                            });
+                                                                        })
+                                                                        .response
+                                                                },
+                                                            )
+                                                            .inner
                                                             .interact(egui::Sense::click())
                                                             .on_hover_cursor(
                                                                 egui::CursorIcon::PointingHand,
-                                                            );
+                                                            )
+                                                            .on_hover_text(hover_tip);
                                                         if card_resp.clicked() {
                                                             open_rel = Some(item.release.clone());
                                                         }
@@ -6271,6 +6277,25 @@ fn delete_button(ui: &mut egui::Ui) -> egui::Response {
         .rounding(Rounding::same(5.0)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn center_crop_uv(tex_size: Vec2, target_size: Vec2) -> egui::Rect {
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || target_size.x <= 0.0 || target_size.y <= 0.0 {
+        return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    }
+    let src_aspect = tex_size.x / tex_size.y;
+    let dst_aspect = target_size.x / target_size.y;
+    if src_aspect > dst_aspect {
+        let keep_u = (dst_aspect / src_aspect).clamp(0.05, 1.0);
+        let pad = (1.0 - keep_u) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(pad, 0.0), egui::pos2(1.0 - pad, 1.0))
+    } else if src_aspect < dst_aspect {
+        let keep_v = (src_aspect / dst_aspect).clamp(0.05, 1.0);
+        let pad = (1.0 - keep_v) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(0.0, pad), egui::pos2(1.0, 1.0 - pad))
+    } else {
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+    }
 }
 
 fn render_poster_placeholder(ui: &mut egui::Ui, size: Vec2, title: &str, rounding: f32) {

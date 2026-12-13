@@ -35,7 +35,7 @@
         <div class="hero-logo-wrap">
           <img src="assets/icon.png" alt="Логотип Lainy Anime Tracker" class="hero-logo" width="128" height="128" />
         </div>
-        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.6.1</div>
+        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.6.2</div>
         <h1>Lainy Anime Tracker</h1>
         <p class="hero-subtitle">
           Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с единым встроенным онлайн-плеером, запоминанием таймкода и автосинхронизацией прогресса
@@ -110,17 +110,17 @@
 
     <section id="changelog" class="section">
       <div class="container">
-        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.6.1</h2>
+        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.6.2</h2>
         <div class="card changelog-card">
           <div class="changelog-head">
-            <span class="changelog-tag">v1.6.1</span>
-            <span class="changelog-sub">Умное восстановление обложек без заглушек 404 и автопереключение Kodik при «Плеер не найден»</span>
+            <span class="changelog-tag">v1.6.2</span>
+            <span class="changelog-sub">Исправление вёрстки ленты хронологии франшизы, пропорций постеров и обрезки текста</span>
           </div>
           <ul class="changelog-list">
-            <li><strong>Защита от заглушек 404 и каскадное восстановление обложек:</strong> перед сохранением в <code>covers_cache</code> проверяются статус <code>200</code>, заголовок <code>image/*</code> и пиксельная сигнатура заглушки <code>missing_original</code> / <code>404</code>. При ошибке автоматически проверяются зеркало <code>shikimori.io</code>, версии <code>preview</code> / <code>x96</code> и постер из AniLiberty, иначе рисуется стильная градиентная карточка с первой буквой названия.</li>
-            <li><strong>Автоочистка старого <code>404</code>-кэша при запуске:</strong> повреждённые или заглушечные файлы в <code>covers_cache</code> автоматически удаляются при старте, чтобы приложение заново скачало нормальные постеры.</li>
-            <li><strong>Автопереключение на AniLiberty при «Плеер не найден»:</strong> предварительная проверка наличия озвучек Kodik по <code>shikimori_id</code>, детектор текста <em>«Плеер не найден»</em> / <em>«Видео запрещено»</em> и 5-секундный таймер мгновенно включают <strong>AniLiberty (1080p HLS)</strong> с плашкой <em>«Kodik недоступен для этого тайтла — включён AniLiberty (1080p)»</em>.</li>
-            <li><strong>Индикатор загрузки озвучек:</strong> во время фонового поиска переводов Kodik в выпадающем списке отображается пункт <code>⏳ Поиск озвучек Kodik...</code>.</li>
+            <li><strong>Единая горизонтальная линия карточек (без «лесенки»):</strong> в блоке <code>🔗 Хронология и связанные релизы</code> каждая карточка теперь оборачивается в контейнер фиксированного размера, выровненный строго по одной вертикальной оси на Windows и Android.</li>
+            <li><strong>Единые вертикальные пропорции миниатюр (2:3):</strong> обложки в ленте хронологии зафиксированы с обрезкой по центру (<code>42×60</code> на ПК и <code>40×60</code> с <code>centerCrop</code> на Android), чтобы широкие баннеры OVA и спешлов не сплющивались.</li>
+            <li><strong>Аккуратная обрезка длинных подписей:</strong> названия тайтлов, типы связей (например, <em>«Альтернативная...»</em>) и подписи статуса аккуратно обрезаются с многоточием (<code>...</code>) внутри карточки.</li>
+            <li><strong>Включает все улучшения v1.6.1:</strong> защита кэша <code>covers_cache</code> от заглушек <code>404</code> с каскадным фолбэком обложек и автопереключение на AniLiberty (1080p HLS), когда Kodik возвращает «Плеер не найден».</li>
           </ul>
         </div>
       </div>
