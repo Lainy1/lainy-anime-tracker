@@ -22,7 +22,7 @@ import java.util.concurrent.Executors
 import kotlin.math.abs
 
 object ImageLoader {
-    private const val USER_AGENT = "LainyAnimeTracker/1.6.2"
+    private const val USER_AGENT = "LainyAnimeTracker/1.6.3"
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pool = Executors.newFixedThreadPool(3)
 

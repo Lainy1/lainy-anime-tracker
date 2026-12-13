@@ -1612,7 +1612,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "lainy-anime-tracker"
-version = "1.6.2"
+version = "1.6.3"
 dependencies = [
  "eframe",
  "image",
@@ -1620,6 +1620,8 @@ dependencies = [
  "serde",
  "serde_json",
  "ureq",
+ "webview2-com",
+ "windows-core",
  "winresource",
  "wry",
 ]

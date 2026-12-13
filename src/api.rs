@@ -14,7 +14,7 @@ use crate::models::{
     SHIKIMORI_FALLBACK_URL, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.6.2";
+const USER_AGENT: &str = "LainyAnimeTracker/1.6.3";
 const KODIK_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone)]
@@ -1334,6 +1334,21 @@ fn fetch_kodik_html(agent: &ureq::Agent, url: &str) -> Result<(String, String), 
     Ok((final_url, body))
 }
 
+pub fn default_kodik_catalog(shikimori_id: u64) -> KodikCatalog {
+    let url = format!("https://kodik.info/find-player?shikimoriID={shikimori_id}");
+    KodikCatalog {
+        browser_url: url.clone(),
+        translations: vec![KodikTranslation {
+            title: "Kodik (Все озвучки)".to_string(),
+            embed_url: url,
+            episodes_count: 0,
+            is_subtitles: false,
+            is_movie: false,
+            is_fallback_find_player: true,
+        }],
+    }
+}
+
 pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
     if shikimori_id == 0 {
         return Err("Отсутствует Shikimori ID для поиска Kodik".to_string());
@@ -1432,7 +1447,7 @@ pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
         }
     }
 
-    fallback_catalog.ok_or_else(|| "Тайтл не найден в базе Kodik".to_string())
+    Ok(fallback_catalog.unwrap_or_else(|| default_kodik_catalog(shikimori_id)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2540,5 +2555,21 @@ mod tests {
         assert_eq!(ep.opening.as_ref().and_then(|o| o.start), Some(45.0));
         assert_eq!(ep.opening.as_ref().and_then(|o| o.stop), Some(135.0));
         assert_eq!(ep.ending.as_ref().and_then(|e| e.start), Some(1320.0));
+    }
+
+    #[test]
+    fn builds_default_kodik_catalog_fallback() {
+        let cat = super::default_kodik_catalog(51716);
+        assert_eq!(
+            cat.browser_url,
+            "https://kodik.info/find-player?shikimoriID=51716"
+        );
+        assert_eq!(cat.translations.len(), 1);
+        assert_eq!(cat.translations[0].title, "Kodik (Все озвучки)");
+        assert_eq!(
+            cat.translations[0].embed_url,
+            "https://kodik.info/find-player?shikimoriID=51716"
+        );
+        assert!(cat.translations[0].is_fallback_find_player);
     }
 }
