@@ -38,7 +38,7 @@ data class ReleaseUpdate(
 )
 
 object AnimeApi {
-    private const val USER_AGENT = "LainyAnimeTracker/1.6.2"
+    private const val USER_AGENT = "LainyAnimeTracker/1.6.3"
     private const val KODIK_BROWSER_UA =
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
     private val searchPool = Executors.newFixedThreadPool(4)
@@ -993,25 +993,18 @@ object AnimeApi {
                 )
             }
         }
-        return if (fallbackCatalog != null) {
-            ApiResult.Ok(fallbackCatalog)
-        } else {
-            ApiResult.Err("Тайтл не найден в базе Kodik")
-        }
-    }
-
-    fun checkKodikUrlAccessible(urlStr: String): Pair<Boolean, String?> {
-        val fetched = fetchKodikHtml(urlStr) ?: return false to "network"
-        val (_, html) = fetched
-        if (isKodikBlockedHtml(html)) return false to "not_found"
-        if (hasKodikPlayerContent(html)) return true to null
-        val innerSrc = extractFirstIframeSrc(html) ?: return false to "not_found"
-        val (_, innerHtml) = fetchKodikHtml(innerSrc) ?: return false to "network"
-        return if (!isKodikBlockedHtml(innerHtml) && hasKodikPlayerContent(innerHtml)) {
-            true to null
-        } else {
-            false to "not_found"
-        }
+        return ApiResult.Ok(
+            fallbackCatalog ?: KodikCatalog(
+                browserUrl = "https://kodik.info/find-player?shikimoriID=$shikimoriId",
+                translations = listOf(
+                    KodikTranslation(
+                        title = "Kodik (Все озвучки)",
+                        embedUrl = "https://kodik.info/find-player?shikimoriID=$shikimoriId",
+                        isFallbackFindPlayer = true
+                    )
+                )
+            )
+        )
     }
 
     fun fetchAniLibertyEpisodes(

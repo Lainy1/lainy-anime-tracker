@@ -35,7 +35,7 @@
         <div class="hero-logo-wrap">
           <img src="assets/icon.png" alt="Логотип Lainy Anime Tracker" class="hero-logo" width="128" height="128" />
         </div>
-        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.6.2</div>
+        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.6.3</div>
         <h1>Lainy Anime Tracker</h1>
         <p class="hero-subtitle">
           Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с единым встроенным онлайн-плеером, запоминанием таймкода и автосинхронизацией прогресса
@@ -71,8 +71,8 @@
         <div class="features-grid">
           <article class="card">
             <div class="card-icon cyan">▶</div>
-            <h3>Приоритетный плеер Kodik + автофолбэк</h3>
-            <p>Озвучки и субтитры Kodik запускаются первыми по умолчанию с предварительной проверкой и автоматическим переключением на AniLiberty (1080p HLS) при отсутствии тайтла в базе, экране «Плеер не найден», таймауте &gt;5 сек или блокировках. Запоминание озвучки, пропуск OP/ED, автопереход, горячие клавиши, PiP и трейлеры.</p>
+            <h3>Приоритетный плеер Kodik + AniLiberty (1080p HLS)</h3>
+            <p>Озвучки и субтитры Kodik запускаются первыми по <code>shikimori_id</code> (с основным доменом <code>kodik.info</code> и зеркалом <code>aniqit.com</code>), пункт <code>Kodik (Все озвучки)</code> всегда доступен в списке, а <strong>AniLiberty (1080p HLS)</strong> включается вручную или когда у тайтла нет <code>shikimori_id</code>. Запоминание озвучки, пропуск OP/ED, автопереход, горячие клавиши, PiP и трейлеры.</p>
           </article>
 
           <article class="card">
@@ -110,17 +110,18 @@
 
     <section id="changelog" class="section">
       <div class="container">
-        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.6.2</h2>
+        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.6.3</h2>
         <div class="card changelog-card">
           <div class="changelog-head">
-            <span class="changelog-tag">v1.6.2</span>
-            <span class="changelog-sub">Исправление вёрстки ленты хронологии франшизы, пропорций постеров и обрезки текста</span>
+            <span class="changelog-tag">v1.6.3</span>
+            <span class="changelog-sub">Хотфикс: восстановлена стабильная работа встроенного плеера Kodik на Windows и Android</span>
           </div>
           <ul class="changelog-list">
-            <li><strong>Единая горизонтальная линия карточек (без «лесенки»):</strong> в блоке <code>🔗 Хронология и связанные релизы</code> каждая карточка теперь оборачивается в контейнер фиксированного размера, выровненный строго по одной вертикальной оси на Windows и Android.</li>
-            <li><strong>Единые вертикальные пропорции миниатюр (2:3):</strong> обложки в ленте хронологии зафиксированы с обрезкой по центру (<code>42×60</code> на ПК и <code>40×60</code> с <code>centerCrop</code> на Android), чтобы широкие баннеры OVA и спешлов не сплющивались.</li>
-            <li><strong>Аккуратная обрезка длинных подписей:</strong> названия тайтлов, типы связей (например, <em>«Альтернативная...»</em>) и подписи статуса аккуратно обрезаются с многоточием (<code>...</code>) внутри карточки.</li>
-            <li><strong>Включает все улучшения v1.6.1:</strong> защита кэша <code>covers_cache</code> от заглушек <code>404</code> с каскадным фолбэком обложек и автопереключение на AniLiberty (1080p HLS), когда Kodik возвращает «Плеер не найден».</li>
+            <li><strong>Убрано ложное автопереключение Kodik:</strong> удалены попытки чтения cross-origin <code>contentDocument</code> внутри iframe и жёсткий 5-секундный таймаут, из-за которых плеер ошибочно скрывался или сбрасывался на AniLiberty при инициализации.</li>
+            <li><strong>Гарантированный пункт <code>Kodik (Все озвучки)</code>:</strong> всегда остаётся в выпадающем списке озвучек для любого тайтла с <code>shikimori_id</code> (основной адрес <code>kodik.info</code> и фолбэк на <code>aniqit.com</code>), даже если список отдельных студий не вернулся.</li>
+            <li><strong>Корректный <code>Referer</code> и сохранность <code>shikimori_id</code>:</strong> в <code>WebView2</code> на Windows и <code>WebView</code> на Android передаётся <code>Referer: https://shikimori.one/</code>, а <code>shikimori_id</code> больше не затирается нулём при открытии карточки.</li>
+            <li><strong>Умное переключение на AniLiberty (1080p HLS):</strong> автоматический переход теперь срабатывает только если у тайтла отсутствует <code>shikimori_id</code>, либо при ручном выборе пользователя.</li>
+            <li><strong>Включает все улучшения v1.6.2:</strong> выровненная лента хронологии франшизы (2:3), защита кэша <code>covers_cache</code> от заглушек <code>404</code> и каскадный подбор обложек.</li>
           </ul>
         </div>
       </div>
