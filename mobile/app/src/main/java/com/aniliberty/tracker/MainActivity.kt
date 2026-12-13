@@ -25,6 +25,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -178,8 +179,8 @@ class MainActivity : Activity() {
         private const val REQ_IMPORT_TXT = 1002
         private const val REQ_EXPORT_JSON = 1003
         private const val REQ_IMPORT_JSON = 1004
-        private const val APP_VERSION = "v1.6.1"
-        private const val APP_VERSION_NUM = "1.6.1"
+        private const val APP_VERSION = "v1.6.2"
+        private const val APP_VERSION_NUM = "1.6.2"
         private const val GITHUB_OWNER = "Lainy1"
         private const val GITHUB_REPO = "lainy-anime-tracker"
         private const val AUTO_SYNC_INTERVAL_MS = 300_000L
@@ -1455,15 +1456,18 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
                 background = roundedBg(Color.parseColor("#141926"), 8, Color.parseColor(borderHex))
                 setPadding(dp(8), dp(7), dp(10), dp(7))
-                layoutParams = LinearLayout.LayoutParams(dp(196), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(220), dp(76)).apply {
                     marginEnd = dp(8)
+                    gravity = Gravity.CENTER_VERTICAL
                 }
                 setOnClickListener { openDetail(item.release) }
             }
             val thumb = ImageView(this).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 background = roundedBg(Color.parseColor("#10141E"), 4)
-                layoutParams = LinearLayout.LayoutParams(dp(36), dp(50)).apply { marginEnd = dp(8) }
+                clipToOutline = true
+                outlineProvider = ViewOutlineProvider.BACKGROUND
+                layoutParams = LinearLayout.LayoutParams(dp(40), dp(60)).apply { marginEnd = dp(8) }
             }
             ImageLoader.loadInto(
                 this,
@@ -1477,8 +1481,13 @@ class MainActivity : Activity() {
                 englishTitle = item.release.englishTitle,
                 year = item.release.year
             )
+            val subParts = listOfNotNull(
+                item.release.year?.toString(),
+                libStatus?.let { statusLabel(it) }
+            )
             val col = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             col.addView(TextView(this).apply {
@@ -1486,23 +1495,23 @@ class MainActivity : Activity() {
                 textSize = 10.5f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.parseColor("#D580FF"))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             })
             col.addView(TextView(this).apply {
                 text = item.release.displayTitle()
                 textSize = 12f
                 setTextColor(Color.parseColor("#EAF0FA"))
-                maxLines = 2
+                maxLines = if (subParts.isEmpty()) 2 else 1
                 ellipsize = TextUtils.TruncateAt.END
             })
-            val subParts = listOfNotNull(
-                item.release.year?.toString(),
-                libStatus?.let { statusLabel(it) }
-            )
             if (subParts.isNotEmpty()) {
                 col.addView(TextView(this).apply {
                     text = subParts.joinToString(" • ")
                     textSize = 10.5f
                     setTextColor(Color.parseColor("#00E5FF"))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
                 })
             }
             card.addView(thumb)

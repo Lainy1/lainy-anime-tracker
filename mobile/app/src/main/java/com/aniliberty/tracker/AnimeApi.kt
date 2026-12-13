@@ -38,7 +38,7 @@ data class ReleaseUpdate(
 )
 
 object AnimeApi {
-    private const val USER_AGENT = "LainyAnimeTracker/1.6.1"
+    private const val USER_AGENT = "LainyAnimeTracker/1.6.2"
     private const val KODIK_BROWSER_UA =
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
     private val searchPool = Executors.newFixedThreadPool(4)
