@@ -22,7 +22,7 @@ import java.util.concurrent.Executors
 import kotlin.math.abs
 
 object ImageLoader {
-    private const val USER_AGENT = "LainyAnimeTracker/1.7.13"
+    private const val USER_AGENT = "LainyAnimeTracker/1.8.0"
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pool = Executors.newFixedThreadPool(3)
     // Dedicated download queue (4 workers) for calendar posters

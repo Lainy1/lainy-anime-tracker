@@ -30,8 +30,8 @@ use models::{
     RelatedAnime, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const APP_VERSION: &str = "v1.7.13";
-const APP_VERSION_NUM: &str = "1.7.13";
+const APP_VERSION: &str = "v1.8.0";
+const APP_VERSION_NUM: &str = "1.8.0";
 const GITHUB_OWNER: &str = "Lainy1";
 const GITHUB_REPO: &str = "lainy-anime-tracker";
 const TELEGRAM_BOT_USERNAME: &str = "lainy_pay_bot";
@@ -260,6 +260,13 @@ enum ProfileMsg {
     AdminResult(Result<(AuthSession, String), String>),
 }
 
+enum FriendsMsg {
+    ListLoaded(Result<(AuthSession, Vec<firebase::FriendProfile>), String>),
+    SearchLoaded(Result<(AuthSession, Vec<firebase::FriendProfile>), String>),
+    ActionDone(Result<(AuthSession, String), String>),
+    PublicStatusPushed(Result<AuthSession, String>),
+}
+
 struct AniLibertyApp {
     screen: Screen,
     home_tab: HomeTab,
@@ -400,6 +407,19 @@ struct AniLibertyApp {
     mark_range_n: u32,
     tab_anim_at: Instant,
     detail_anim_at: Instant,
+
+    // v1.8.0: Friends & live watching status
+    show_friends_window: bool,
+    friends_list: Vec<firebase::FriendProfile>,
+    friends_search_buf: String,
+    friends_search_results: Vec<firebase::FriendProfile>,
+    friends_busy: bool,
+    friends_notice: Option<(String, bool)>,
+    selected_friend_uid: Option<String>,
+    friend_avatars: HashMap<String, TextureHandle>,
+    friends_tx: Sender<FriendsMsg>,
+    friends_rx: Receiver<FriendsMsg>,
+    last_friends_refresh: Instant,
 }
 
 impl AniLibertyApp {
@@ -421,6 +441,7 @@ impl AniLibertyApp {
         let (related_tx, related_rx) = mpsc::channel();
         let (calendar_tx, calendar_rx) = mpsc::channel();
         let (profile_tx, profile_rx) = mpsc::channel();
+        let (friends_tx, friends_rx) = mpsc::channel();
         let (poster_queue_tx, poster_queue_rx) = mpsc::channel::<PosterJob>();
 
         // 4-worker bounded pool for poster downloads (prevents rate-limit bursts in Calendar/Home)
@@ -599,11 +620,24 @@ impl AniLibertyApp {
             mark_range_n: 1,
             tab_anim_at: Instant::now(),
             detail_anim_at: Instant::now(),
+            show_friends_window: false,
+            friends_list: Vec::new(),
+            friends_search_buf: String::new(),
+            friends_search_results: Vec::new(),
+            friends_busy: false,
+            friends_notice: None,
+            selected_friend_uid: None,
+            friend_avatars: HashMap::new(),
+            friends_tx,
+            friends_rx,
+            last_friends_refresh: Instant::now() - Duration::from_secs(120),
         };
 
         if app.session.is_some() && app.firebase_cfg.is_configured() {
             app.auto_sync_async(&cc.egui_ctx);
             app.refresh_profile_async(&cc.egui_ctx);
+            app.refresh_friends_async(&cc.egui_ctx);
+            app.sync_public_status_async(&cc.egui_ctx, None);
         }
         app.start_ongoing_check(&cc.egui_ctx);
 
@@ -1011,6 +1045,77 @@ impl AniLibertyApp {
                     self.admin_notice = Some((err, true));
                 }
             }
+        }
+
+        while let Ok(msg) = self.friends_rx.try_recv() {
+            match msg {
+                FriendsMsg::ListLoaded(Ok((fresh_sess, list))) => {
+                    let _ = firebase::save_session(&fresh_sess);
+                    self.session = Some(fresh_sess);
+                    for f in &list {
+                        if !f.avatar_b64.is_empty() && !self.friend_avatars.contains_key(&f.uid) {
+                            if let Some(tex) = load_avatar_texture(ctx, &f.avatar_b64) {
+                                self.friend_avatars.insert(f.uid.clone(), tex);
+                            }
+                        }
+                    }
+                    self.friends_list = list;
+                    self.friends_busy = false;
+                    self.last_friends_refresh = Instant::now();
+                }
+                FriendsMsg::ListLoaded(Err(err)) => {
+                    self.friends_busy = false;
+                    if self.show_friends_window {
+                        self.friends_notice = Some((err, true));
+                    }
+                }
+                FriendsMsg::SearchLoaded(Ok((fresh_sess, results))) => {
+                    let _ = firebase::save_session(&fresh_sess);
+                    self.session = Some(fresh_sess);
+                    for f in &results {
+                        if !f.avatar_b64.is_empty() && !self.friend_avatars.contains_key(&f.uid) {
+                            if let Some(tex) = load_avatar_texture(ctx, &f.avatar_b64) {
+                                self.friend_avatars.insert(f.uid.clone(), tex);
+                            }
+                        }
+                    }
+                    self.friends_busy = false;
+                    if results.is_empty() {
+                        self.friends_notice = Some(("Пользователи не найдены.".to_string(), false));
+                    } else {
+                        self.friends_notice = None;
+                    }
+                    self.friends_search_results = results;
+                }
+                FriendsMsg::SearchLoaded(Err(err)) => {
+                    self.friends_busy = false;
+                    self.friends_notice = Some((err, true));
+                }
+                FriendsMsg::ActionDone(Ok((fresh_sess, info))) => {
+                    let _ = firebase::save_session(&fresh_sess);
+                    self.session = Some(fresh_sess);
+                    self.friends_busy = false;
+                    self.friends_notice = Some((info, false));
+                    self.refresh_friends_async(ctx);
+                }
+                FriendsMsg::ActionDone(Err(err)) => {
+                    self.friends_busy = false;
+                    self.friends_notice = Some((err, true));
+                }
+                FriendsMsg::PublicStatusPushed(Ok(fresh_sess)) => {
+                    let _ = firebase::save_session(&fresh_sess);
+                    self.session = Some(fresh_sess);
+                }
+                FriendsMsg::PublicStatusPushed(Err(_)) => {}
+            }
+        }
+
+        if self.show_friends_window
+            && self.session.is_some()
+            && !self.friends_busy
+            && self.last_friends_refresh.elapsed() >= Duration::from_secs(45)
+        {
+            self.refresh_friends_async(ctx);
         }
 
         // Refresh subscription status on window focus regain or active payment polling
@@ -1636,7 +1741,25 @@ impl AniLibertyApp {
         }
 
         self.detail_anim_at = Instant::now();
+        let opened_ep = self.pending_resume_episode.unwrap_or(1);
+        let opened_cw = firebase::CurrentWatchingInfo {
+            title: release.display_title().to_string(),
+            episode: opened_ep,
+            episodes_total: release.episodes_total.unwrap_or(0),
+            poster_url: release
+                .poster_full_url()
+                .or_else(|| release.poster_thumb_url())
+                .unwrap_or_default(),
+            updated_at: firebase::now_unix(),
+            shikimori_id: release.effective_shikimori_id().unwrap_or(0),
+            anime_id: release.id,
+            source: match release.source {
+                AnimeSource::Shikimori => "Shikimori".to_string(),
+                AnimeSource::AniLiberty => "AniLiberty".to_string(),
+            },
+        };
         self.screen = Screen::Detail(release);
+        self.sync_public_status_async(ctx, Some(opened_cw));
     }
 
     fn close_detail(&mut self, ctx: &egui::Context) {
@@ -1781,7 +1904,26 @@ impl AniLibertyApp {
             ));
         }
 
+        let cw_info = firebase::CurrentWatchingInfo {
+            title: entry.title.clone(),
+            episode,
+            episodes_total: total,
+            poster_url: entry
+                .poster_url
+                .clone()
+                .or_else(|| entry.thumb_url.clone())
+                .unwrap_or_default(),
+            updated_at: firebase::now_unix(),
+            shikimori_id: entry.shikimori_id.unwrap_or(0),
+            anime_id: entry.id,
+            source: match entry.source {
+                AnimeSource::Shikimori => "Shikimori".to_string(),
+                AnimeSource::AniLiberty => "AniLiberty".to_string(),
+            },
+        };
+
         self.mark_dirty_and_save(ctx);
+        self.sync_public_status_async(ctx, Some(cw_info));
     }
 
     fn remove_watched_at(&mut self, ctx: &egui::Context, idx: usize) {
@@ -1914,6 +2056,7 @@ impl AniLibertyApp {
         };
         let cfg = self.firebase_cfg.clone();
         let entries = self.watched.clone();
+        let profile = self.profile.clone();
         let push_ts = self.local_updated_at.max(firebase::now_unix());
         let tx = self.firebase_tx.clone();
         let ctx_clone = ctx.clone();
@@ -1923,8 +2066,10 @@ impl AniLibertyApp {
         thread::spawn(move || {
             match firebase::push_cloud_watched(&cfg, &session, &entries, push_ts) {
                 Ok((fresh_session, ts)) => {
+                    let final_sess = firebase::push_public_status(&cfg, &fresh_session, &profile, &entries, None)
+                        .unwrap_or(fresh_session);
                     let _ = tx.send(FirebaseMsg::SyncPushSuccess {
-                        session: fresh_session,
+                        session: final_sess,
                         pushed_at: ts,
                     });
                 }
@@ -1934,6 +2079,128 @@ impl AniLibertyApp {
             }
             ctx_clone.request_repaint();
         });
+    }
+
+    fn sync_public_status_async(
+        &self,
+        ctx: &egui::Context,
+        explicit_current: Option<firebase::CurrentWatchingInfo>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !self.firebase_cfg.is_configured() {
+            return;
+        }
+        let cfg = self.firebase_cfg.clone();
+        let profile = self.profile.clone();
+        let entries = self.watched.clone();
+        let tx = self.friends_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = firebase::push_public_status(&cfg, &session, &profile, &entries, explicit_current);
+            let _ = tx.send(FriendsMsg::PublicStatusPushed(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn refresh_friends_async(&mut self, ctx: &egui::Context) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !self.firebase_cfg.is_configured() {
+            return;
+        }
+        self.friends_busy = true;
+        self.last_friends_refresh = Instant::now();
+        let cfg = self.firebase_cfg.clone();
+        let tx = self.friends_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = firebase::fetch_friends_list(&cfg, &session);
+            let _ = tx.send(FriendsMsg::ListLoaded(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn search_friends_async(&mut self, ctx: &egui::Context) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let query = self.friends_search_buf.trim().to_string();
+        if query.is_empty() {
+            self.friends_search_results.clear();
+            self.friends_notice = None;
+            return;
+        }
+        self.friends_busy = true;
+        self.friends_notice = None;
+        let cfg = self.firebase_cfg.clone();
+        let tx = self.friends_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = firebase::search_users_for_friends(&cfg, &session, &query);
+            let _ = tx.send(FriendsMsg::SearchLoaded(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn friend_action_async(&mut self, ctx: &egui::Context, target_uid: String, action: &'static str) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        self.friends_busy = true;
+        let cfg = self.firebase_cfg.clone();
+        let tx = self.friends_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = match action {
+                "send" => firebase::send_friend_request(&cfg, &session, &target_uid)
+                    .map(|s| (s, "Заявка в друзья отправлена!".to_string())),
+                "accept" => firebase::accept_friend_request(&cfg, &session, &target_uid)
+                    .map(|s| (s, "Заявка принята!".to_string())),
+                _ => firebase::remove_friend_or_request(&cfg, &session, &target_uid)
+                    .map(|s| (s, "Удалено из списка друзей.".to_string())),
+            };
+            let _ = tx.send(FriendsMsg::ActionDone(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn add_friend_anime_to_planned(&mut self, ctx: &egui::Context, item: &firebase::FriendWatchingItem) {
+        let key = storage::normalize_title_key(&item.title);
+        if self.watched.iter().any(|w| {
+            (item.shikimori_id > 0 && w.shikimori_id == Some(item.shikimori_id))
+                || storage::normalize_title_key(&w.title) == key
+        }) {
+            self.toast = Some((
+                format!("«{}» уже есть в вашем списке", item.title),
+                Instant::now() + Duration::from_secs(3),
+            ));
+            return;
+        }
+        let source = if item.source.eq_ignore_ascii_case("Shikimori") {
+            AnimeSource::Shikimori
+        } else {
+            AnimeSource::AniLiberty
+        };
+        self.watched.push(WatchedEntry {
+            id: item.anime_id,
+            source,
+            title: item.title.clone(),
+            episodes_total: (item.episodes_total > 0).then_some(item.episodes_total),
+            total_episodes: item.episodes_total,
+            poster_url: (!item.poster_url.is_empty()).then_some(item.poster_url.clone()),
+            thumb_url: (!item.poster_url.is_empty()).then_some(item.poster_url.clone()),
+            shikimori_id: (item.shikimori_id > 0).then_some(item.shikimori_id),
+            status: STATUS_PLANNED.to_string(),
+            ..Default::default()
+        });
+        self.mark_dirty_and_save(ctx);
+        self.toast = Some((
+            format!("Добавлено в «В планах»: {}", item.title),
+            Instant::now() + Duration::from_secs(3),
+        ));
     }
 
     fn start_auth(&mut self, ctx: &egui::Context, is_signup: bool) {
@@ -2422,6 +2689,51 @@ impl AniLibertyApp {
                         if self.show_profile_window {
                             self.profile_nick_buf = self.profile.nickname.clone();
                             self.refresh_profile_async(ctx);
+                        }
+                    }
+
+                    ui.add_space(5.0);
+                    let pending_in = self
+                        .friends_list
+                        .iter()
+                        .filter(|f| f.status == "pending_in")
+                        .count();
+                    let friends_lbl = if pending_in > 0 {
+                        format!("👥 Друзья ({pending_in})")
+                    } else {
+                        "👥 Друзья".to_string()
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(friends_lbl)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(if pending_in > 0 {
+                                        Color32::from_rgb(74, 222, 128)
+                                    } else {
+                                        Color32::from_rgb(215, 232, 255)
+                                    }),
+                            )
+                            .fill(Color32::from_rgb(18, 24, 41))
+                            .stroke(Stroke::new(
+                                1.0,
+                                if pending_in > 0 {
+                                    Color32::from_rgb(74, 222, 128)
+                                } else {
+                                    Color32::from_rgb(34, 211, 238)
+                                },
+                            ))
+                            .rounding(Rounding::same(8.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Друзья и статус просмотра")
+                        .clicked()
+                    {
+                        self.show_friends_window = !self.show_friends_window;
+                        if self.show_friends_window {
+                            self.selected_friend_uid = None;
+                            self.refresh_friends_async(ctx);
                         }
                     }
                 } else if ui
@@ -5403,6 +5715,723 @@ impl AniLibertyApp {
         }
     }
 
+    fn render_friends_modal(&mut self, ctx: &egui::Context) {
+        let (alpha, dy) = modal_anim(ctx, "modal_friends", self.show_friends_window);
+        if !self.show_friends_window {
+            return;
+        }
+        if self.session.is_none() {
+            self.show_friends_window = false;
+            self.show_auth_window = true;
+            return;
+        }
+
+        let mut open = self.show_friends_window;
+        let mut do_search = false;
+        let mut do_refresh = false;
+        let mut action_send: Option<String> = None;
+        let mut action_accept: Option<String> = None;
+        let mut action_remove: Option<String> = None;
+        let mut open_friend_list: Option<String> = None;
+        let mut close_friend_list = false;
+        let mut add_planned_item: Option<firebase::FriendWatchingItem> = None;
+
+        let win_w = (ctx.screen_rect().width() - 32.0).clamp(380.0, 560.0);
+        let friends_snapshot = self.friends_list.clone();
+        let search_snapshot = self.friends_search_results.clone();
+        let selected_uid = self.selected_friend_uid.clone();
+
+        egui::Window::new("👥 Друзья и активность")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .min_width(win_w)
+            .max_width(win_w)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, dy])
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(scale_alpha(Color32::from_rgb(15, 20, 34), alpha))
+                    .stroke(Stroke::new(1.2, scale_alpha(Color32::from_rgb(34, 211, 238), alpha)))
+                    .rounding(Rounding::same(14.0))
+                    .inner_margin(egui::Margin::same(14.0)),
+            )
+            .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                let content_w = ui.available_width().max(320.0);
+
+                // If viewing a specific friend's watching list
+                if let Some(fuid) = &selected_uid {
+                    if let Some(friend) = friends_snapshot.iter().find(|f| &f.uid == fuid) {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("← К друзьям")
+                                            .size(12.5)
+                                            .color(Color32::from_rgb(215, 226, 244)),
+                                    )
+                                    .fill(Color32::from_rgb(20, 26, 43))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(38, 50, 80)))
+                                    .rounding(Rounding::same(999.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                close_friend_list = true;
+                            }
+                            ui.add_space(6.0);
+                            let crown = if friend.is_premium { " 👑" } else { "" };
+                            ui.label(
+                                RichText::new(format!("Список «Смотрю»: {}{}", friend.display_name(), crown))
+                                    .size(14.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(240, 246, 255)),
+                            );
+                        });
+                        ui.add_space(10.0);
+
+                        egui::ScrollArea::vertical()
+                            .max_height((ctx.screen_rect().height() - 160.0).clamp(300.0, 500.0))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if friend.watching_list.is_empty() {
+                                    ui.label(
+                                        RichText::new("У друга пока нет тайтлов во вкладке «Смотрю».")
+                                            .size(13.0)
+                                            .color(Color32::from_rgb(148, 163, 184)),
+                                    );
+                                } else {
+                                    for item in &friend.watching_list {
+                                        egui::Frame::none()
+                                            .fill(Color32::from_rgb(20, 26, 43))
+                                            .stroke(Stroke::new(1.0, Color32::from_rgb(38, 50, 80)))
+                                            .rounding(Rounding::same(12.0))
+                                            .inner_margin(egui::Margin::same(10.0))
+                                            .show(ui, |ui| {
+                                                ui.set_width((content_w - 24.0).max(260.0));
+                                                ui.horizontal(|ui| {
+                                                    let psize = Vec2::new(42.0, 60.0);
+                                                    if !item.poster_url.is_empty() {
+                                                        let sh = (item.shikimori_id > 0).then_some(item.shikimori_id);
+                                                        match self.get_or_load_poster(
+                                                            ctx,
+                                                            &item.poster_url,
+                                                            sh,
+                                                            true,
+                                                            Some(&item.title),
+                                                            None,
+                                                            None,
+                                                            None,
+                                                        ) {
+                                                            ImageState::Loaded(tex) => {
+                                                                ui.add(
+                                                                    egui::Image::new(tex)
+                                                                        .fit_to_exact_size(psize)
+                                                                        .rounding(Rounding::same(8.0)),
+                                                                );
+                                                            }
+                                                            _ => {
+                                                                render_poster_placeholder(ui, psize, &item.title, 8.0);
+                                                            }
+                                                        }
+                                                    } else {
+                                                        render_poster_placeholder(ui, psize, &item.title, 8.0);
+                                                    }
+                                                    ui.add_space(8.0);
+                                                    ui.vertical(|ui| {
+                                                        ui.label(
+                                                            RichText::new(&item.title)
+                                                                .size(13.5)
+                                                                .strong()
+                                                                .color(Color32::from_rgb(240, 246, 255)),
+                                                        );
+                                                        let ep_lbl = if item.episodes_total > 0 {
+                                                            format!("Серия {} / {}", item.current_episode, item.episodes_total)
+                                                        } else {
+                                                            format!("Серия {}", item.current_episode)
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(ep_lbl)
+                                                                .size(12.0)
+                                                                .color(Color32::from_rgb(34, 211, 238)),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("+ В планах")
+                                                                        .size(11.5)
+                                                                        .strong()
+                                                                        .color(Color32::from_rgb(15, 20, 34)),
+                                                                )
+                                                                .fill(Color32::from_rgb(34, 211, 238))
+                                                                .rounding(Rounding::same(999.0)),
+                                                            )
+                                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                            .clicked()
+                                                        {
+                                                            add_planned_item = Some(item.clone());
+                                                        }
+                                                    });
+                                                });
+                                            });
+                                        ui.add_space(6.0);
+                                    }
+                                }
+                            });
+                        return;
+                    } else {
+                        close_friend_list = true;
+                    }
+                }
+
+                // Top search bar + refresh button
+                ui.horizontal(|ui| {
+                    let search_w = (content_w - 135.0).max(160.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.friends_search_buf)
+                            .desired_width(search_w)
+                            .hint_text("Поиск друга по нику или Email..."),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        do_search = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.friends_busy,
+                            egui::Button::new(
+                                RichText::new("Найти")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(11, 14, 23)),
+                            )
+                            .fill(Color32::from_rgb(34, 211, 238))
+                            .rounding(Rounding::same(999.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        do_search = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.friends_busy,
+                            egui::Button::new(
+                                RichText::new("↻")
+                                    .size(13.0)
+                                    .color(Color32::from_rgb(34, 211, 238)),
+                            )
+                            .fill(Color32::from_rgb(20, 26, 43))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(34, 211, 238)))
+                            .rounding(Rounding::same(999.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Обновить список друзей")
+                        .clicked()
+                    {
+                        do_refresh = true;
+                    }
+                });
+
+                if let Some((msg, is_err)) = &self.friends_notice {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(msg).size(12.0).color(if *is_err {
+                            Color32::from_rgb(248, 113, 113)
+                        } else {
+                            Color32::from_rgb(74, 222, 128)
+                        }),
+                    );
+                }
+
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.screen_rect().height() - 180.0).clamp(320.0, 520.0))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // 1. Search Results
+                        if !search_snapshot.is_empty() {
+                            ui.label(
+                                RichText::new("🔎 Результаты поиска")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(34, 211, 238)),
+                            );
+                            ui.add_space(4.0);
+                            for u in &search_snapshot {
+                                let existing_st = friends_snapshot
+                                    .iter()
+                                    .find(|f| f.uid == u.uid)
+                                    .map(|f| f.status.as_str());
+                                egui::Frame::none()
+                                    .fill(Color32::from_rgb(20, 26, 43))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(38, 50, 80)))
+                                    .rounding(Rounding::same(12.0))
+                                    .inner_margin(egui::Margin::same(10.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width((content_w - 24.0).max(260.0));
+                                        ui.horizontal(|ui| {
+                                            if let Some(tex) = self.friend_avatars.get(&u.uid) {
+                                                ui.add(
+                                                    egui::Image::new(tex)
+                                                        .fit_to_exact_size(Vec2::splat(36.0))
+                                                        .rounding(Rounding::same(18.0)),
+                                                );
+                                            } else {
+                                                ui.label(RichText::new("👤").size(22.0));
+                                            }
+                                            ui.add_space(6.0);
+                                            ui.vertical(|ui| {
+                                                let crown = if u.is_premium { " 👑" } else { "" };
+                                                ui.label(
+                                                    RichText::new(format!("{}{}", u.display_name(), crown))
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(Color32::from_rgb(240, 246, 255)),
+                                                );
+                                                if !u.email.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(&u.email)
+                                                            .size(11.0)
+                                                            .color(Color32::from_rgb(148, 163, 184)),
+                                                    );
+                                                }
+                                            });
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                match existing_st {
+                                                    Some("accepted") => {
+                                                        ui.label(
+                                                            RichText::new("✓ Уже в друзьях")
+                                                                .size(11.5)
+                                                                .color(Color32::from_rgb(74, 222, 128)),
+                                                        );
+                                                    }
+                                                    Some("pending_out") => {
+                                                        ui.label(
+                                                            RichText::new("⏳ Заявка отправлена")
+                                                                .size(11.5)
+                                                                .color(Color32::from_rgb(148, 163, 184)),
+                                                        );
+                                                    }
+                                                    Some("pending_in") => {
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("Принять")
+                                                                        .size(11.5)
+                                                                        .strong()
+                                                                        .color(Color32::from_rgb(11, 14, 23)),
+                                                                )
+                                                                .fill(Color32::from_rgb(74, 222, 128))
+                                                                .rounding(Rounding::same(999.0)),
+                                                            )
+                                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                            .clicked()
+                                                        {
+                                                            action_accept = Some(u.uid.clone());
+                                                        }
+                                                    }
+                                                    _ => {
+                                                        if ui
+                                                            .add_enabled(
+                                                                !self.friends_busy,
+                                                                egui::Button::new(
+                                                                    RichText::new("+ Добавить")
+                                                                        .size(11.5)
+                                                                        .strong()
+                                                                        .color(Color32::from_rgb(11, 14, 23)),
+                                                                )
+                                                                .fill(Color32::from_rgb(34, 211, 238))
+                                                                .rounding(Rounding::same(999.0)),
+                                                            )
+                                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                            .clicked()
+                                                        {
+                                                            action_send = Some(u.uid.clone());
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            }
+                            ui.add_space(6.0);
+                        }
+
+                        // 2. Incoming Requests
+                        let incoming: Vec<&firebase::FriendProfile> = friends_snapshot
+                            .iter()
+                            .filter(|f| f.status == "pending_in")
+                            .collect();
+                        if !incoming.is_empty() {
+                            ui.label(
+                                RichText::new(format!("📩 Входящие заявки ({})", incoming.len()))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(74, 222, 128)),
+                            );
+                            ui.add_space(4.0);
+                            for f in incoming {
+                                egui::Frame::none()
+                                    .fill(Color32::from_rgb(20, 26, 43))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(74, 222, 128)))
+                                    .rounding(Rounding::same(12.0))
+                                    .inner_margin(egui::Margin::same(10.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width((content_w - 24.0).max(260.0));
+                                        ui.horizontal(|ui| {
+                                            if let Some(tex) = self.friend_avatars.get(&f.uid) {
+                                                ui.add(
+                                                    egui::Image::new(tex)
+                                                        .fit_to_exact_size(Vec2::splat(36.0))
+                                                        .rounding(Rounding::same(18.0)),
+                                                );
+                                            } else {
+                                                ui.label(RichText::new("👤").size(22.0));
+                                            }
+                                            ui.add_space(6.0);
+                                            ui.vertical(|ui| {
+                                                let crown = if f.is_premium { " 👑" } else { "" };
+                                                ui.label(
+                                                    RichText::new(format!("{}{}", f.display_name(), crown))
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(Color32::from_rgb(240, 246, 255)),
+                                                );
+                                                if !f.email.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(&f.email)
+                                                            .size(11.0)
+                                                            .color(Color32::from_rgb(148, 163, 184)),
+                                                    );
+                                                }
+                                            });
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.friends_busy,
+                                                        egui::Button::new(
+                                                            RichText::new("Отклонить")
+                                                                .size(11.5)
+                                                                .color(Color32::from_rgb(248, 113, 113)),
+                                                        )
+                                                        .fill(Color32::from_rgb(48, 24, 34))
+                                                        .rounding(Rounding::same(999.0)),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    action_remove = Some(f.uid.clone());
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.friends_busy,
+                                                        egui::Button::new(
+                                                            RichText::new("Принять")
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(Color32::from_rgb(11, 14, 23)),
+                                                        )
+                                                        .fill(Color32::from_rgb(74, 222, 128))
+                                                        .rounding(Rounding::same(999.0)),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    action_accept = Some(f.uid.clone());
+                                                }
+                                            });
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            }
+                            ui.add_space(6.0);
+                        }
+
+                        // 3. Accepted Friends
+                        let accepted: Vec<&firebase::FriendProfile> = friends_snapshot
+                            .iter()
+                            .filter(|f| f.status == "accepted")
+                            .collect();
+                        ui.label(
+                            RichText::new(format!("✦ Мои друзья ({})", accepted.len()))
+                                .size(13.5)
+                                .strong()
+                                .color(Color32::from_rgb(240, 246, 255)),
+                        );
+                        ui.add_space(4.0);
+                        if accepted.is_empty() {
+                            ui.label(
+                                RichText::new("У вас пока нет друзей. Найдите друзей по нику или Email выше!")
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                        } else {
+                            for f in accepted {
+                                let online = f.is_online_recently();
+                                let stroke_col = if online && f.current_watching.is_some() {
+                                    Color32::from_rgb(74, 222, 128)
+                                } else if f.is_premium {
+                                    Color32::from_rgb(155, 81, 224)
+                                } else {
+                                    Color32::from_rgb(38, 50, 80)
+                                };
+                                egui::Frame::none()
+                                    .fill(Color32::from_rgb(20, 26, 43))
+                                    .stroke(Stroke::new(1.0, stroke_col))
+                                    .rounding(Rounding::same(14.0))
+                                    .inner_margin(egui::Margin::same(12.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width((content_w - 24.0).max(260.0));
+                                        ui.horizontal(|ui| {
+                                            if let Some(tex) = self.friend_avatars.get(&f.uid) {
+                                                ui.add(
+                                                    egui::Image::new(tex)
+                                                        .fit_to_exact_size(Vec2::splat(42.0))
+                                                        .rounding(Rounding::same(12.0)),
+                                                );
+                                            } else {
+                                                let (rect, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(42.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().rect(
+                                                    rect,
+                                                    Rounding::same(12.0),
+                                                    Color32::from_rgb(28, 36, 58),
+                                                    Stroke::new(1.0, stroke_col),
+                                                );
+                                                ui.painter().text(
+                                                    rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    "👤",
+                                                    egui::FontId::proportional(20.0),
+                                                    Color32::from_rgb(200, 220, 245),
+                                                );
+                                            }
+                                            ui.add_space(8.0);
+                                            ui.vertical(|ui| {
+                                                ui.horizontal(|ui| {
+                                                    let crown = if f.is_premium { " 👑" } else { "" };
+                                                    ui.label(
+                                                        RichText::new(format!("{}{}", f.display_name(), crown))
+                                                            .size(14.0)
+                                                            .strong()
+                                                            .color(Color32::from_rgb(240, 246, 255)),
+                                                    );
+                                                    let status_txt = if online {
+                                                        "● В сети"
+                                                    } else {
+                                                        "● Не в сети"
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(status_txt).size(11.0).color(
+                                                            if online {
+                                                                Color32::from_rgb(74, 222, 128)
+                                                            } else {
+                                                                Color32::from_rgb(125, 140, 168)
+                                                            },
+                                                        ),
+                                                    );
+                                                });
+                                                if !f.email.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(&f.email)
+                                                            .size(11.0)
+                                                            .color(Color32::from_rgb(130, 146, 174)),
+                                                    );
+                                                }
+                                            });
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.friends_busy,
+                                                        egui::Button::new(
+                                                            RichText::new("Удалить")
+                                                                .size(11.0)
+                                                                .color(Color32::from_rgb(248, 113, 113)),
+                                                        )
+                                                        .fill(Color32::from_rgb(44, 22, 32))
+                                                        .rounding(Rounding::same(999.0)),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    action_remove = Some(f.uid.clone());
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("📋 Список друга")
+                                                                .size(11.5)
+                                                                .color(Color32::from_rgb(34, 211, 238)),
+                                                        )
+                                                        .fill(Color32::from_rgb(18, 30, 48))
+                                                        .stroke(Stroke::new(1.0, Color32::from_rgb(34, 211, 238)))
+                                                        .rounding(Rounding::same(999.0)),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    open_friend_list = Some(f.uid.clone());
+                                                }
+                                            });
+                                        });
+
+                                        // Current Watching block
+                                        if let Some(cw) = &f.current_watching {
+                                            ui.add_space(8.0);
+                                            egui::Frame::none()
+                                                .fill(Color32::from_rgb(14, 22, 36))
+                                                .stroke(Stroke::new(1.0, Color32::from_rgb(40, 88, 66)))
+                                                .rounding(Rounding::same(10.0))
+                                                .inner_margin(egui::Margin::same(8.0))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        let psize = Vec2::new(36.0, 52.0);
+                                                        if !cw.poster_url.is_empty() {
+                                                            let sh = (cw.shikimori_id > 0).then_some(cw.shikimori_id);
+                                                            match self.get_or_load_poster(
+                                                                ctx,
+                                                                &cw.poster_url,
+                                                                sh,
+                                                                true,
+                                                                Some(&cw.title),
+                                                                None,
+                                                                None,
+                                                                None,
+                                                            ) {
+                                                                ImageState::Loaded(tex) => {
+                                                                    ui.add(
+                                                                        egui::Image::new(tex)
+                                                                            .fit_to_exact_size(psize)
+                                                                            .rounding(Rounding::same(6.0)),
+                                                                    );
+                                                                }
+                                                                _ => {
+                                                                    render_poster_placeholder(ui, psize, &cw.title, 6.0);
+                                                                }
+                                                            }
+                                                        } else {
+                                                            render_poster_placeholder(ui, psize, &cw.title, 6.0);
+                                                        }
+                                                        ui.add_space(8.0);
+                                                        ui.vertical(|ui| {
+                                                            ui.label(
+                                                                RichText::new("▶ Смотрит сейчас")
+                                                                    .size(11.0)
+                                                                    .strong()
+                                                                    .color(Color32::from_rgb(74, 222, 128)),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(&cw.title)
+                                                                    .size(13.0)
+                                                                    .strong()
+                                                                    .color(Color32::from_rgb(240, 246, 255)),
+                                                            );
+                                                            let ep_txt = if cw.episodes_total > 0 {
+                                                                format!("Серия {} / {}", cw.episode, cw.episodes_total)
+                                                            } else if cw.episode > 0 {
+                                                                format!("Серия {}", cw.episode)
+                                                            } else {
+                                                                "В процессе просмотра".to_string()
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(ep_txt)
+                                                                    .size(11.5)
+                                                                    .color(Color32::from_rgb(34, 211, 238)),
+                                                            );
+                                                        });
+                                                    });
+                                                });
+                                        }
+                                    });
+                                ui.add_space(8.0);
+                            }
+                        }
+
+                        // 4. Outgoing Requests
+                        let outgoing: Vec<&firebase::FriendProfile> = friends_snapshot
+                            .iter()
+                            .filter(|f| f.status == "pending_out")
+                            .collect();
+                        if !outgoing.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!("⏳ Исходящие заявки ({})", outgoing.len()))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                            ui.add_space(4.0);
+                            for f in outgoing {
+                                egui::Frame::none()
+                                    .fill(Color32::from_rgb(18, 22, 36))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(38, 50, 80)))
+                                    .rounding(Rounding::same(10.0))
+                                    .inner_margin(egui::Margin::same(8.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width((content_w - 24.0).max(260.0));
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(f.display_name())
+                                                    .size(13.0)
+                                                    .color(Color32::from_rgb(220, 230, 248)),
+                                            );
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.friends_busy,
+                                                        egui::Button::new(
+                                                            RichText::new("Отменить")
+                                                                .size(11.0)
+                                                                .color(Color32::from_rgb(248, 113, 113)),
+                                                        )
+                                                        .fill(Color32::from_rgb(44, 22, 32))
+                                                        .rounding(Rounding::same(999.0)),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    action_remove = Some(f.uid.clone());
+                                                }
+                                            });
+                                        });
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        }
+                    });
+            });
+
+        self.show_friends_window = open;
+        if close_friend_list {
+            self.selected_friend_uid = None;
+        }
+        if let Some(uid) = open_friend_list {
+            self.selected_friend_uid = Some(uid);
+        }
+        if let Some(item) = add_planned_item {
+            self.add_friend_anime_to_planned(ctx, &item);
+        }
+        if do_search {
+            self.search_friends_async(ctx);
+        }
+        if do_refresh {
+            self.refresh_friends_async(ctx);
+        }
+        if let Some(uid) = action_send {
+            self.friend_action_async(ctx, uid, "send");
+        }
+        if let Some(uid) = action_accept {
+            self.friend_action_async(ctx, uid, "accept");
+        }
+        if let Some(uid) = action_remove {
+            self.friend_action_async(ctx, uid, "remove");
+        }
+    }
+
     fn render_mark_episodes_modal(&mut self, ctx: &egui::Context) {
         let (alpha, dy) = modal_anim(ctx, "modal_mark", self.show_mark_window);
         if !self.show_mark_window {
@@ -5691,6 +6720,7 @@ impl eframe::App for AniLibertyApp {
         self.poll_background(ctx);
         self.render_auth_modal(ctx);
         self.render_profile_modal(ctx);
+        self.render_friends_modal(ctx);
         self.render_mark_episodes_modal(ctx);
         self.render_shiki_import_modal(ctx);
         self.render_refresh_modal(ctx);

@@ -11,7 +11,8 @@ mobile/app/build/
 mobile/build/
 mobile/local.properties
 
-# Secrets
+# Secrets & local bot backend
+server/yandex-cloud-telegram-bot/
 .env
 .env.*
 !.env.example

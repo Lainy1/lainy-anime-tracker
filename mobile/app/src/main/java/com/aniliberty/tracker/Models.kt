@@ -7,7 +7,7 @@ const val BASE_URL = "https://aniliberty.top"
 const val SHIKIMORI_BASE_URL = "https://shikimori.one"
 const val SHIKIMORI_FALLBACK_URL = "https://shikimori.me"
 
-const val APP_USER_AGENT = "LainyAnimeTracker/1.7.13"
+const val APP_USER_AGENT = "LainyAnimeTracker/1.8.0"
 const val PAYMENT_API_URL = "https://lainy-pay.example.workers.dev"
 const val PAYMENT_RETURN_URL = "https://lainy1.github.io/lainy-anime-tracker/paid.html"
 const val PLAYER_VAST_TAG_URL = "https://lainy1.github.io/lainy-anime-tracker/vast.xml"

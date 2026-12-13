@@ -10,7 +10,11 @@ service cloud.firestore {
     // Fields a regular user may change on their own document.
     function userFieldsOnly() {
       return request.resource.data.diff(resource.data).affectedKeys()
-        .hasOnly(['nickname', 'avatar', 'email', 'watched_json', 'updated_at']);
+        .hasOnly([
+          'nickname', 'nickname_lower', 'avatar', 'avatar_url', 'email',
+          'watched_json', 'updated_at', 'is_premium', 'last_seen',
+          'current_watching', 'watching_list'
+        ]);
     }
     function subscriptionFieldsOnly() {
       return request.resource.data.diff(resource.data).affectedKeys()
@@ -22,9 +26,8 @@ service cloud.firestore {
     }
 
     match /users/{uid} {
-      // Admin must be able to look users up by email (runQuery).
-      allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
-      allow list: if isAdmin();
+      // Signed-in users can look up friends by nickname_lower / email and read public watching status.
+      allow get, list: if signedIn();
 
       allow create: if signedIn() && request.auth.uid == uid && noSubscriptionOnCreate();
       allow update: if signedIn() && (
@@ -32,6 +35,10 @@ service cloud.firestore {
         (isAdmin() && (subscriptionFieldsOnly() || userFieldsOnly()))
       );
       allow delete: if false;
+
+      match /friends/{friendUid} {
+        allow read, write: if signedIn() && (request.auth.uid == uid || request.auth.uid == friendUid);
+      }
     }
 
     // Written only by the payment webhook (Admin SDK bypasses rules).
