@@ -65,7 +65,7 @@ object FirebaseClient {
     private const val KEY_ID_TOKEN = "id_token"
     private const val KEY_REFRESH_TOKEN = "refresh_token"
     private const val KEY_EXPIRES_AT = "expires_at_unix"
-    private const val USER_AGENT = "LainyAnimeTracker/1.8.1"
+    private const val USER_AGENT = "LainyAnimeTracker/1.9.0"
     const val CLOUD_BACKEND_URL = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp"
 
     fun isAdminEmail(email: String?): Boolean =

@@ -8,21 +8,21 @@ use eframe::egui::ColorImage;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    is_missing_poster_url, normalize_shikimori_url_with_base, AnimeEpisode, AnimeName,
-    AnimeRelease, AnimeSource, CalendarAnimeItem, Poster, RelatedAnime, ReleaseType,
-    ShikimoriAnime, ShikimoriImage, WatchedEntry, BASE_URL, SHIKIMORI_BASE_URL,
-    SHIKIMORI_FALLBACK_URL, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
+    is_missing_poster_url, normalize_shikimori_url, normalize_shikimori_url_with_base,
+    AnimeEpisode, AnimeName, AnimeRelease, AnimeSource, CalendarAnimeItem, Poster, RelatedAnime,
+    ReleaseType, ShikimoriAnime, ShikimoriImage, WatchedEntry, BASE_URL, SHIKIMORI_BASE_URL,
+    STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.8.1";
-const SHIKIMORI_TIMEOUT_SECS: u64 = 20;
+const USER_AGENT: &str = "LainyAnimeTracker/1.9.0";
+const SHIKIMORI_TIMEOUT_SECS: u64 = 12;
 const SEARCH_PROXY_URL: &str = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp";
 const ANILIBRIA_V3_BASE_URL: &str = "https://api.anilibria.tv";
 const ANILIBRIA_MEDIA_BASE_URL: &str = "https://anilibria.tv";
 const KODIK_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 pub const KODIK_PRIMARY_HOST: &str = "kodikplayer.com";
 pub const KODIK_MIRRORS: [&str; 3] = ["kodikplayer.com", "kodik.biz", "kodik.cc"];
-pub const SHIKIMORI_TIMEOUT_MSG: &str = "Не удалось подключиться к Shikimori (таймаут сети / ошибка DNS на shikimori.one и shikimori.me). Проверьте интернет или включите VPN/обход блокировок";
+pub const SHIKIMORI_TIMEOUT_MSG: &str = "Не удалось подключиться к Shikimori (таймаут сети / ошибка DNS на shikimori.io и резервном прокси). Проверьте интернет или включите VPN/обход блокировок";
 pub const SHIKIMORI_RATE_LIMIT_MSG: &str = "Shikimori вернул HTTP 429 Too Many Requests (превышен лимит запросов). Подождите пару секунд и повторите поиск";
 
 #[derive(Debug, Clone)]
@@ -194,10 +194,37 @@ fn is_connection_or_timeout_error(err: &str) -> bool {
         || lower.contains("reset")
 }
 
+fn build_shikimori_proxy_url(path_and_query: &str) -> String {
+    let normalized = path_and_query.trim();
+    let (raw_path, raw_query) = match normalized.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (normalized, None),
+    };
+    let trimmed_path = raw_path.trim_start_matches('/');
+    let clean_path = trimmed_path
+        .strip_prefix("api/")
+        .unwrap_or(trimmed_path)
+        .trim_start_matches('/');
+    match raw_query {
+        Some(q) if !q.is_empty() => {
+            format!("{SEARCH_PROXY_URL}?route=api/shikimori-proxy&path={clean_path}&{q}")
+        }
+        _ => format!("{SEARCH_PROXY_URL}?route=api/shikimori-proxy&path={clean_path}"),
+    }
+}
+
+fn should_fallback_to_shikimori_proxy(err: &str) -> bool {
+    err.contains("HTTP 403")
+        || err.contains("HTTP 429")
+        || err.contains("HTTP 5")
+        || is_connection_or_timeout_error(err)
+}
+
 /// Единая функция HTTP-запросов к API Shikimori (поиск, детали, импорт, связи, календарь):
-/// - User-Agent: LainyAnimeTracker/1.7.13
-/// - Таймаут подключения и чтения: 20 секунд
-/// - Автоматический каскад зеркал: shikimori.one -> shikimori.me
+/// - Домен: https://shikimori.io
+/// - User-Agent: LainyAnimeTracker/1.9.0, Accept: application/json (без Origin и Referer)
+/// - Таймаут подключения и чтения: 12 секунд
+/// - Автоматический фолбэк на резервный прокси Яндекс Облака при 403, 429, 5xx или таймауте/сетевой ошибке
 pub fn get_shikimori_json(path_and_query: &str) -> Result<(String, String), String> {
     let normalized_path = if path_and_query.starts_with('/') {
         path_and_query.to_string()
@@ -208,27 +235,28 @@ pub fn get_shikimori_json(path_and_query: &str) -> Result<(String, String), Stri
     match get_shikimori_json_once(&primary_url) {
         Ok(body) => Ok((body, SHIKIMORI_BASE_URL.to_string())),
         Err(first_err) => {
-            if first_err.contains("HTTP 404")
-                || first_err.contains("HTTP 403")
-                || first_err.contains("HTTP 422")
-            {
+            if !should_fallback_to_shikimori_proxy(&first_err) {
                 return Err(first_err);
             }
-            let fallback_url = format!("{SHIKIMORI_FALLBACK_URL}{normalized_path}");
-            match get_shikimori_json_once(&fallback_url) {
-                Ok(body) => Ok((body, SHIKIMORI_FALLBACK_URL.to_string())),
+            let proxy_url = build_shikimori_proxy_url(&normalized_path);
+            match get_shikimori_json_once(&proxy_url) {
+                Ok(body) => Ok((body, SHIKIMORI_BASE_URL.to_string())),
                 Err(second_err) => {
-                    if first_err.contains("HTTP 429") || second_err.contains("HTTP 429") {
+                    if second_err.contains("HTTP 429")
+                        || (first_err.contains("HTTP 429") && !second_err.starts_with("HTTP "))
+                    {
                         Err(SHIKIMORI_RATE_LIMIT_MSG.to_string())
                     } else if is_connection_or_timeout_error(&first_err)
                         && (is_connection_or_timeout_error(&second_err)
                             || !second_err.starts_with("HTTP "))
                     {
                         Err(SHIKIMORI_TIMEOUT_MSG.to_string())
+                    } else if second_err.starts_with("HTTP ") {
+                        Err(format!("Ошибка Shikimori: {second_err}"))
                     } else if first_err.starts_with("HTTP ") {
                         Err(format!("Ошибка Shikimori: {first_err}"))
                     } else {
-                        Err(format!("Ошибка Shikimori: {second_err}"))
+                        Err(SHIKIMORI_TIMEOUT_MSG.to_string())
                     }
                 }
             }
@@ -388,37 +416,13 @@ fn search_aniliberty(encoded_query: &str) -> Result<Vec<AnimeRelease>, String> {
 }
 
 fn search_shikimori(encoded_query: &str) -> Result<Vec<AnimeRelease>, String> {
-    match get_shikimori_json(&format!("/api/animes?search={encoded_query}&limit=20")) {
-        Ok((body, base)) => {
-            let items = serde_json::from_str::<Vec<ShikimoriAnime>>(&body)
-                .map_err(|e| format!("Ошибка разбора ответа Shikimori: {e}"))?;
-            Ok(items
-                .into_iter()
-                .map(|s| s.into_release_with_base(&base))
-                .collect())
-        }
-        Err(direct_err) => {
-            // If direct requests to shikimori.one & shikimori.me failed due to network/timeout/block,
-            // fall back to Yandex Cloud search proxy and hide the technical error stack on success.
-            let should_proxy = direct_err == SHIKIMORI_TIMEOUT_MSG
-                || is_connection_or_timeout_error(&direct_err)
-                || direct_err.contains("HTTP 5");
-            if should_proxy {
-                let proxy_url = format!(
-                    "{SEARCH_PROXY_URL}?route=api/search-proxy&source=shikimori&q={encoded_query}"
-                );
-                if let Ok(body) = get_json_text(&proxy_url) {
-                    if let Ok(items) = serde_json::from_str::<Vec<ShikimoriAnime>>(&body) {
-                        return Ok(items
-                            .into_iter()
-                            .map(|s| s.into_release_with_base(SHIKIMORI_BASE_URL))
-                            .collect());
-                    }
-                }
-            }
-            Err(direct_err)
-        }
-    }
+    let (body, base) = get_shikimori_json(&format!("/api/animes?search={encoded_query}&limit=20"))?;
+    let items = serde_json::from_str::<Vec<ShikimoriAnime>>(&body)
+        .map_err(|e| format!("Ошибка разбора ответа Shikimori: {e}"))?;
+    Ok(items
+        .into_iter()
+        .map(|s| s.into_release_with_base(&base))
+        .collect())
 }
 
 pub fn merge_and_rank_results(
@@ -1653,7 +1657,7 @@ fn origin_from_url(url: &str) -> String {
 fn fetch_kodik_html(agent: &ureq::Agent, url: &str) -> Result<(String, String), String> {
     let resp = agent
         .get(url)
-        .set("Referer", "https://shikimori.one/")
+        .set("Referer", "https://shikimori.io/")
         .set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
         .set("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
         .call()
@@ -1807,21 +1811,21 @@ pub fn parse_direct_lookup(query: &str) -> Option<DirectLookup> {
     }
 
     let lower = trimmed.to_lowercase();
-    for host in [
-        "shikimori.one/animes/",
-        "shikimori.me/animes/",
-        "shikimori.io/animes/",
-    ] {
-        if let Some(pos) = lower.find(host) {
-            let after = &trimmed[pos + host.len()..];
-            let without_prefix = after.trim_start_matches(|c: char| !c.is_ascii_digit());
-            let digits: String = without_prefix
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(id) = digits.parse::<u64>() {
-                if id > 0 {
-                    return Some(DirectLookup::ShikimoriId(id));
+    if let Some(sh_pos) = lower.find("shikimori.") {
+        let after_host = &lower[sh_pos + "shikimori.".len()..];
+        if let Some(animes_pos) = after_host.find("/animes/") {
+            let tld = &after_host[..animes_pos];
+            if !tld.is_empty() && tld.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                let after = &trimmed[sh_pos + "shikimori.".len() + animes_pos + "/animes/".len()..];
+                let without_prefix = after.trim_start_matches(|c: char| !c.is_ascii_digit());
+                let digits: String = without_prefix
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(id) = digits.parse::<u64>() {
+                    if id > 0 {
+                        return Some(DirectLookup::ShikimoriId(id));
+                    }
                 }
             }
         }
@@ -2088,19 +2092,12 @@ pub fn check_github_update(
     })
 }
 
-fn swap_shikimori_mirror(url: &str) -> Option<String> {
-    if url.contains("shikimori.one") {
-        Some(
-            url.replace("https://shikimori.one/", "https://shikimori.io/")
-                .replace("http://shikimori.one/", "https://shikimori.io/"),
-        )
-    } else if url.contains("shikimori.io") {
-        Some(
-            url.replace("https://shikimori.io/", "https://shikimori.one/")
-                .replace("http://shikimori.io/", "https://shikimori.one/"),
-        )
+fn normalize_cover_seed_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.starts_with("/system/") || trimmed.contains("shikimori.") {
+        normalize_shikimori_url(trimmed)
     } else {
-        None
+        trimmed.to_string()
     }
 }
 
@@ -2120,23 +2117,20 @@ pub fn build_cover_fallback_urls(primary_url: &str, extra_fallbacks: &[String]) 
 
     let mut seeds = Vec::new();
     if !primary_url.trim().is_empty() && !primary_url.starts_with("fallback:") {
-        seeds.push(primary_url.trim().to_string());
+        seeds.push(normalize_cover_seed_url(primary_url));
     }
     for extra in extra_fallbacks {
         if !extra.trim().is_empty() && !extra.starts_with("fallback:") {
-            seeds.push(extra.trim().to_string());
+            seeds.push(normalize_cover_seed_url(extra));
         }
     }
 
-    // 1) Primary + extra URLs and their .one <-> .io mirrors
+    // 1) Primary + extra URLs (normalized to https://shikimori.io)
     for s in &seeds {
         push_url(s.clone());
-        if let Some(m) = swap_shikimori_mirror(s) {
-            push_url(m);
-        }
     }
 
-    // 2) Lower-res Shikimori variants (preview, x96) across both mirrors
+    // 2) Lower-res Shikimori variants (preview, x96) on https://shikimori.io
     for s in &seeds {
         let variants = if s.contains("/system/animes/original/") {
             vec![
@@ -2152,12 +2146,7 @@ pub fn build_cover_fallback_urls(primary_url: &str, extra_fallbacks: &[String]) 
             Vec::new()
         };
         for v in variants {
-            if let Some(m) = swap_shikimori_mirror(&v) {
-                push_url(v);
-                push_url(m);
-            } else {
-                push_url(v);
-            }
+            push_url(v);
         }
     }
 
@@ -2757,11 +2746,11 @@ mod tests {
     #[test]
     fn parses_direct_urls_and_ids() {
         assert_eq!(
-            parse_direct_lookup("https://shikimori.one/animes/52991-sousou-no-frieren"),
+            parse_direct_lookup("https://shikimori.io/animes/52991-sousou-no-frieren"),
             Some(DirectLookup::ShikimoriId(52991))
         );
         assert_eq!(
-            parse_direct_lookup("https://shikimori.one/animes/z52991-frieren"),
+            parse_direct_lookup("https://shikimori.io/animes/z52991-frieren"),
             Some(DirectLookup::ShikimoriId(52991))
         );
         assert_eq!(
@@ -2843,19 +2832,27 @@ mod tests {
 
     #[test]
     fn filters_missing_poster_urls_and_builds_fallback_cascade() {
-        assert!(crate::models::is_missing_poster_url("https://shikimori.one/assets/globals/missing_original.jpg"));
+        assert!(crate::models::is_missing_poster_url("https://shikimori.io/assets/globals/missing_original.jpg"));
         assert!(crate::models::is_missing_poster_url("https://shikimori.io/assets/globals/missing_preview.jpg"));
-        assert!(!crate::models::is_missing_poster_url("https://shikimori.one/system/animes/original/54744.jpg"));
+        assert!(!crate::models::is_missing_poster_url("https://shikimori.io/system/animes/original/54744.jpg"));
 
         let list = super::build_cover_fallback_urls(
-            "https://shikimori.one/system/animes/original/54744.jpg",
-            &["https://shikimori.one/assets/globals/missing_preview.jpg".to_string()],
+            "/system/animes/original/54744.jpg",
+            &["https://shikimori.io/assets/globals/missing_preview.jpg".to_string()],
         );
-        assert_eq!(list[0], "https://shikimori.one/system/animes/original/54744.jpg");
-        assert_eq!(list[1], "https://shikimori.io/system/animes/original/54744.jpg");
+        assert_eq!(list[0], "https://shikimori.io/system/animes/original/54744.jpg");
         assert!(list.iter().any(|u| u.contains("/system/animes/preview/54744.jpg")));
         assert!(list.iter().any(|u| u.contains("/system/animes/x96/54744.jpg")));
         assert!(!list.iter().any(|u| u.contains("missing_preview")));
+
+        assert_eq!(
+            super::build_shikimori_proxy_url("/api/animes?search=Frieren&limit=20"),
+            "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp?route=api/shikimori-proxy&path=animes&search=Frieren&limit=20"
+        );
+        assert_eq!(
+            super::build_shikimori_proxy_url("/api/animes/52991"),
+            "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp?route=api/shikimori-proxy&path=animes/52991"
+        );
     }
 
     #[test]

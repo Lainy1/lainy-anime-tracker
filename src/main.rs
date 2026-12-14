@@ -30,8 +30,8 @@ use models::{
     RelatedAnime, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const APP_VERSION: &str = "v1.8.1";
-const APP_VERSION_NUM: &str = "1.8.1";
+const APP_VERSION: &str = "v1.9.0";
+const APP_VERSION_NUM: &str = "1.9.0";
 const GITHUB_OWNER: &str = "Lainy1";
 const GITHUB_REPO: &str = "lainy-anime-tracker";
 const TELEGRAM_BOT_USERNAME: &str = "lainy_pay_bot";
@@ -4216,7 +4216,7 @@ impl AniLibertyApp {
         if refresh_meta_clicked {
             self.refresh_input = release
                 .effective_shikimori_id()
-                .map(|id| format!("https://shikimori.one/animes/{id}"))
+                .map(|id| format!("https://shikimori.io/animes/{id}"))
                 .unwrap_or_else(|| release.display_title().to_string());
             self.refresh_target = Some(release.clone());
             self.show_refresh_modal = true;
@@ -5419,7 +5419,7 @@ impl AniLibertyApp {
                 ui.add_space(6.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.refresh_input)
-                        .hint_text("https://shikimori.one/animes/51716-... или 51716")
+                        .hint_text("https://shikimori.io/animes/51716-... или 51716")
                         .desired_width(f32::INFINITY),
                 );
                 if resp.clicked() || resp.gained_focus() {
@@ -7289,7 +7289,7 @@ fn attach_kodik_referer_interceptor(wv: &wry::WebView) {
                 })
                 .unwrap_or(false);
             if !has_valid_referer {
-                let _ = headers.SetHeader(w!("Referer"), w!("https://shikimori.one/"));
+                let _ = headers.SetHeader(w!("Referer"), w!("https://shikimori.io/"));
             }
             Ok(())
         }));

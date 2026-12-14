@@ -9,7 +9,7 @@ use crate::firebase_config::FirebaseConfig;
 use crate::models::WatchedEntry;
 use crate::storage;
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.8.1";
+const USER_AGENT: &str = "LainyAnimeTracker/1.9.0";
 pub const CLOUD_BACKEND_URL: &str = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

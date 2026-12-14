@@ -22,7 +22,7 @@ import java.util.concurrent.Executors
 import kotlin.math.abs
 
 object ImageLoader {
-    private const val USER_AGENT = "LainyAnimeTracker/1.8.1"
+    private const val USER_AGENT = "LainyAnimeTracker/1.9.0"
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pool = Executors.newFixedThreadPool(3)
     // Dedicated download queue (4 workers) for calendar posters
@@ -191,14 +191,13 @@ object ImageLoader {
         }
     }
 
-    private fun swapShikimoriMirror(url: String): String? = when {
-        url.contains("shikimori.one") -> url
-            .replace("https://shikimori.one/", "https://shikimori.io/")
-            .replace("http://shikimori.one/", "https://shikimori.io/")
-        url.contains("shikimori.io") -> url
-            .replace("https://shikimori.io/", "https://shikimori.one/")
-            .replace("http://shikimori.io/", "https://shikimori.one/")
-        else -> null
+    private fun normalizeCoverSeedUrl(url: String): String {
+        val trimmed = url.trim()
+        return if (trimmed.startsWith("/system/") || trimmed.contains("shikimori.")) {
+            normalizeShikimoriUrl(trimmed)
+        } else {
+            trimmed
+        }
     }
 
     private fun buildCoverFallbackUrls(primaryUrl: String?, extraFallbackUrl: String?): List<String> {
@@ -212,14 +211,13 @@ object ImageLoader {
         }
         val seeds = ArrayList<String>(2)
         if (!primaryUrl.isNullOrBlank() && !primaryUrl.startsWith("fallback:") && !isMissingOr404Url(primaryUrl)) {
-            seeds.add(primaryUrl.trim())
+            seeds.add(normalizeCoverSeedUrl(primaryUrl))
         }
         if (!extraFallbackUrl.isNullOrBlank() && !extraFallbackUrl.startsWith("fallback:") && !isMissingOr404Url(extraFallbackUrl)) {
-            seeds.add(extraFallbackUrl.trim())
+            seeds.add(normalizeCoverSeedUrl(extraFallbackUrl))
         }
         for (s in seeds) {
             pushUrl(s)
-            pushUrl(swapShikimoriMirror(s))
         }
         for (s in seeds) {
             val variants = when {
@@ -235,7 +233,6 @@ object ImageLoader {
             }
             for (v in variants) {
                 pushUrl(v)
-                pushUrl(swapShikimoriMirror(v))
             }
         }
         return out
@@ -298,8 +295,8 @@ object ImageLoader {
         return try {
             conn = (URL(candidateUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
-                connectTimeout = 6000
-                readTimeout = 10000
+                connectTimeout = 12_000
+                readTimeout = 12_000
                 setRequestProperty("User-Agent", USER_AGENT)
             }
             if (conn.responseCode != HttpURLConnection.HTTP_OK) return null

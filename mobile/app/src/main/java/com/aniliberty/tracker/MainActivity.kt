@@ -191,8 +191,8 @@ class MainActivity : Activity() {
         private const val REQ_EXPORT_JSON = 1003
         private const val REQ_IMPORT_JSON = 1004
         private const val REQ_PICK_AVATAR = 1005
-        private const val APP_VERSION = "v1.8.1"
-        private const val APP_VERSION_NUM = "1.8.1"
+        private const val APP_VERSION = "v1.9.0"
+        private const val APP_VERSION_NUM = "1.9.0"
         private const val GITHUB_OWNER = "Lainy1"
         private const val GITHUB_REPO = "lainy-anime-tracker"
         private const val PLAYER_VAST_TAG_URL = "https://lainy1.github.io/lainy-anime-tracker/vast.xml"
@@ -1775,7 +1775,7 @@ class MainActivity : Activity() {
 
     private fun forceRefreshCurrentDetail() {
         val active = currentDetail ?: return
-        val initialVal = active.effectiveShikimoriId()?.let { "https://shikimori.one/animes/$it" }
+        val initialVal = active.effectiveShikimoriId()?.let { "https://shikimori.io/animes/$it" }
             ?: active.displayTitle()
 
         val layout = LinearLayout(this).apply {
@@ -1792,7 +1792,7 @@ class MainActivity : Activity() {
         val inputEdit = EditText(this).apply {
             setText(initialVal)
             setSelection(initialVal.length)
-            hint = "https://shikimori.one/animes/51716-... или 51716"
+            hint = "https://shikimori.io/animes/51716-... или 51716"
             setTextColor(Color.parseColor("#F0F4FA"))
             setHintTextColor(Color.parseColor("#78808E"))
             background = roundedBg(Color.parseColor("#11141B"), 6, Color.parseColor("#384154"))
@@ -2210,7 +2210,7 @@ class MainActivity : Activity() {
             val stateJson = buildUnifiedPlayerStateJson()
             detailWebView.onResume()
             detailWebView.loadDataWithBaseURL(
-                "https://shikimori.one/",
+                "https://shikimori.io/",
                 buildUnifiedPlayerHtml(stateJson),
                 "text/html",
                 "UTF-8",
