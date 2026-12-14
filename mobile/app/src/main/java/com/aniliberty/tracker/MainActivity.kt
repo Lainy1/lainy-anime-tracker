@@ -340,6 +340,22 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onDestroy() {
+        if (::profileScreen.isInitialized) {
+            profileScreen.onDestroy()
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            (backCallback as? OnBackInvokedCallback)?.let { cb ->
+                try {
+                    onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
+                } catch (_: Throwable) {
+                }
+            }
+            backCallback = null
+        }
+        super.onDestroy()
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -397,6 +413,38 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun hasActiveBackConsumer(): Boolean =
+        twoFaOverlay != null ||
+            customVideoView != null ||
+            (::friendsScreen.isInitialized && friendsScreen.isShown) ||
+            (::profileScreen.isInitialized && profileScreen.isShown) ||
+            (::detailView.isInitialized && detailView.visibility == View.VISIBLE)
+
+    private fun syncBackDispatcherState() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val needCallback = hasActiveBackConsumer()
+        if (needCallback && backCallback == null) {
+            val cb = OnBackInvokedCallback { handleBackPress() }
+            backCallback = cb
+            try {
+                onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    cb
+                )
+            } catch (_: Throwable) {
+                backCallback = null
+            }
+        } else if (!needCallback && backCallback != null) {
+            (backCallback as? OnBackInvokedCallback)?.let { cb ->
+                try {
+                    onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
+                } catch (_: Throwable) {
+                }
+            }
+            backCallback = null
+        }
+    }
+
     override fun onBackPressed() {
         handleBackPress()
     }
@@ -404,10 +452,22 @@ class MainActivity : Activity() {
     private fun handleBackPress() {
         when {
             twoFaOverlay != null -> return
-            customVideoView != null -> hideCustomVideoView()
-            ::friendsScreen.isInitialized && friendsScreen.isShown -> friendsScreen.close()
-            ::profileScreen.isInitialized && profileScreen.isShown -> profileScreen.close()
-            detailView.visibility == View.VISIBLE -> closeDetail()
+            customVideoView != null -> {
+                hideCustomVideoView()
+                syncBackDispatcherState()
+            }
+            ::friendsScreen.isInitialized && friendsScreen.isShown -> {
+                friendsScreen.close()
+                syncBackDispatcherState()
+            }
+            ::profileScreen.isInitialized && profileScreen.isShown -> {
+                profileScreen.close()
+                syncBackDispatcherState()
+            }
+            ::detailView.isInitialized && detailView.visibility == View.VISIBLE -> {
+                closeDetail()
+                syncBackDispatcherState()
+            }
             else -> @Suppress("DEPRECATION") super.onBackPressed()
         }
     }
@@ -956,7 +1016,7 @@ class MainActivity : Activity() {
                 }
             },
             onClose = {
-                profileScreen.close()
+                syncBackDispatcherState()
             },
             onAccount = {
                 profileScreen.close()
@@ -1021,7 +1081,9 @@ class MainActivity : Activity() {
                 pendingFriendRequests = cnt
                 updateCloudHeader()
             },
-            onClose = {}
+            onClose = {
+                syncBackDispatcherState()
+            }
         )
 
         rootContainer.addView(homeView)
@@ -1035,6 +1097,7 @@ class MainActivity : Activity() {
         if (session != null) {
             profileScreen.show()
             profileScreen.refresh(manual = false)
+            syncBackDispatcherState()
         } else {
             showAuthDialog()
         }
@@ -1043,6 +1106,7 @@ class MainActivity : Activity() {
     private fun openFriendsOrAuth() {
         if (session != null) {
             friendsScreen.show()
+            syncBackDispatcherState()
         } else {
             showAuthDialog()
         }
@@ -1859,14 +1923,7 @@ class MainActivity : Activity() {
         detailView.visibility = View.VISIBLE
         detailView.scrollTo(0, 0)
         animateViewIn(detailView)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backCallback == null) {
-            val cb = OnBackInvokedCallback { handleBackPress() }
-            backCallback = cb
-            onBackInvokedDispatcher.registerOnBackInvokedCallback(
-                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-                cb
-            )
-        }
+        syncBackDispatcherState()
 
         pendingResumeEpisode = null
         pendingResumeSec = 0
@@ -4159,12 +4216,7 @@ class MainActivity : Activity() {
         homeView.visibility = View.VISIBLE
         animateViewIn(homeView)
         currentDetail = null
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            (backCallback as? OnBackInvokedCallback)?.let { cb ->
-                onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
-            }
-            backCallback = null
-        }
+        syncBackDispatcherState()
     }
 
     private fun addInfoChip(text: String, isAccent: Boolean = false) {
@@ -5974,6 +6026,7 @@ class MainActivity : Activity() {
         val overlay = twoFaOverlay ?: return
         twoFaOverlay = null
         (overlay.parent as? ViewGroup)?.removeView(overlay)
+        syncBackDispatcherState()
     }
 
     private fun setTwoFaOverlay(view: View) {
@@ -5986,6 +6039,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+        syncBackDispatcherState()
     }
 
     private fun pushTrustedDeviceToFirestoreAsync(sess: AuthSession?, trustedUntil: Long) {
