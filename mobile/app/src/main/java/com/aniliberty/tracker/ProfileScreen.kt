@@ -299,6 +299,7 @@ class ProfileScreen(
     private val onClose: () -> Unit,
     private val onAccount: () -> Unit,
     private val onLogout: () -> Unit,
+    private val onDeleteAccount: () -> Unit,
     private val pickAvatar: () -> Unit,
     private val getAdmin2FAToken: () -> String?,
     private val clearAdmin2FAToken: () -> Unit,
@@ -306,6 +307,7 @@ class ProfileScreen(
 ) {
     companion object {
         const val MINIAPP_URL = "https://lainy1.github.io/lainy-anime-tracker/miniapp/"
+        const val PRIVACY_POLICY_URL = "https://lainy1.github.io/lainy-anime-tracker/privacy.html"
     }
 
     private data class Plan(val key: String, val title: String, val price: String, val oldPrice: String?, val badge: String?, val days: Int)
@@ -353,6 +355,7 @@ class ProfileScreen(
     private var shikiOAuthBusy = false
     private lateinit var adminContainer: LinearLayout
     private lateinit var logoutBtn: TextView
+    private lateinit var deleteAccountBtn: TextView
     private var updatingHideSwitch = false
     private var adminBox: LinearLayout? = null
     private var selectedPlan = 3
@@ -832,6 +835,30 @@ class ProfileScreen(
         }
         content.addView(logoutBtn, lp(18))
 
+        // Mandatory RuStore "Удалить аккаунт" button directly below logout
+        deleteAccountBtn = text("🗑 Удалить аккаунт", 13f, "#FCA5A5", true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(Color.parseColor("#1E0F16"), 12, Color.parseColor("#7F1D1D"), 1)
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            setOnClickListener { onDeleteAccount() }
+        }
+        content.addView(deleteAccountBtn, lp(10))
+
+        // Privacy Policy link
+        val privacyLinkBtn = text("🔒 Политика конфиденциальности", 12.5f, "#38BDF8", false).apply {
+            gravity = Gravity.CENTER
+            paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setOnClickListener {
+                try {
+                    activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(PRIVACY_POLICY_URL)))
+                } catch (_: Exception) {
+                    toast("Не удалось открыть браузер")
+                }
+            }
+        }
+        content.addView(privacyLinkBtn, lp(12))
+
         adminBox = null
         refreshViews()
     }
@@ -968,6 +995,7 @@ class ProfileScreen(
             adminBox = null
         }
         logoutBtn.visibility = if (s != null) View.VISIBLE else View.GONE
+        deleteAccountBtn.visibility = if (s != null) View.VISIBLE else View.GONE
         updatingNotifySwitch = true
         notifyEpisodesSwitch.isChecked = pr.notifyNewEpisodes
         updatingNotifySwitch = false

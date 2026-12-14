@@ -15,6 +15,9 @@ mobile/local.properties
 keystore.properties
 mobile/keystore.properties
 
+# Store assets (local only)
+store_assets/
+
 # Secrets & local bot backend
 server/yandex-cloud-telegram-bot/
 .env
