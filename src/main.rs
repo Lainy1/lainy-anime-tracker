@@ -985,6 +985,7 @@ impl AniLibertyApp {
                         id,
                         meta.english_title.clone(),
                         meta.title.clone(),
+                        meta.year,
                     );
                     self.ensure_related(ctx, id);
                 }
@@ -2144,6 +2145,7 @@ impl AniLibertyApp {
         sh_id: u64,
         title_orig: Option<String>,
         title_ru: Option<String>,
+        year: Option<u32>,
     ) {
         if self.kodik_catalogs.contains_key(&sh_id) || self.kodik_loading_id == Some(sh_id) {
             return;
@@ -2157,6 +2159,7 @@ impl AniLibertyApp {
                 &sh_id.to_string(),
                 title_orig.as_deref(),
                 title_ru.as_deref(),
+                year,
             );
             let _ = tx.send((sh_id, res));
             ctx_clone.request_repaint();
@@ -5599,6 +5602,7 @@ impl AniLibertyApp {
                 id,
                 release.name.english.clone(),
                 Some(release.display_title().to_string()),
+                release.year,
             );
             self.ensure_related(ctx, id);
         }

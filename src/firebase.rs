@@ -583,12 +583,26 @@ pub enum AdminGrantError {
 }
 
 fn extract_cloud_error(body: &str, status: u16) -> String {
+    let clean_body = sanitize_error_text(body).trim().to_string();
+    if status == 403 {
+        eprintln!("[cloud] HTTP 403 response body: {clean_body}");
+    }
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
-        if let Some(msg) = v.get("error").and_then(|x| x.as_str()) {
-            if !msg.trim().is_empty() {
-                return msg.trim().to_string();
+        for key in ["error", "errorMessage", "message", "reason"] {
+            if let Some(msg) = v.get(key).and_then(|x| x.as_str()) {
+                let m = sanitize_error_text(msg).trim().to_string();
+                if !m.is_empty() {
+                    if status == 403 {
+                        return format!("HTTP 403: {m}");
+                    }
+                    return m;
+                }
             }
         }
+    }
+    if !clean_body.is_empty() {
+        let snippet: String = clean_body.chars().take(300).collect();
+        return format!("Сервер вернул ошибку (HTTP {status}): {snippet}");
     }
     format!("Сервер вернул ошибку (HTTP {status})")
 }
@@ -1175,7 +1189,7 @@ pub fn push_premium_cosmetics(
     Ok(active)
 }
 
-/// POST ?route=api/promo/redeem -> activates a promo code using Firebase ID token
+/// POST ?route=api/promo/redeem -> activates a promo code via Yandex Cloud Function (Firebase Admin SDK)
 pub fn redeem_promo_code(
     config: &FirebaseConfig,
     session: &AuthSession,
@@ -1185,35 +1199,72 @@ pub fn redeem_promo_code(
     if clean_code.is_empty() {
         return Err("Введите промокод.".to_string());
     }
-    let mut active = ensure_fresh_session(config, session)?;
-    let url = format!("{CLOUD_BACKEND_URL}?route=api/promo/redeem");
-    let payload = json!({
-        "code": clean_code,
-        "id_token": active.id_token,
-    })
-    .to_string();
+    if session.refresh_token.trim().is_empty() {
+        return Err("Сессия Firebase устарела. Перезайдите в аккаунт.".to_string());
+    }
 
-    let (mut status, mut body) = execute_with_retry(|ag| {
-        ag.post(&url)
-            .set("Content-Type", "application/json")
-            .set("Authorization", &format!("Bearer {}", active.id_token))
-            .send_string(&payload)
-    })?;
-    if status == 401 {
-        active = refresh_session(config, &active)?;
-        let retry_payload = json!({
+    // Always force-refresh Firebase Auth idToken via securetoken.googleapis.com/v1/token before promo activation
+    let mut active = refresh_session(config, session)?;
+    let url = format!("{CLOUD_BACKEND_URL}?route=api/promo/redeem");
+
+    let send_promo_request = |sess: &AuthSession, include_bearer_header: bool| -> Result<(u16, String), String> {
+        let payload = json!({
             "code": clean_code,
-            "id_token": active.id_token,
+            "id_token": sess.id_token,
         })
         .to_string();
-        let retry = execute_with_retry(|ag| {
-            ag.post(&url)
+        execute_with_retry(|ag| {
+            let mut req = ag
+                .post(&url)
                 .set("Content-Type", "application/json")
-                .set("Authorization", &format!("Bearer {}", active.id_token))
-                .send_string(&retry_payload)
-        })?;
+                .set("X-Firebase-Token", &sess.id_token);
+            if include_bearer_header {
+                req = req.set("Authorization", &format!("Bearer {}", sess.id_token));
+            }
+            req.send_string(&payload)
+        })
+    };
+
+    let (mut status, mut body) = send_promo_request(&active, true)?;
+
+    // Yandex Cloud Functions gateway rejects non-IAM `Authorization: Bearer <firebase_jwt>` with HTTP 403.
+    // If 403 is not a business-logic JSON response from our handler (`{"ok": false, ...}`), retry using X-Firebase-Token + body.id_token.
+    if status == 403 {
+        let clean_body = sanitize_error_text(&body);
+        eprintln!("[promo/redeem] HTTP 403 with Authorization header: {clean_body}");
+        let is_app_json_rejection = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("ok").and_then(|x| x.as_bool()))
+            == Some(false);
+        if !is_app_json_rejection {
+            let retry = send_promo_request(&active, false)?;
+            status = retry.0;
+            body = retry.1;
+        }
+    }
+
+    if status == 401 {
+        active = refresh_session(config, &active)?;
+        let retry = send_promo_request(&active, true)?;
         status = retry.0;
         body = retry.1;
+        if status == 403 {
+            let is_app_json_rejection = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("ok").and_then(|x| x.as_bool()))
+                == Some(false);
+            if !is_app_json_rejection {
+                let retry2 = send_promo_request(&active, false)?;
+                status = retry2.0;
+                body = retry2.1;
+            }
+        }
+    }
+
+    if status == 403 {
+        let clean_body = sanitize_error_text(&body).trim().to_string();
+        eprintln!("[promo/redeem] Final HTTP 403 body: {clean_body}");
+        return Err(extract_cloud_error(&body, status));
     }
     if status >= 400 {
         return Err(extract_cloud_error(&body, status));
