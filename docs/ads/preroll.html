@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <title>Lainy Anime Tracker — Реклама</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #080a0f;
+      color: #eef3ff;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+    }
+    .shell {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      background: radial-gradient(circle at top right, rgba(168, 85, 247, 0.14), transparent 55%),
+                  radial-gradient(circle at bottom left, rgba(0, 229, 255, 0.12), transparent 55%),
+                  #080a0f;
+    }
+    .top-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      background: rgba(14, 19, 31, 0.92);
+      border-bottom: 1px solid #1e2a44;
+      flex: 0 0 auto;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(0, 229, 255, 0.12);
+      border: 1px solid rgba(0, 229, 255, 0.45);
+      color: #38bdf8;
+      font-size: 11.5px;
+      font-weight: 700;
+    }
+    .timer-pill {
+      padding: 5px 12px;
+      border-radius: 8px;
+      background: #141c30;
+      border: 1px solid #2b3b5e;
+      color: #eaf1ff;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .ad-stage {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 14px;
+      position: relative;
+    }
+    .ad-box {
+      width: 100%;
+      max-width: 720px;
+      min-height: 220px;
+      max-height: 100%;
+      border-radius: 12px;
+      background: rgba(18, 24, 41, 0.85);
+      border: 1px solid #23304f;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      position: relative;
+      padding: 10px;
+    }
+    #yandex_rtb_preroll {
+      width: 100%;
+      min-height: 180px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .ad-placeholder {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      text-align: center;
+      padding: 16px;
+      pointer-events: none;
+      color: #9fb2d4;
+      font-size: 13.5px;
+      line-height: 1.45;
+    }
+    .ad-placeholder strong {
+      color: #eef4ff;
+      font-size: 15px;
+    }
+    .progress-track {
+      width: 100%;
+      height: 3px;
+      background: #172036;
+      flex: 0 0 auto;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #00e5ff, #a855f7);
+      transition: width 1s linear;
+    }
+    .footer-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 14px;
+      background: #0e131f;
+      border-top: 1px solid #1e2a44;
+      flex: 0 0 auto;
+    }
+    .footer-note {
+      font-size: 12px;
+      color: #8da2c8;
+    }
+    .premium-btn {
+      height: 30px;
+      padding: 0 14px;
+      border: 0;
+      border-radius: 8px;
+      background: linear-gradient(90deg, #38bdf8, #a855f7);
+      color: #0b0f19;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .premium-btn:hover {
+      filter: brightness(1.08);
+    }
+  </style>
+  <script>window.yaContextCb = window.yaContextCb || [];</script>
+  <script src="https://yandex.ru/ads/system/context.js" async></script>
+</head>
+<body>
+  <div class="shell">
+    <div class="top-bar">
+      <span class="badge">Реклама • Яндекс РСЯ</span>
+      <span id="timerPill" class="timer-pill">Переход к серии через 10 с...</span>
+    </div>
+    <div class="ad-stage">
+      <div class="ad-box">
+        <div id="adPlaceholder" class="ad-placeholder">
+          <strong>Подготовка серии...</strong>
+          <span>Просмотр начнётся автоматически сразу после окончания таймера.</span>
+        </div>
+        <div id="yandex_rtb_preroll"></div>
+      </div>
+    </div>
+    <div class="progress-track">
+      <div id="progressFill" class="progress-fill"></div>
+    </div>
+    <div class="footer-bar">
+      <span class="footer-note">Подписка Premium отключает рекламу перед сериями</span>
+      <button id="premiumBtn" class="premium-btn" type="button">Убрать рекламу с Premium</button>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const TOTAL_SEC = 10;
+      let left = TOTAL_SEC;
+      let finished = false;
+      const timerPill = document.getElementById('timerPill');
+      const progressFill = document.getElementById('progressFill');
+      const placeholder = document.getElementById('adPlaceholder');
+      const premiumBtn = document.getElementById('premiumBtn');
+
+      function notifyParent(payload) {
+        try {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage(payload, '*');
+          }
+        } catch (_) {}
+        try {
+          if (window.ipc && typeof window.ipc.postMessage === 'function') {
+            window.ipc.postMessage(JSON.stringify(payload));
+          }
+        } catch (_) {}
+      }
+
+      function finish() {
+        if (finished) return;
+        finished = true;
+        clearInterval(interval);
+        progressFill.style.width = '100%';
+        timerPill.textContent = 'Запуск серии...';
+        notifyParent({ __lainyPrerollDone: true });
+      }
+
+      function updateTimer() {
+        const pct = Math.min(100, Math.round(((TOTAL_SEC - left) / TOTAL_SEC) * 100));
+        progressFill.style.width = pct + '%';
+        if (left <= 0) {
+          finish();
+        } else {
+          timerPill.textContent = 'Переход к серии через ' + left + ' с...';
+        }
+      }
+
+      updateTimer();
+      const interval = setInterval(function () {
+        left -= 1;
+        updateTimer();
+      }, 1000);
+
+      premiumBtn.addEventListener('click', function () {
+        notifyParent({ __lainyOpenProfile: true });
+      });
+
+      const params = new URLSearchParams(window.location.search);
+      const blockId = params.get('blockId') || 'R-A-20655289-1';
+
+      window.yaContextCb.push(function () {
+        try {
+          if (window.Ya && Ya.Context && Ya.Context.AdvManager) {
+            Ya.Context.AdvManager.render({
+              blockId: blockId,
+              renderTo: 'yandex_rtb_preroll',
+              darkTheme: true,
+              onRender: function () {
+                if (placeholder) placeholder.style.display = 'none';
+              },
+              onError: function () {
+                // Keep clean preparation placeholder; timer finishes automatically.
+              }
+            });
+          }
+        } catch (_) {}
+      });
+    })();
+  </script>
+</body>
+</html>

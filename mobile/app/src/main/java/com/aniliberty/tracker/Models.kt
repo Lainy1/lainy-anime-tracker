@@ -6,10 +6,12 @@ import org.json.JSONObject
 const val BASE_URL = "https://aniliberty.top"
 const val SHIKIMORI_BASE_URL = "https://shikimori.io"
 
-const val APP_USER_AGENT = "LainyAnimeTracker/1.9.0"
+const val APP_USER_AGENT = "LainyAnimeTracker/2.0.0"
 const val PAYMENT_API_URL = "https://lainy-pay.example.workers.dev"
 const val PAYMENT_RETURN_URL = "https://lainy1.github.io/lainy-anime-tracker/paid.html"
 const val PLAYER_VAST_TAG_URL = "https://lainy1.github.io/lainy-anime-tracker/vast.xml"
+const val YANDEX_REWARDED_AD_UNIT_ID = "R-M-20655289-1"
+const val YANDEX_DEMO_AD_UNIT_ID = "demo-rewarded-yandex"
 const val ADMIN_EMAIL = "aleksandrlapoha53@gmail.com"
 
 const val STATUS_WATCHING = "watching"
@@ -104,6 +106,9 @@ data class WatchedEntry(
     val status: String = STATUS_WATCHED,
     val currentEpisode: Int = 0,
     val timestampSec: Int = 0,
+    val lastPositionSec: Int = 0,
+    val durationSec: Int = 0,
+    val lastWatchedAt: Long = 0L,
     val rating: Int = 0,
     val note: String = "",
     val preferredDub: String = "",
@@ -113,6 +118,7 @@ data class WatchedEntry(
     val watchedEpisodes: List<Int> = emptyList()
 ) {
     fun effectiveTotalEpisodes(): Int = maxOf(totalEpisodes, episodesTotal ?: 0)
+    fun effectivePositionSec(): Int = if (lastPositionSec > 0) lastPositionSec else timestampSec
 
     fun toAnimeRelease(): AnimeRelease = AnimeRelease(
         id = id,
@@ -148,7 +154,11 @@ data class WatchedEntry(
         }
         put("status", normalizeStatus(status))
         put("current_episode", currentEpisode)
-        put("timestamp_sec", timestampSec)
+        val effPos = effectivePositionSec()
+        put("timestamp_sec", effPos)
+        put("last_position_sec", effPos)
+        put("duration_sec", durationSec.coerceAtLeast(0))
+        put("last_watched_at", lastWatchedAt.coerceAtLeast(0L))
         put("rating", if (rating in 1..10) rating else JSONObject.NULL)
         put("note", note)
         put("preferred_dub", preferredDub)
@@ -197,7 +207,10 @@ data class WatchedEntry(
                 genres = genresList,
                 status = normalizeStatus(obj.optStringOrNull("status")),
                 currentEpisode = obj.optInt("current_episode", 0).coerceAtLeast(0),
-                timestampSec = obj.optInt("timestamp_sec", 0).coerceAtLeast(0),
+                timestampSec = obj.optInt("last_position_sec", obj.optInt("timestamp_sec", 0)).coerceAtLeast(0),
+                lastPositionSec = obj.optInt("last_position_sec", obj.optInt("timestamp_sec", 0)).coerceAtLeast(0),
+                durationSec = obj.optInt("duration_sec", 0).coerceAtLeast(0),
+                lastWatchedAt = obj.optLong("last_watched_at", 0L).coerceAtLeast(0L),
                 rating = rawRating,
                 note = obj.optStringOrNull("note") ?: "",
                 preferredDub = obj.optStringOrNull("preferred_dub") ?: "",

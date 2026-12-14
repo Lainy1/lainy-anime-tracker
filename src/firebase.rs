@@ -9,7 +9,7 @@ use crate::firebase_config::FirebaseConfig;
 use crate::models::WatchedEntry;
 use crate::storage;
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.9.0";
+const USER_AGENT: &str = "LainyAnimeTracker/2.0.0";
 pub const CLOUD_BACKEND_URL: &str = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -466,6 +466,58 @@ fn extract_cloud_error(body: &str, status: u16) -> String {
     format!("Сервер вернул ошибку (HTTP {status})")
 }
 
+#[derive(Debug, Clone)]
+pub enum TwoFaCheckResult {
+    Trusted(String),
+    Untrusted(String),
+}
+
+/// POST ?route=api/2fa/check -> checks whether (uid, device_id, IP) is a trusted device
+pub fn check_admin_2fa_trusted(
+    uid: &str,
+    email: &str,
+    device_id: &str,
+) -> Result<TwoFaCheckResult, String> {
+    let url = format!("{CLOUD_BACKEND_URL}?route=api/2fa/check");
+    let payload = json!({
+        "uid": uid.trim(),
+        "email": email.trim().to_lowercase(),
+        "device_id": device_id.trim(),
+    })
+    .to_string();
+    let (status, body) = read_ureq_response(
+        agent()
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&payload),
+    )?;
+    if status >= 400 {
+        return Err(extract_cloud_error(&body, status));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка ответа 2FA check: {e}"))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(extract_cloud_error(&body, status));
+    }
+    if v.get("trusted").and_then(|x| x.as_bool()) == Some(true) {
+        let token = v
+            .get("session_2fa_token")
+            .or_else(|| v.get("token"))
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Сервер не вернул session_2fa_token".to_string())?
+            .to_string();
+        Ok(TwoFaCheckResult::Trusted(token))
+    } else {
+        let reason = v
+            .get("reason")
+            .and_then(|x| x.as_str())
+            .unwrap_or("new_device_or_ip")
+            .to_string();
+        Ok(TwoFaCheckResult::Untrusted(reason))
+    }
+}
+
 /// POST ?route=api/2fa/send -> returns verified admin UID
 pub fn send_admin_2fa_code(email: &str, uid: &str, action: &str) -> Result<String, String> {
     let url = format!("{CLOUD_BACKEND_URL}?route=api/2fa/send");
@@ -498,13 +550,21 @@ pub fn send_admin_2fa_code(email: &str, uid: &str, action: &str) -> Result<Strin
     Ok(resolved_uid)
 }
 
-/// POST ?route=api/2fa/verify -> returns session_2fa_token
-pub fn verify_admin_2fa_code(uid: &str, email: &str, code: &str) -> Result<String, String> {
+/// POST ?route=api/2fa/verify -> returns session_2fa_token and registers trusted device
+pub fn verify_admin_2fa_code(
+    uid: &str,
+    email: &str,
+    code: &str,
+    device_id: &str,
+    device_name: &str,
+) -> Result<String, String> {
     let url = format!("{CLOUD_BACKEND_URL}?route=api/2fa/verify");
     let payload = json!({
         "uid": uid.trim(),
         "email": email.trim().to_lowercase(),
         "code": code.trim(),
+        "device_id": device_id.trim(),
+        "device_name": device_name.trim(),
     })
     .to_string();
     let (status, body) = read_ureq_response(
@@ -522,7 +582,8 @@ pub fn verify_admin_2fa_code(uid: &str, email: &str, code: &str) -> Result<Strin
         return Err(extract_cloud_error(&body, status));
     }
     let token = v
-        .get("token")
+        .get("session_2fa_token")
+        .or_else(|| v.get("token"))
         .and_then(|x| x.as_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Сервер не вернул session_2fa_token".to_string())?
@@ -604,6 +665,22 @@ pub struct ProfileData {
     pub expires_at: u64,
     #[serde(default)]
     pub permanent: bool,
+    #[serde(default)]
+    pub hide_watching_status: bool,
+    #[serde(default)]
+    pub notify_new_episodes: bool,
+    #[serde(default)]
+    pub telegram_id: u64,
+    #[serde(default)]
+    pub watch_streak_days: u32,
+    #[serde(default)]
+    pub last_watch_date: String,
+    /// "default" | "cyberpunk_pink" | "emerald" | "gold"
+    #[serde(default)]
+    pub accent_theme: String,
+    /// "none" | "neon_cyber" | "emerald_pulse" | "solar_gold" | "aurora"
+    #[serde(default)]
+    pub avatar_frame: String,
 }
 
 impl ProfileData {
@@ -637,6 +714,71 @@ impl ProfileData {
         let left = self.expires_at.saturating_sub(now_unix());
         Some(left.div_ceil(86400))
     }
+
+    pub fn effective_accent_theme(&self) -> &str {
+        if !self.is_premium_active() {
+            return "default";
+        }
+        match self.accent_theme.trim() {
+            "cyberpunk_pink" => "cyberpunk_pink",
+            "emerald" => "emerald",
+            "gold" => "gold",
+            _ => "default",
+        }
+    }
+
+    pub fn effective_avatar_frame(&self) -> &str {
+        if !self.is_premium_active() {
+            return "none";
+        }
+        match self.avatar_frame.trim() {
+            "neon_cyber" => "neon_cyber",
+            "emerald_pulse" => "emerald_pulse",
+            "solar_gold" => "solar_gold",
+            "aurora" => "aurora",
+            _ => "none",
+        }
+    }
+
+    /// Updates `watch_streak_days` and `last_watch_date` for a watch event today (UTC YYYY-MM-DD).
+    /// Returns `true` if the streak or date changed and should be persisted to Firestore.
+    pub fn record_watch_today(&mut self) -> bool {
+        let (today, yesterday) = today_and_yesterday_ymd_utc();
+        if self.last_watch_date == today {
+            if self.watch_streak_days == 0 {
+                self.watch_streak_days = 1;
+                return true;
+            }
+            return false;
+        }
+        if self.last_watch_date == yesterday {
+            self.watch_streak_days = self.watch_streak_days.max(1).saturating_add(1);
+        } else {
+            self.watch_streak_days = 1;
+        }
+        self.last_watch_date = today;
+        true
+    }
+}
+
+fn unix_secs_to_ymd_utc(secs: i64) -> String {
+    let days = secs.div_euclid(86400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+pub fn today_and_yesterday_ymd_utc() -> (String, String) {
+    let now = now_unix() as i64;
+    (unix_secs_to_ymd_utc(now), unix_secs_to_ymd_utc(now - 86400))
 }
 
 pub fn profile_cache_path() -> std::path::PathBuf {
@@ -723,6 +865,13 @@ fn parse_profile_fields(fields: &serde_json::Value) -> ProfileData {
         tier: fv_string(fields, "subscription_tier").unwrap_or_default(),
         expires_at: fv_int(fields, "subscription_expires_at").unwrap_or(0),
         permanent: fv_bool(fields, "subscription_permanent").unwrap_or(false),
+        hide_watching_status: fv_bool(fields, "hide_watching_status").unwrap_or(false),
+        notify_new_episodes: fv_bool(fields, "notify_new_episodes").unwrap_or(false),
+        telegram_id: fv_int(fields, "telegram_id").unwrap_or(0),
+        watch_streak_days: fv_int(fields, "watch_streak_days").unwrap_or(0) as u32,
+        last_watch_date: fv_string(fields, "last_watch_date").unwrap_or_default(),
+        accent_theme: fv_string(fields, "accent_theme").unwrap_or_default(),
+        avatar_frame: fv_string(fields, "avatar_frame").unwrap_or_default(),
     }
 }
 
@@ -785,6 +934,217 @@ pub fn push_profile_fields(
         return Err(translate_firebase_error(&body));
     }
     Ok(active)
+}
+
+/// Saves `hide_watching_status` in `users/{uid}` and clears `current_watching` when enabling stealth mode.
+pub fn push_hide_watching_status(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    hide: bool,
+) -> Result<AuthSession, String> {
+    let mut mask = vec!["hide_watching_status"];
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "hide_watching_status".into(),
+        json!({ "booleanValue": hide }),
+    );
+    if hide {
+        mask.push("current_watching");
+        fields.insert("current_watching".into(), json!({ "nullValue": null }));
+    }
+    let query = mask
+        .iter()
+        .map(|m| format!("updateMask.fieldPaths={m}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let url = format!("{}?{}", firestore_doc_url(config, &session.user_id), query);
+    let payload = json!({ "fields": serde_json::Value::Object(fields) }).to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+/// Saves `notify_new_episodes` and `telegram_id` in `users/{uid}`.
+pub fn push_telegram_notify_settings(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    notify: bool,
+    telegram_id: u64,
+) -> Result<AuthSession, String> {
+    let mut mask = vec!["notify_new_episodes"];
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "notify_new_episodes".into(),
+        json!({ "booleanValue": notify }),
+    );
+    if telegram_id > 0 {
+        mask.push("telegram_id");
+        fields.insert(
+            "telegram_id".into(),
+            json!({ "integerValue": telegram_id.to_string() }),
+        );
+    }
+    let query = mask
+        .iter()
+        .map(|m| format!("updateMask.fieldPaths={m}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let url = format!("{}?{}", firestore_doc_url(config, &session.user_id), query);
+    let payload = json!({ "fields": serde_json::Value::Object(fields) }).to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+/// Saves `watch_streak_days` and `last_watch_date` (`YYYY-MM-DD`) in `users/{uid}`.
+pub fn push_watch_streak(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    streak_days: u32,
+    last_watch_date: &str,
+) -> Result<AuthSession, String> {
+    let url = format!(
+        "{}?updateMask.fieldPaths=watch_streak_days&updateMask.fieldPaths=last_watch_date",
+        firestore_doc_url(config, &session.user_id)
+    );
+    let payload = json!({
+        "fields": {
+            "watch_streak_days": { "integerValue": streak_days.to_string() },
+            "last_watch_date": { "stringValue": last_watch_date }
+        }
+    })
+    .to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+/// Saves Premium cosmetic preferences (`accent_theme` and `avatar_frame`) in `users/{uid}`.
+pub fn push_premium_cosmetics(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    accent_theme: &str,
+    avatar_frame: &str,
+) -> Result<AuthSession, String> {
+    let url = format!(
+        "{}?updateMask.fieldPaths=accent_theme&updateMask.fieldPaths=avatar_frame",
+        firestore_doc_url(config, &session.user_id)
+    );
+    let payload = json!({
+        "fields": {
+            "accent_theme": { "stringValue": accent_theme },
+            "avatar_frame": { "stringValue": avatar_frame }
+        }
+    })
+    .to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+/// POST ?route=api/promo/redeem -> activates a promo code using Firebase ID token
+pub fn redeem_promo_code(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    code: &str,
+) -> Result<(AuthSession, String), String> {
+    let clean_code = code.trim().to_uppercase();
+    if clean_code.is_empty() {
+        return Err("Введите промокод.".to_string());
+    }
+    let mut active = ensure_fresh_session(config, session)?;
+    let url = format!("{CLOUD_BACKEND_URL}?route=api/promo/redeem");
+    let payload = json!({
+        "code": clean_code,
+        "id_token": active.id_token,
+    })
+    .to_string();
+
+    let (mut status, mut body) = read_ureq_response(
+        agent()
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .set("Authorization", &format!("Bearer {}", active.id_token))
+            .send_string(&payload),
+    )?;
+    if status == 401 {
+        active = refresh_session(config, &active)?;
+        let retry_payload = json!({
+            "code": clean_code,
+            "id_token": active.id_token,
+        })
+        .to_string();
+        let retry = read_ureq_response(
+            agent()
+                .post(&url)
+                .set("Content-Type", "application/json")
+                .set("Authorization", &format!("Bearer {}", active.id_token))
+                .send_string(&retry_payload),
+        )?;
+        status = retry.0;
+        body = retry.1;
+    }
+    if status >= 400 {
+        return Err(extract_cloud_error(&body, status));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка ответа сервера: {e}"))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(extract_cloud_error(&body, status));
+    }
+    let msg = v
+        .get("message")
+        .and_then(|x| x.as_str())
+        .unwrap_or("Промокод успешно активирован!")
+        .to_string();
+    Ok((active, msg))
+}
+
+/// POST ?route=api/promo/create -> admin generates a one-time promo code (7/30/90 days)
+pub fn create_promo_code_via_cloud(
+    session_2fa_token: &str,
+    days: u64,
+) -> Result<String, AdminGrantError> {
+    let url = format!("{CLOUD_BACKEND_URL}?route=api/promo/create");
+    let payload = json!({
+        "session_2fa_token": session_2fa_token,
+        "days": days,
+    })
+    .to_string();
+    let (status, body) = read_ureq_response(
+        agent()
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .set("X-2FA-Token", session_2fa_token)
+            .send_string(&payload),
+    )
+    .map_err(AdminGrantError::Failed)?;
+    if status == 401 {
+        return Err(AdminGrantError::TokenExpired(extract_cloud_error(&body, status)));
+    }
+    if status >= 400 {
+        return Err(AdminGrantError::Failed(extract_cloud_error(&body, status)));
+    }
+    let v: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| AdminGrantError::Failed(format!("Ошибка ответа сервера: {e}")))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(AdminGrantError::Failed(extract_cloud_error(&body, status)));
+    }
+    let code = v
+        .get("code")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AdminGrantError::Failed("Сервер не вернул промокод".to_string()))?
+        .to_string();
+    Ok(code)
 }
 
 /// Admin: find a user's uid by email field (structured runQuery on `users`).
@@ -933,8 +1293,12 @@ pub struct FriendProfile {
     /// "accepted" | "pending_in" | "pending_out" | "" (search result)
     pub status: String,
     pub created_at: u64,
+    pub hide_watching_status: bool,
     pub current_watching: Option<CurrentWatchingInfo>,
     pub watching_list: Vec<FriendWatchingItem>,
+    pub all_entries: Vec<WatchedEntry>,
+    pub avatar_frame: String,
+    pub watch_streak_days: u32,
 }
 
 impl FriendProfile {
@@ -1003,24 +1367,29 @@ pub fn push_public_status(
     let now = now_unix();
     let watching_items = build_watching_items(entries);
 
-    let current = explicit_current.or_else(|| {
-        watching_items.first().map(|w| CurrentWatchingInfo {
-            title: w.title.clone(),
-            episode: w.current_episode,
-            episodes_total: w.episodes_total,
-            poster_url: w.poster_url.clone(),
-            updated_at: now,
-            shikimori_id: w.shikimori_id,
-            anime_id: w.anime_id,
-            source: w.source.clone(),
+    let current = if profile.hide_watching_status {
+        None
+    } else {
+        explicit_current.or_else(|| {
+            watching_items.first().map(|w| CurrentWatchingInfo {
+                title: w.title.clone(),
+                episode: w.current_episode,
+                episodes_total: w.episodes_total,
+                poster_url: w.poster_url.clone(),
+                updated_at: now,
+                shikimori_id: w.shikimori_id,
+                anime_id: w.anime_id,
+                source: w.source.clone(),
+            })
         })
-    });
+    };
 
     let nick = profile.nickname.trim();
     let mut mask = vec![
         "email",
         "is_premium",
         "last_seen",
+        "hide_watching_status",
         "current_watching",
         "watching_list",
     ];
@@ -1043,6 +1412,10 @@ pub fn push_public_status(
         json!({ "booleanValue": profile.is_premium_active() }),
     );
     fields.insert("last_seen".into(), json!({ "integerValue": now.to_string() }));
+    fields.insert(
+        "hide_watching_status".into(),
+        json!({ "booleanValue": profile.hide_watching_status }),
+    );
 
     if let Some(cw) = current {
         fields.insert(
@@ -1113,27 +1486,33 @@ fn parse_friend_user_doc(
     let tier = profile.effective_tier().to_string();
     let is_prem = fv_bool(fields, "is_premium").unwrap_or_else(|| profile.is_premium_active())
         || profile.is_premium_active();
-    let current_watching = fields
-        .get("current_watching")
-        .and_then(|v| v.get("mapValue"))
-        .and_then(|m| m.get("fields"))
-        .and_then(|f| {
-            let title = fv_string(f, "title").unwrap_or_default();
-            if title.trim().is_empty() {
-                None
-            } else {
-                Some(CurrentWatchingInfo {
-                    title,
-                    episode: fv_int(f, "episode").unwrap_or(0) as u32,
-                    episodes_total: fv_int(f, "episodes_total").unwrap_or(0) as u32,
-                    poster_url: fv_string(f, "poster_url").unwrap_or_default(),
-                    updated_at: fv_int(f, "updated_at").unwrap_or(0),
-                    shikimori_id: fv_int(f, "shikimori_id").unwrap_or(0),
-                    anime_id: fv_int(f, "anime_id").unwrap_or(0),
-                    source: fv_string(f, "source").unwrap_or_else(|| "AniLiberty".to_string()),
-                })
-            }
-        });
+    let hide_watching_status =
+        profile.hide_watching_status || fv_bool(fields, "hide_watching_status").unwrap_or(false);
+    let current_watching = if hide_watching_status {
+        None
+    } else {
+        fields
+            .get("current_watching")
+            .and_then(|v| v.get("mapValue"))
+            .and_then(|m| m.get("fields"))
+            .and_then(|f| {
+                let title = fv_string(f, "title").unwrap_or_default();
+                if title.trim().is_empty() {
+                    None
+                } else {
+                    Some(CurrentWatchingInfo {
+                        title,
+                        episode: fv_int(f, "episode").unwrap_or(0) as u32,
+                        episodes_total: fv_int(f, "episodes_total").unwrap_or(0) as u32,
+                        poster_url: fv_string(f, "poster_url").unwrap_or_default(),
+                        updated_at: fv_int(f, "updated_at").unwrap_or(0),
+                        shikimori_id: fv_int(f, "shikimori_id").unwrap_or(0),
+                        anime_id: fv_int(f, "anime_id").unwrap_or(0),
+                        source: fv_string(f, "source").unwrap_or_else(|| "AniLiberty".to_string()),
+                    })
+                }
+            })
+    };
 
     let mut watching_list = Vec::new();
     if let Some(vals) = fields
@@ -1160,6 +1539,10 @@ fn parse_friend_user_doc(
         }
     }
 
+    let all_entries: Vec<WatchedEntry> = fv_string(fields, "watched_json")
+        .and_then(|raw| serde_json::from_str::<Vec<WatchedEntry>>(&raw).ok())
+        .unwrap_or_default();
+
     FriendProfile {
         uid,
         nickname: profile.nickname,
@@ -1173,8 +1556,16 @@ fn parse_friend_user_doc(
             .unwrap_or(0),
         status,
         created_at,
+        hide_watching_status,
         current_watching,
         watching_list,
+        all_entries,
+        avatar_frame: if is_prem {
+            profile.avatar_frame
+        } else {
+            "none".to_string()
+        },
+        watch_streak_days: profile.watch_streak_days,
     }
 }
 

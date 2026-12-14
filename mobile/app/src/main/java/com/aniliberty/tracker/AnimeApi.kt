@@ -43,7 +43,7 @@ data class SearchReleasesResult(
 )
 
 object AnimeApi {
-    private const val USER_AGENT = "LainyAnimeTracker/1.9.0"
+    private const val USER_AGENT = "LainyAnimeTracker/2.0.0"
     private const val SHIKIMORI_TIMEOUT_MS = 12_000
     private const val SEARCH_PROXY_URL = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp"
     private const val ANILIBRIA_V3_BASE_URL = "https://api.anilibria.tv"
@@ -1755,5 +1755,211 @@ object AnimeApi {
         } finally {
             conn?.disconnect()
         }
+    }
+
+    // ===================== v2.0.0: Shikimori OAuth2 & user_rates sync =====================
+
+    fun buildShikimoriOAuthAuthorizeUrl(clientId: String, redirectUri: String = "urn:ietf:wg:oauth:2.0:oob"): String {
+        val cid = URLEncoder.encode(clientId.trim(), "UTF-8")
+        val ruri = URLEncoder.encode(redirectUri.trim().ifEmpty { "urn:ietf:wg:oauth:2.0:oob" }, "UTF-8")
+        return "$SHIKIMORI_BASE_URL/oauth/authorize?client_id=$cid&redirect_uri=$ruri&response_type=code&scope=user_rates"
+    }
+
+    private fun mapStatusToShikimori(status: String): String = when (normalizeStatus(status)) {
+        STATUS_WATCHING -> "watching"
+        STATUS_PLANNED -> "planned"
+        STATUS_DROPPED -> "dropped"
+        else -> "completed"
+    }
+
+    private fun executeShikimoriOAuthHttp(
+        urlStr: String,
+        method: String,
+        headers: Map<String, String> = emptyMap(),
+        body: String? = null
+    ): Pair<Int, String> {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = 12000
+                readTimeout = 12000
+                setRequestProperty("User-Agent", APP_USER_AGENT)
+                setRequestProperty("Accept", "application/json")
+                for ((k, v) in headers) setRequestProperty(k, v)
+                if (body != null) {
+                    doOutput = true
+                    outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                }
+            }
+            val code = conn.responseCode
+            val stream = if (code >= 400) conn.errorStream ?: conn.inputStream else conn.inputStream
+            val text = stream?.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() } ?: ""
+            code to text
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun parseShikimoriTokenResponse(
+        body: String,
+        clientId: String,
+        clientSecret: String,
+        redirectUri: String,
+        prevUserId: Long,
+        prevNickname: String
+    ): ShikimoriOAuthTokens {
+        val obj = JSONObject(body)
+        val accessToken = obj.optString("access_token", "").trim()
+        val refreshToken = obj.optString("refresh_token", "").trim()
+        if (accessToken.isEmpty() || refreshToken.isEmpty()) {
+            throw IllegalStateException("Shikimori не вернул access_token / refresh_token")
+        }
+        val expiresIn = obj.optLong("expires_in", 86400L)
+        return ShikimoriOAuthTokens(
+            clientId = clientId.trim(),
+            clientSecret = clientSecret.trim(),
+            redirectUri = redirectUri.trim().ifEmpty { "urn:ietf:wg:oauth:2.0:oob" },
+            accessToken = accessToken,
+            refreshToken = refreshToken,
+            expiresAtUnix = nowUnix() + expiresIn,
+            userId = prevUserId,
+            nickname = prevNickname
+        )
+    }
+
+    fun fetchShikimoriWhoami(accessToken: String): Pair<Long, String> {
+        val (code, body) = executeShikimoriOAuthHttp(
+            urlStr = "$SHIKIMORI_BASE_URL/api/users/whoami",
+            method = "GET",
+            headers = mapOf("Authorization" to "Bearer ${accessToken.trim()}")
+        )
+        if (code >= 400) throw IllegalStateException("Shikimori whoami HTTP $code")
+        val obj = JSONObject(body)
+        val uid = obj.optLong("id", 0L)
+        if (uid <= 0L) throw IllegalStateException("Не удалось определить user_id Shikimori")
+        val nick = obj.optString("nickname", "Shikimori").trim().ifEmpty { "Shikimori" }
+        return uid to nick
+    }
+
+    fun exchangeShikimoriOAuthCode(
+        clientId: String,
+        clientSecret: String,
+        redirectUri: String,
+        code: String
+    ): ShikimoriOAuthTokens {
+        val cid = clientId.trim()
+        val csec = clientSecret.trim()
+        val cleanCode = code.trim()
+        val ruri = redirectUri.trim().ifEmpty { "urn:ietf:wg:oauth:2.0:oob" }
+        if (cid.isEmpty() || csec.isEmpty()) {
+            throw IllegalArgumentException("Укажите Client ID и Client Secret приложения Shikimori.")
+        }
+        if (cleanCode.isEmpty()) {
+            throw IllegalArgumentException("Введите код авторизации Shikimori.")
+        }
+        val form = listOf(
+            "grant_type=authorization_code",
+            "client_id=${URLEncoder.encode(cid, "UTF-8")}",
+            "client_secret=${URLEncoder.encode(csec, "UTF-8")}",
+            "code=${URLEncoder.encode(cleanCode, "UTF-8")}",
+            "redirect_uri=${URLEncoder.encode(ruri, "UTF-8")}"
+        ).joinToString("&")
+        val (status, body) = executeShikimoriOAuthHttp(
+            urlStr = "$SHIKIMORI_BASE_URL/oauth/token",
+            method = "POST",
+            headers = mapOf("Content-Type" to "application/x-www-form-urlencoded"),
+            body = form
+        )
+        if (status >= 400) {
+            throw IllegalStateException("Ошибка OAuth Shikimori (HTTP $status): ${body.take(160)}")
+        }
+        val parsed = parseShikimoriTokenResponse(body, cid, csec, ruri, 0L, "")
+        val (uid, nick) = fetchShikimoriWhoami(parsed.accessToken)
+        return parsed.copy(userId = uid, nickname = nick)
+    }
+
+    fun refreshShikimoriOAuthToken(tokens: ShikimoriOAuthTokens): ShikimoriOAuthTokens {
+        if (tokens.clientId.isBlank() || tokens.clientSecret.isBlank() || tokens.refreshToken.isBlank()) {
+            throw IllegalStateException("Недостаточно данных для обновления токена Shikimori.")
+        }
+        val form = listOf(
+            "grant_type=refresh_token",
+            "client_id=${URLEncoder.encode(tokens.clientId.trim(), "UTF-8")}",
+            "client_secret=${URLEncoder.encode(tokens.clientSecret.trim(), "UTF-8")}",
+            "refresh_token=${URLEncoder.encode(tokens.refreshToken.trim(), "UTF-8")}"
+        ).joinToString("&")
+        val (status, body) = executeShikimoriOAuthHttp(
+            urlStr = "$SHIKIMORI_BASE_URL/oauth/token",
+            method = "POST",
+            headers = mapOf("Content-Type" to "application/x-www-form-urlencoded"),
+            body = form
+        )
+        if (status >= 400) {
+            throw IllegalStateException("Ошибка обновления токена Shikimori (HTTP $status)")
+        }
+        var refreshed = parseShikimoriTokenResponse(
+            body,
+            tokens.clientId,
+            tokens.clientSecret,
+            tokens.effectiveRedirectUri(),
+            tokens.userId,
+            tokens.nickname
+        )
+        if (refreshed.userId <= 0L) {
+            try {
+                val (uid, nick) = fetchShikimoriWhoami(refreshed.accessToken)
+                refreshed = refreshed.copy(userId = uid, nickname = nick)
+            } catch (_: Exception) {
+            }
+        }
+        return refreshed
+    }
+
+    fun syncShikimoriUserRate(
+        tokens: ShikimoriOAuthTokens,
+        shikimoriAnimeId: Long,
+        status: String,
+        episodes: Int,
+        score: Int = 0
+    ): ShikimoriOAuthTokens {
+        if (!tokens.isConnected() || shikimoriAnimeId <= 0L) return tokens
+        var active = if (nowUnix() + 120L >= tokens.expiresAtUnix) {
+            refreshShikimoriOAuthToken(tokens)
+        } else {
+            tokens
+        }
+        val rateObj = JSONObject().apply {
+            put("user_id", active.userId)
+            put("target_id", shikimoriAnimeId)
+            put("target_type", "Anime")
+            put("status", mapStatusToShikimori(status))
+            put("episodes", episodes.coerceAtLeast(0))
+            if (score in 1..10) put("score", score)
+        }
+        val payload = JSONObject().put("user_rate", rateObj).toString()
+        val url = "$SHIKIMORI_BASE_URL/api/v2/user_rates"
+
+        fun sendOnce(token: String): Pair<Int, String> = executeShikimoriOAuthHttp(
+            urlStr = url,
+            method = "POST",
+            headers = mapOf(
+                "Content-Type" to "application/json",
+                "Authorization" to "Bearer ${token.trim()}"
+            ),
+            body = payload
+        )
+
+        var (code, respBody) = sendOnce(active.accessToken)
+        if (code == 401) {
+            active = refreshShikimoriOAuthToken(active)
+            val retry = sendOnce(active.accessToken)
+            code = retry.first
+            respBody = retry.second
+        }
+        if (code >= 400) {
+            throw IllegalStateException("Shikimori user_rates HTTP $code: ${respBody.take(160)}")
+        }
+        return active
     }
 }

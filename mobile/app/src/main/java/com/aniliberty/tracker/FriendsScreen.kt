@@ -29,6 +29,8 @@ class FriendsScreen(
     private val pool: ExecutorService,
     private val getSession: () -> AuthSession?,
     private val setSession: (AuthSession) -> Unit,
+    private val getMyWatched: () -> List<WatchedEntry>,
+    private val onOpenAnime: (AnimeRelease, Int?) -> Unit,
     private val onAddPlanned: (FriendWatchingItem) -> Unit,
     private val onPendingCountChanged: (Int) -> Unit,
     private val onClose: () -> Unit
@@ -46,6 +48,7 @@ class FriendsScreen(
     private var friendsList: List<FriendProfile> = emptyList()
     private var searchResults: List<FriendProfile> = emptyList()
     private var selectedFriendUid: String? = null
+    private var friendDetailTab: Int = 0 // 0 = Смотрю, 1 = Общие аниме
     private var busy = false
 
     val isShown: Boolean get() = root.visibility == View.VISIBLE
@@ -371,15 +374,26 @@ class FriendsScreen(
             .start()
     }
 
-    private fun buildAvatar(f: FriendProfile, sizeDp: Int, borderHex: String): ImageView {
-        return ImageView(activity).apply {
+    private fun buildAvatar(f: FriendProfile, sizeDp: Int, borderHex: String): View {
+        val box = AnimatedFrameContainer(activity, 15).apply {
+            setFrameStyle(f.avatarFrame, f.isPremium, Color.parseColor(borderHex))
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp + 4), dp(sizeDp + 4)).apply { marginEnd = dp(10) }
+        }
+        val iv = ImageView(activity).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = rounded(Color.parseColor("#1D2640"), 14, Color.parseColor(borderHex))
-            clipRounded(this, 14)
+            background = rounded(Color.parseColor("#1D2640"), 12)
+            clipRounded(this, 12)
             val bmp = ProfileStore.decodeAvatar(f.avatarB64)
             if (bmp != null) setImageBitmap(bmp) else setImageResource(R.drawable.ic_header_logo)
-            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)).apply { marginEnd = dp(10) }
         }
+        box.addView(
+            iv,
+            android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        return box
     }
 
     private fun buildSearchRow(u: FriendProfile): LinearLayout {
@@ -481,7 +495,7 @@ class FriendsScreen(
     private fun buildAcceptedCard(f: FriendProfile): LinearLayout {
         val online = f.isOnlineRecently()
         val borderHex = when {
-            online && f.currentWatching != null -> "#4ADE80"
+            online && !f.hideWatchingStatus && f.currentWatching != null -> "#4ADE80"
             f.isPremium -> "#9B51E0"
             else -> "#263252"
         }
@@ -509,9 +523,18 @@ class FriendsScreen(
             top.addView(infoCol)
             addView(top)
 
-            // Current watching sub-card
+            // Current watching sub-card (or stealth neutral status)
             val cw = f.currentWatching
-            if (cw != null) {
+            if (f.hideWatchingStatus) {
+                val hiddenBox = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = rounded(Color.parseColor("#0F1422"), 12, Color.parseColor("#263252"))
+                    setPadding(dp(12), dp(9), dp(12), dp(9))
+                }
+                hiddenBox.addView(text("🕶 Статус просмотра скрыт", 12.5f, "#94A3B8"))
+                addView(hiddenBox, lp(10))
+            } else if (cw != null) {
                 val cwBox = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -549,6 +572,33 @@ class FriendsScreen(
                 }
                 cwCol.addView(text(epTxt, 12f, "#22D3EE"))
                 cwBox.addView(cwCol)
+                val openBtn = text("▶ Открыть", 11.5f, "#0B0E17", true).apply {
+                    background = rounded(Color.parseColor("#4ADE80"), 999)
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    setOnClickListener {
+                        val src = if (cw.source.equals("Shikimori", ignoreCase = true)) {
+                            AnimeSource.Shikimori
+                        } else {
+                            AnimeSource.AniLiberty
+                        }
+                        val rel = AnimeRelease(
+                            id = cw.animeId,
+                            source = src,
+                            mainTitle = cw.title,
+                            episodesTotal = cw.episodesTotal.takeIf { it > 0 },
+                            posterUrl = cw.posterUrl.ifBlank { null },
+                            thumbUrl = cw.posterUrl.ifBlank { null },
+                            shikimoriId = cw.shikimoriId.takeIf { it > 0L }
+                        )
+                        onOpenAnime(rel, cw.episode.takeIf { it > 0 })
+                    }
+                }
+                cwBox.addView(
+                    openBtn,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = dp(8)
+                    }
+                )
                 addView(cwBox, lp(10))
             }
 
@@ -563,6 +613,7 @@ class FriendsScreen(
                 setPadding(dp(12), dp(7), dp(12), dp(7))
                 setOnClickListener {
                     selectedFriendUid = f.uid
+                    friendDetailTab = 0
                     renderList()
                 }
             }
@@ -579,6 +630,120 @@ class FriendsScreen(
     }
 
     private fun renderFriendWatchingList(friend: FriendProfile) {
+        val myWatched = getMyWatched()
+        val common = ArrayList<Pair<WatchedEntry, WatchedEntry>>()
+        for (fe in friend.allEntries) {
+            val fKey = Storage.normalizeTitleKey(fe.title)
+            val fSh = fe.shikimoriId?.takeIf { it > 0L }
+            val match = myWatched.firstOrNull { me ->
+                (fSh != null && me.shikimoriId == fSh) ||
+                    (fKey.isNotEmpty() && Storage.normalizeTitleKey(me.title) == fKey)
+            }
+            if (match != null) common.add(match to fe)
+        }
+        val unionCount = (myWatched.size + friend.allEntries.size - common.size).coerceAtLeast(0)
+        val compatPct = if (unionCount > 0) ((common.size * 100.0) / unionCount).toInt() else 0
+
+        // Tab switcher: Смотрю / Общие аниме
+        val tabRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val tab0 = text("▶ Смотрю (${friend.watchingList.size})", 12.5f, if (friendDetailTab == 0) "#0B0E17" else "#DCE6FA", true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(
+                Color.parseColor(if (friendDetailTab == 0) "#22D3EE" else "#141A2B"),
+                999,
+                if (friendDetailTab == 0) null else Color.parseColor("#263252")
+            )
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setOnClickListener {
+                friendDetailTab = 0
+                renderList()
+            }
+        }
+        val tab1 = text("✦ Общие аниме (${common.size})", 12.5f, if (friendDetailTab == 1) "#0B0E17" else "#E9D5FF", true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(
+                Color.parseColor(if (friendDetailTab == 1) "#A855F7" else "#141A2B"),
+                999,
+                if (friendDetailTab == 1) null else Color.parseColor("#263252")
+            )
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setOnClickListener {
+                friendDetailTab = 1
+                renderList()
+            }
+        }
+        tabRow.addView(tab0, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        tabRow.addView(tab1, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
+        listContainer.addView(tabRow, lp(4))
+
+        if (friendDetailTab == 1) {
+            val summaryCard = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = rounded(Color.parseColor("#18122C"), 14, Color.parseColor("#A855F7"))
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            summaryCard.addView(text("✦ Совпадение вкусов: $compatPct% • Общих тайтлов: ${common.size}", 13.5f, "#E8BEFF", true))
+            summaryCard.addView(text("В вашем списке: ${myWatched.size} • У друга: ${friend.allEntries.size}", 11.5f, "#9CAAC4"), lp(3))
+            listContainer.addView(summaryCard, lp(10))
+
+            if (common.isEmpty()) {
+                listContainer.addView(text("Общих аниме пока не найдено.", 13.5f, "#8A98B4"), lp(10))
+                return
+            }
+            for ((idx, pair) in common.withIndex()) {
+                val (me, fe) = pair
+                val card = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = rounded(Color.parseColor("#141A2B"), 14, Color.parseColor("#263252"))
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                }
+                val poster = ImageView(activity).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = rounded(Color.parseColor("#1C2438"), 8)
+                    clipRounded(this, 8)
+                    layoutParams = LinearLayout.LayoutParams(dp(40), dp(56)).apply { marginEnd = dp(10) }
+                }
+                ImageLoader.loadInto(
+                    context = activity,
+                    url = me.thumbUrl ?: me.posterUrl,
+                    imageView = poster,
+                    maxWidthPx = 160,
+                    shikimoriId = me.shikimoriId,
+                    isThumb = true,
+                    title = me.title
+                )
+                card.addView(poster)
+
+                val col = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = dp(8)
+                    }
+                }
+                col.addView(text(me.title, 13.5f, "#F0F6FF", true).apply {
+                    maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+                })
+                val myR = if (me.rating in 1..10) "★ ${me.rating}" else "—"
+                val frR = if (fe.rating in 1..10) "★ ${fe.rating}" else "—"
+                col.addView(text("Вы: $myR  •  ${friend.displayName()}: $frR", 11.5f, "#FACC15"), lp(4))
+                card.addView(col)
+
+                val openBtn = text("Открыть", 11.5f, "#0B0E17", true).apply {
+                    background = rounded(Color.parseColor("#22D3EE"), 999)
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    setOnClickListener { onOpenAnime(me.toAnimeRelease(), null) }
+                }
+                card.addView(openBtn)
+                listContainer.addView(card, lp(8))
+                animateCardIn(card, idx)
+            }
+            return
+        }
+
         if (friend.watchingList.isEmpty()) {
             listContainer.addView(text("У друга пока нет тайтлов во вкладке «Смотрю».", 13.5f, "#8A98B4"), lp(10))
             return

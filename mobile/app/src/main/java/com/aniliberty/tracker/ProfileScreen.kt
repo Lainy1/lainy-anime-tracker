@@ -24,6 +24,7 @@ import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import java.io.ByteArrayOutputStream
@@ -45,7 +46,14 @@ object ProfileStore {
             tier = p.getString("tier", "free") ?: "free",
             expiresAt = p.getLong("expires", 0L),
             permanent = p.getBoolean("permanent", false),
-            grantedBy = p.getString("granted_by", "") ?: ""
+            grantedBy = p.getString("granted_by", "") ?: "",
+            hideWatchingStatus = p.getBoolean("hide_watching_status", false),
+            notifyNewEpisodes = p.getBoolean("notify_new_episodes", false),
+            telegramId = p.getLong("telegram_id", 0L),
+            watchStreakDays = p.getInt("watch_streak_days", 0),
+            lastWatchDate = p.getString("last_watch_date", "") ?: "",
+            accentTheme = p.getString("accent_theme", "default") ?: "default",
+            avatarFrame = p.getString("avatar_frame", "none") ?: "none"
         )
     }
 
@@ -57,6 +65,13 @@ object ProfileStore {
             .putLong("expires", pr.expiresAt)
             .putBoolean("permanent", pr.permanent)
             .putString("granted_by", pr.grantedBy)
+            .putBoolean("hide_watching_status", pr.hideWatchingStatus)
+            .putBoolean("notify_new_episodes", pr.notifyNewEpisodes)
+            .putLong("telegram_id", pr.telegramId)
+            .putInt("watch_streak_days", pr.watchStreakDays)
+            .putString("last_watch_date", pr.lastWatchDate)
+            .putString("accent_theme", pr.accentTheme)
+            .putString("avatar_frame", pr.avatarFrame)
             .apply()
     }
 
@@ -112,6 +127,167 @@ fun circleOutline(view: View) {
     view.clipToOutline = true
 }
 
+data class AccentPalette(
+    val primary: Int,
+    val secondary: Int,
+    val softBg: Int,
+    val textAccent: Int
+)
+
+fun accentPaletteFor(themeId: String): AccentPalette = when (themeId.trim()) {
+    "cyberpunk_pink" -> AccentPalette(
+        primary = Color.parseColor("#FF2E93"),
+        secondary = Color.parseColor("#D946EF"),
+        softBg = Color.parseColor("#3A1332"),
+        textAccent = Color.parseColor("#FFC2E2")
+    )
+    "emerald" -> AccentPalette(
+        primary = Color.parseColor("#10B981"),
+        secondary = Color.parseColor("#06B6D4"),
+        softBg = Color.parseColor("#0E332B"),
+        textAccent = Color.parseColor("#A7F3D0")
+    )
+    "gold" -> AccentPalette(
+        primary = Color.parseColor("#F59E0B"),
+        secondary = Color.parseColor("#F97316"),
+        softBg = Color.parseColor("#38250D"),
+        textAccent = Color.parseColor("#FDE68A")
+    )
+    else -> AccentPalette(
+        primary = Color.parseColor("#38BDF8"),
+        secondary = Color.parseColor("#A855F7"),
+        softBg = Color.parseColor("#10283B"),
+        textAccent = Color.parseColor("#A5F3FC")
+    )
+}
+
+fun avatarFrameGradientColors(frameId: String): IntArray? = when (frameId.trim()) {
+    "neon_cyber" -> intArrayOf(
+        Color.parseColor("#38BDF8"),
+        Color.parseColor("#D946EF"),
+        Color.parseColor("#FF2E93"),
+        Color.parseColor("#38BDF8")
+    )
+    "emerald_pulse" -> intArrayOf(
+        Color.parseColor("#10B981"),
+        Color.parseColor("#34D399"),
+        Color.parseColor("#06B6D4"),
+        Color.parseColor("#10B981")
+    )
+    "solar_gold" -> intArrayOf(
+        Color.parseColor("#FBBF24"),
+        Color.parseColor("#F97316"),
+        Color.parseColor("#F43F5E"),
+        Color.parseColor("#FBBF24")
+    )
+    "aurora" -> intArrayOf(
+        Color.parseColor("#A855F7"),
+        Color.parseColor("#3B82F6"),
+        Color.parseColor("#2DD4BF"),
+        Color.parseColor("#A855F7")
+    )
+    else -> null
+}
+
+/** Wraps an avatar ImageView and draws a smooth rotating SweepGradient frame for Premium users. */
+class AnimatedFrameContainer(
+    context: Context,
+    private val cornerRadiusDp: Int
+) : android.widget.FrameLayout(context) {
+    private var frameColors: IntArray? = null
+    private var fallbackStrokeColor: Int = Color.parseColor("#38BDF8")
+    private var angleDeg: Float = 0f
+    private var animator: android.animation.ValueAnimator? = null
+    private val ringPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        style = android.graphics.Paint.Style.STROKE
+    }
+    private val shaderMatrix = android.graphics.Matrix()
+    private val rectF = android.graphics.RectF()
+    private var cachedShader: android.graphics.SweepGradient? = null
+    private var cachedW = 0
+    private var cachedH = 0
+
+    init {
+        setWillNotDraw(false)
+    }
+
+    private fun dpF(v: Float): Float =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
+
+    fun setFrameStyle(frameId: String, isPremium: Boolean, fallbackColor: Int) {
+        fallbackStrokeColor = fallbackColor
+        val next = if (isPremium) avatarFrameGradientColors(frameId) else null
+        val changed = (frameColors == null) != (next == null) ||
+            (frameColors != null && next != null && !frameColors!!.contentEquals(next))
+        frameColors = next
+        cachedShader = null
+        val pad = if (next != null) dpF(3f).toInt() else dpF(1f).toInt()
+        setPadding(pad, pad, pad, pad)
+        if (changed) {
+            if (next != null && isAttachedToWindow) startAnim() else if (next == null) stopAnim()
+        } else if (next != null && isAttachedToWindow && animator == null) {
+            startAnim()
+        }
+        invalidate()
+    }
+
+    private fun startAnim() {
+        if (animator != null) return
+        animator = android.animation.ValueAnimator.ofFloat(0f, 360f).apply {
+            duration = 3200L
+            repeatCount = android.animation.ValueAnimator.INFINITE
+            interpolator = android.view.animation.LinearInterpolator()
+            addUpdateListener {
+                angleDeg = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    private fun stopAnim() {
+        animator?.cancel()
+        animator = null
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (frameColors != null) startAnim()
+    }
+
+    override fun onDetachedFromWindow() {
+        stopAnim()
+        super.onDetachedFromWindow()
+    }
+
+    override fun dispatchDraw(canvas: android.graphics.Canvas) {
+        super.dispatchDraw(canvas)
+        val w = width
+        val h = height
+        if (w <= 0 || h <= 0) return
+        val cols = frameColors
+        val strokeW = if (cols != null) dpF(2.8f) else dpF(1.1f)
+        ringPaint.strokeWidth = strokeW
+        val half = strokeW / 2f
+        rectF.set(half, half, w - half, h - half)
+        val radius = dpF(cornerRadiusDp.toFloat())
+        if (cols != null) {
+            if (cachedShader == null || cachedW != w || cachedH != h) {
+                cachedShader = android.graphics.SweepGradient(w / 2f, h / 2f, cols, null)
+                cachedW = w
+                cachedH = h
+            }
+            shaderMatrix.setRotate(angleDeg, w / 2f, h / 2f)
+            cachedShader?.setLocalMatrix(shaderMatrix)
+            ringPaint.shader = cachedShader
+        } else {
+            ringPaint.shader = null
+            ringPaint.color = fallbackStrokeColor
+        }
+        canvas.drawRoundRect(rectF, radius, radius, ringPaint)
+    }
+}
+
 /** Profile screen: avatar, nickname, plans, payment and admin panel. Built programmatically. */
 class ProfileScreen(
     private val activity: Activity,
@@ -122,6 +298,7 @@ class ProfileScreen(
     private val onProfileChanged: (UserProfile) -> Unit,
     private val onClose: () -> Unit,
     private val onAccount: () -> Unit,
+    private val onLogout: () -> Unit,
     private val pickAvatar: () -> Unit,
     private val getAdmin2FAToken: () -> String?,
     private val clearAdmin2FAToken: () -> Unit,
@@ -145,6 +322,11 @@ class ProfileScreen(
     private val content = LinearLayout(activity)
 
     private lateinit var avatarView: ImageView
+    private lateinit var avatarFrameBox: AnimatedFrameContainer
+    private lateinit var streakBadgeText: TextView
+    private lateinit var cosmeticsThemesRow: LinearLayout
+    private lateinit var cosmeticsFramesRow: LinearLayout
+    private lateinit var cosmeticsLockText: TextView
     private lateinit var nickEdit: EditText
     private lateinit var emailText: TextView
     private lateinit var tierText: TextView
@@ -153,6 +335,25 @@ class ProfileScreen(
     private lateinit var payBtn: TextView
     private lateinit var checkBtn: TextView
     private lateinit var planRow: LinearLayout
+    private lateinit var hideWatchingSwitch: Switch
+    private lateinit var notifyEpisodesSwitch: Switch
+    private lateinit var tgIdEdit: EditText
+    private lateinit var promoCodeEdit: EditText
+    private lateinit var promoNoticeText: TextView
+    private var updatingNotifySwitch = false
+    private var promoBusy = false
+    private lateinit var shikiOAuthCard: LinearLayout
+    private lateinit var shikiConnectedBox: LinearLayout
+    private lateinit var shikiConnectFormBox: LinearLayout
+    private lateinit var shikiStatusText: TextView
+    private lateinit var shikiNoticeText: TextView
+    private lateinit var shikiClientIdEdit: EditText
+    private lateinit var shikiClientSecretEdit: EditText
+    private lateinit var shikiCodeEdit: EditText
+    private var shikiOAuthBusy = false
+    private lateinit var adminContainer: LinearLayout
+    private lateinit var logoutBtn: TextView
+    private var updatingHideSwitch = false
     private var adminBox: LinearLayout? = null
     private var selectedPlan = 3
     private val planCardBgs = ArrayList<GradientDrawable>()
@@ -238,13 +439,23 @@ class ProfileScreen(
             background = rounded(Color.parseColor("#141A2B"), 16, Color.parseColor("#9B51E0"))
             setPadding(dp(12), dp(12), dp(12), dp(12))
         }
-        avatarView = ImageView(activity).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            background = rounded(Color.parseColor("#1D2640"), 16, Color.parseColor("#9B51E0"), 1)
-            clipRounded(this, 16)
+        avatarFrameBox = AnimatedFrameContainer(activity, 18).apply {
             setOnClickListener { pickAvatar() }
         }
-        userCard.addView(avatarView, LinearLayout.LayoutParams(dp(80), dp(80)).apply {
+        avatarView = ImageView(activity).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = rounded(Color.parseColor("#1D2640"), 15)
+            clipRounded(this, 15)
+            setOnClickListener { pickAvatar() }
+        }
+        avatarFrameBox.addView(
+            avatarView,
+            android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        userCard.addView(avatarFrameBox, LinearLayout.LayoutParams(dp(86), dp(86)).apply {
             marginEnd = dp(12)
         })
 
@@ -258,6 +469,17 @@ class ProfileScreen(
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
         rightCol.addView(emailText)
+
+        streakBadgeText = text("🔥 Ударный режим: 0 дн.", 11.5f, "#FDBA74", true).apply {
+            background = rounded(Color.parseColor("#301A0E"), 999, Color.parseColor("#F97316"))
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+        }
+        rightCol.addView(
+            streakBadgeText,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(5)
+            }
+        )
 
         nickEdit = EditText(activity).apply {
             hint = "Ваш никнейм"
@@ -288,6 +510,238 @@ class ProfileScreen(
         userCard.addView(rightCol)
         content.addView(userCard, lp(12))
 
+        // Privacy setting card: hide "Watching now" status (stealth mode)
+        val privacyCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#141A2B"), 14, Color.parseColor("#263252"))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        val privacyRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val privacyLabel = text("Скрывать статус \"Смотрю сейчас\" (режим невидимки)", 13.5f, "#F0F6FF", true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(10)
+            }
+        }
+        hideWatchingSwitch = Switch(activity).apply {
+            setOnCheckedChangeListener { _, isChecked ->
+                if (!updatingHideSwitch) {
+                    saveHideWatchingStatus(isChecked)
+                }
+            }
+        }
+        privacyRow.addView(privacyLabel)
+        privacyRow.addView(hideWatchingSwitch)
+        privacyCard.addView(privacyRow)
+        privacyCard.addView(
+            text("Друзья будут видеть «Статус просмотра скрыт» вместо текущего аниме и серии.", 12f, "#94A3B8"),
+            lp(6)
+        )
+        content.addView(privacyCard, lp(12))
+
+        // Telegram new-episode notifications card
+        val tgNotifyCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#141A2B"), 14, Color.parseColor("#22D3EE"))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        val tgRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        tgRow.addView(
+            text("🔔 Уведомлять в Telegram о новых сериях", 13.5f, "#F0F6FF", true).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(10)
+                }
+            }
+        )
+        notifyEpisodesSwitch = Switch(activity).apply {
+            setOnCheckedChangeListener { _, isChecked ->
+                if (!updatingNotifySwitch) {
+                    val parsedId = tgIdEdit.text?.toString()?.trim()?.toLongOrNull() ?: getProfile().telegramId
+                    saveTelegramNotify(isChecked, parsedId)
+                }
+            }
+        }
+        tgRow.addView(notifyEpisodesSwitch)
+        tgNotifyCard.addView(tgRow)
+
+        val tgIdRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        tgIdEdit = EditText(activity).apply {
+            hint = "Telegram ID (например, 7881379983)"
+            setHintTextColor(Color.parseColor("#7886A0"))
+            setTextColor(Color.parseColor("#F0F6FF"))
+            textSize = 13f
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_NUMBER
+            background = rounded(Color.parseColor("#0F1422"), 10, Color.parseColor("#263252"))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+        }
+        tgIdRow.addView(tgIdEdit, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        tgIdRow.addView(
+            text("Сохранить", 12f, "#0B0E17", true).apply {
+                background = rounded(Color.parseColor("#22D3EE"), 999)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setOnClickListener {
+                    val parsedId = tgIdEdit.text?.toString()?.trim()?.toLongOrNull() ?: 0L
+                    saveTelegramNotify(notifyEpisodesSwitch.isChecked, parsedId)
+                }
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8)
+            }
+        )
+        tgNotifyCard.addView(tgIdRow, lp(8))
+        content.addView(tgNotifyCard, lp(12))
+
+        // Promo code redemption card
+        val promoCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#141A2B"), 14, Color.parseColor("#A855F7"))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        promoCard.addView(text("🎟 Активировать промокод", 14f, "#E8BEFF", true))
+        val promoRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        promoCodeEdit = EditText(activity).apply {
+            hint = "LAINY-XXXX-XXXX"
+            setHintTextColor(Color.parseColor("#7886A0"))
+            setTextColor(Color.parseColor("#F0F6FF"))
+            textSize = 13.5f
+            isSingleLine = true
+            background = rounded(Color.parseColor("#0F1422"), 10, Color.parseColor("#263252"))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+        }
+        promoRow.addView(promoCodeEdit, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        promoRow.addView(
+            text("Активировать", 12f, "#FFFFFF", true).apply {
+                background = rounded(Color.parseColor("#8A3CD7"), 999)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setOnClickListener { redeemPromoCode() }
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8)
+            }
+        )
+        promoCard.addView(promoRow, lp(8))
+        promoNoticeText = text("", 12f, "#94A3B8").apply { visibility = View.GONE }
+        promoCard.addView(promoNoticeText, lp(6))
+        content.addView(promoCard, lp(12))
+
+        // Shikimori OAuth2 two-way progress sync card
+        shikiOAuthCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#141A2B"), 14, Color.parseColor("#22D3EE"))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        shikiOAuthCard.addView(text("🌸 Синхронизация со Shikimori (OAuth2)", 14.5f, "#F0F6FF", true))
+        shikiOAuthCard.addView(
+            text("При +1 серии, смене статуса или завершении серии прогресс автоматически отправляется в Shikimori (user_rates).", 11.5f, "#94A3B8"),
+            lp(4)
+        )
+
+        shikiConnectedBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        shikiStatusText = text("", 13f, "#4ADE80", true)
+        shikiConnectedBox.addView(shikiStatusText, lp(8))
+        val shikiConnectedRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        shikiConnectedRow.addView(
+            text("🔄 Обновить токен", 12f, "#DCE6FA", true).apply {
+                background = rounded(Color.parseColor("#18223A"), 999, Color.parseColor("#2C466C"))
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                setOnClickListener { refreshShikimoriToken() }
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(8)
+            }
+        )
+        shikiConnectedRow.addView(
+            text("Отвязать Shikimori", 12f, "#FFB4B4", true).apply {
+                background = rounded(Color.parseColor("#401826"), 999, Color.parseColor("#E16478"))
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                setOnClickListener {
+                    Storage.clearShikimoriOAuth(activity)
+                    shikiNoticeText.text = "Аккаунт Shikimori отвязан"
+                    shikiNoticeText.setTextColor(Color.parseColor("#94A3B8"))
+                    shikiNoticeText.visibility = View.VISIBLE
+                    refreshShikimoriViews()
+                }
+            }
+        )
+        shikiConnectedBox.addView(shikiConnectedRow, lp(8))
+        shikiOAuthCard.addView(shikiConnectedBox)
+
+        shikiConnectFormBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        shikiClientIdEdit = EditText(activity).apply {
+            hint = "OAuth Client ID"
+            setHintTextColor(Color.parseColor("#7886A0"))
+            setTextColor(Color.parseColor("#F0F6FF"))
+            textSize = 13f
+            isSingleLine = true
+            background = rounded(Color.parseColor("#0F1422"), 10, Color.parseColor("#263252"))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+        }
+        shikiClientSecretEdit = EditText(activity).apply {
+            hint = "OAuth Client Secret"
+            setHintTextColor(Color.parseColor("#7886A0"))
+            setTextColor(Color.parseColor("#F0F6FF"))
+            textSize = 13f
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            background = rounded(Color.parseColor("#0F1422"), 10, Color.parseColor("#263252"))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+        }
+        shikiCodeEdit = EditText(activity).apply {
+            hint = "Код авторизации OAuth"
+            setHintTextColor(Color.parseColor("#7886A0"))
+            setTextColor(Color.parseColor("#F0F6FF"))
+            textSize = 13f
+            isSingleLine = true
+            background = rounded(Color.parseColor("#0F1422"), 10, Color.parseColor("#263252"))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+        }
+        shikiConnectFormBox.addView(shikiClientIdEdit, lp(8))
+        shikiConnectFormBox.addView(shikiClientSecretEdit, lp(6))
+        shikiConnectFormBox.addView(
+            text("1. Открыть авторизацию Shikimori", 13f, "#0B0E17", true).apply {
+                gravity = Gravity.CENTER
+                background = rounded(Color.parseColor("#38BDF8"), 10)
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                setOnClickListener { openShikimoriAuthBrowser() }
+            },
+            lp(8)
+        )
+        shikiConnectFormBox.addView(shikiCodeEdit, lp(8))
+        shikiConnectFormBox.addView(
+            text("2. Подключить аккаунт Shikimori", 13f, "#FFFFFF", true).apply {
+                gravity = Gravity.CENTER
+                background = rounded(Color.parseColor("#8A3CD7"), 10)
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                setOnClickListener { connectShikimoriOAuth() }
+            },
+            lp(6)
+        )
+        shikiOAuthCard.addView(shikiConnectFormBox)
+
+        shikiNoticeText = text("", 12f, "#94A3B8").apply { visibility = View.GONE }
+        shikiOAuthCard.addView(shikiNoticeText, lp(6))
+        content.addView(shikiOAuthCard, lp(12))
+
         // Subscription info card
         val infoCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -299,6 +753,46 @@ class ProfileScreen(
         infoCard.addView(tierText)
         infoCard.addView(expiryText, lp(4))
         content.addView(infoCard, lp(12))
+
+        // v2.0.0 Stage 5: Premium Customization Card (Accent Theme + Animated Avatar Frame)
+        val cosmeticsCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#141A2B"), 14, Color.parseColor("#38BDF8"))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        val cosmeticsHeader = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        cosmeticsHeader.addView(text("🎨 Персонализация Premium", 14.5f, "#F0F6FF", true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        cosmeticsLockText = text("🔒 Premium", 11.5f, "#F59E0B", true)
+        cosmeticsHeader.addView(cosmeticsLockText)
+        cosmeticsCard.addView(cosmeticsHeader)
+
+        cosmeticsCard.addView(text("Акцентный цвет интерфейса:", 12f, "#94A3B8"), lp(8))
+        val themesScroll = android.widget.HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        cosmeticsThemesRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        themesScroll.addView(cosmeticsThemesRow)
+        cosmeticsCard.addView(themesScroll, lp(6))
+
+        cosmeticsCard.addView(text("Анимированная рамка аватара (видна друзьям):", 12f, "#94A3B8"), lp(10))
+        val framesScroll = android.widget.HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        cosmeticsFramesRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        framesScroll.addView(cosmeticsFramesRow)
+        cosmeticsCard.addView(framesScroll, lp(6))
+        content.addView(cosmeticsCard, lp(12))
 
         // Plans
         content.addView(text("✦ Подписка Premium (без рекламы в плеере)", 15f, "#F0F6FF", true), lp(16))
@@ -323,6 +817,20 @@ class ProfileScreen(
         content.addView(checkBtn, lp(8))
         payStatus = text("", 12.5f, "#94A3B8").apply { gravity = Gravity.CENTER_HORIZONTAL }
         content.addView(payStatus, lp(8))
+
+        adminContainer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        content.addView(adminContainer, lp(0))
+
+        // Unified "Выйти из аккаунта" button matching PC Danger style (#2B161E / #6E2838 / #F87171)
+        logoutBtn = text("Выйти из аккаунта", 13.5f, "#F87171", true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(Color.parseColor("#2B161E"), 12, Color.parseColor("#6E2838"), 1)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setOnClickListener { onLogout() }
+        }
+        content.addView(logoutBtn, lp(18))
 
         adminBox = null
         refreshViews()
@@ -433,7 +941,17 @@ class ProfileScreen(
         val pr = getProfile()
         val bmp = ProfileStore.decodeAvatar(pr.avatarB64)
         if (bmp != null) avatarView.setImageBitmap(bmp) else avatarView.setImageResource(R.drawable.ic_header_logo)
+        val isPrem = pr.isActive()
+        val pal = accentPaletteFor(pr.effectiveAccentTheme())
+        avatarFrameBox.setFrameStyle(pr.effectiveAvatarFrame(), isPrem, pal.primary)
+        streakBadgeText.text = "🔥 Ударный режим: ${pr.watchStreakDays} дн."
+        renderCosmeticsPickers(pr, isPrem)
         if (!nickEdit.hasFocus()) nickEdit.setText(pr.nickname)
+        if (::hideWatchingSwitch.isInitialized) {
+            updatingHideSwitch = true
+            hideWatchingSwitch.isChecked = pr.hideWatchingStatus
+            updatingHideSwitch = false
+        }
         emailText.text = if (s != null) "Почта: ${s.email}" else "Вы не вошли в аккаунт — войдите, чтобы сохранять профиль в облаке"
         tierText.text = "Тариф: ${pr.tierLabel()}"
         val now = nowUnix()
@@ -444,10 +962,288 @@ class ProfileScreen(
         }
         val isAdmin = s?.email?.trim()?.lowercase() == ADMIN_EMAIL
         if (isAdmin && adminBox == null) {
-            adminBox = buildAdminPanel().also { content.addView(it, lp(20)) }
+            adminBox = buildAdminPanel().also { adminContainer.addView(it, lp(20)) }
         } else if (!isAdmin && adminBox != null) {
-            content.removeView(adminBox)
+            adminContainer.removeView(adminBox)
             adminBox = null
+        }
+        logoutBtn.visibility = if (s != null) View.VISIBLE else View.GONE
+        updatingNotifySwitch = true
+        notifyEpisodesSwitch.isChecked = pr.notifyNewEpisodes
+        updatingNotifySwitch = false
+        if (tgIdEdit.text.isNullOrBlank() && pr.telegramId > 0L) {
+            tgIdEdit.setText(pr.telegramId.toString())
+        }
+        refreshShikimoriViews()
+    }
+
+    private fun renderCosmeticsPickers(pr: UserProfile, isPrem: Boolean) {
+        if (!::cosmeticsThemesRow.isInitialized) return
+        cosmeticsLockText.visibility = if (isPrem) View.GONE else View.VISIBLE
+        val activeTheme = pr.effectiveAccentTheme()
+        val activeFrame = pr.effectiveAvatarFrame()
+
+        val themes = listOf(
+            Triple("default", "Стандартный", "#38BDF8"),
+            Triple("cyberpunk_pink", "Киберпанк", "#FF2E93"),
+            Triple("emerald", "Изумрудный", "#10B981"),
+            Triple("gold", "Золотой", "#F59E0B")
+        )
+        cosmeticsThemesRow.removeAllViews()
+        for ((id, label, hex) in themes) {
+            val selected = activeTheme == id
+            val col = Color.parseColor(hex)
+            val btn = text("● $label", 12f, if (selected) "#FFFFFF" else hex, true).apply {
+                background = rounded(
+                    if (selected) Color.argb(65, Color.red(col), Color.green(col), Color.blue(col)) else Color.parseColor("#0F1422"),
+                    10,
+                    col,
+                    if (selected) 2 else 1
+                )
+                setPadding(dp(11), dp(7), dp(11), dp(7))
+                alpha = if (isPrem) 1f else 0.55f
+                setOnClickListener {
+                    if (!isPrem) {
+                        toast("Доступно только с подпиской Premium")
+                    } else {
+                        savePremiumCosmetics(id, activeFrame)
+                    }
+                }
+            }
+            cosmeticsThemesRow.addView(
+                btn,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(8)
+                }
+            )
+        }
+
+        val frames = listOf(
+            Triple("none", "Без рамки", "#94A3B8"),
+            Triple("neon_cyber", "Киберпанк", "#FF2E93"),
+            Triple("emerald_pulse", "Изумруд", "#10B981"),
+            Triple("solar_gold", "Золото", "#FBBF24"),
+            Triple("aurora", "Аврора", "#A855F7")
+        )
+        cosmeticsFramesRow.removeAllViews()
+        for ((id, label, hex) in frames) {
+            val selected = activeFrame == id
+            val col = Color.parseColor(hex)
+            val btn = text(label, 12f, if (selected) "#FFFFFF" else hex, true).apply {
+                background = rounded(
+                    if (selected) Color.argb(65, Color.red(col), Color.green(col), Color.blue(col)) else Color.parseColor("#0F1422"),
+                    10,
+                    col,
+                    if (selected) 2 else 1
+                )
+                setPadding(dp(11), dp(7), dp(11), dp(7))
+                alpha = if (isPrem) 1f else 0.55f
+                setOnClickListener {
+                    if (!isPrem) {
+                        toast("Доступно только с подпиской Premium")
+                    } else {
+                        savePremiumCosmetics(activeTheme, id)
+                    }
+                }
+            }
+            cosmeticsFramesRow.addView(
+                btn,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(8)
+                }
+            )
+        }
+    }
+
+    private fun savePremiumCosmetics(accentTheme: String, avatarFrame: String) {
+        val next = getProfile().copy(accentTheme = accentTheme, avatarFrame = avatarFrame)
+        ProfileStore.save(activity, next)
+        onProfileChanged(next)
+        refreshViews()
+        val s = getSession() ?: return
+        pool.execute {
+            when (val r = FirebaseClient.pushPremiumCosmetics(s, accentTheme, avatarFrame)) {
+                is ApiResult.Ok -> handler.post {
+                    setSession(r.value)
+                    toast("Оформление сохранено")
+                }
+                is ApiResult.Err -> handler.post { toast(r.message) }
+            }
+        }
+    }
+
+    private fun saveTelegramNotify(notify: Boolean, tgId: Long) {
+        val next = getProfile().copy(
+            notifyNewEpisodes = notify,
+            telegramId = if (tgId > 0L) tgId else getProfile().telegramId
+        )
+        onProfileChanged(next)
+        val s = getSession()
+        if (s == null) {
+            toast("Сохранено локально")
+            return
+        }
+        notifyEpisodesSwitch.isEnabled = false
+        pool.execute {
+            val res = FirebaseClient.saveTelegramNotifySettings(s, notify, next.telegramId)
+            handler.post {
+                notifyEpisodesSwitch.isEnabled = true
+                when (res) {
+                    is ApiResult.Ok -> {
+                        setSession(res.value)
+                        toast("Настройки Telegram-уведомлений сохранены")
+                    }
+                    is ApiResult.Err -> toast("Сохранено локально (${res.message})")
+                }
+            }
+        }
+    }
+
+    private fun redeemPromoCode() {
+        if (promoBusy) return
+        val s = getSession()
+        if (s == null) {
+            toast("Войдите в аккаунт для активации промокода")
+            return
+        }
+        val code = promoCodeEdit.text?.toString()?.trim()?.uppercase().orEmpty()
+        if (code.isEmpty()) {
+            promoNoticeText.text = "Введите промокод."
+            promoNoticeText.setTextColor(Color.parseColor("#F87171"))
+            promoNoticeText.visibility = View.VISIBLE
+            return
+        }
+        promoBusy = true
+        promoNoticeText.text = "Проверка промокода..."
+        promoNoticeText.setTextColor(Color.parseColor("#94A3B8"))
+        promoNoticeText.visibility = View.VISIBLE
+        pool.execute {
+            val res = FirebaseClient.redeemPromoCode(s, code)
+            handler.post {
+                promoBusy = false
+                when (res) {
+                    is ApiResult.Ok -> {
+                        setSession(res.value.first)
+                        promoCodeEdit.setText("")
+                        promoNoticeText.text = res.value.second
+                        promoNoticeText.setTextColor(Color.parseColor("#4ADE80"))
+                        promoNoticeText.visibility = View.VISIBLE
+                        toast(res.value.second)
+                        refresh(manual = false)
+                    }
+                    is ApiResult.Err -> {
+                        promoNoticeText.text = res.message
+                        promoNoticeText.setTextColor(Color.parseColor("#F87171"))
+                        promoNoticeText.visibility = View.VISIBLE
+                    }
+                }
+            }
+        }
+    }
+
+    private fun refreshShikimoriViews() {
+        val tokens = Storage.loadShikimoriOAuth(activity)
+        if (tokens.isConnected()) {
+            shikiConnectedBox.visibility = View.VISIBLE
+            shikiConnectFormBox.visibility = View.GONE
+            shikiStatusText.text = "✓ Подключено: ${tokens.nickname} (ID: ${tokens.userId})"
+            shikiOAuthCard.background = rounded(Color.parseColor("#141A2B"), 14, Color.parseColor("#4ADE80"))
+        } else {
+            shikiConnectedBox.visibility = View.GONE
+            shikiConnectFormBox.visibility = View.VISIBLE
+            shikiOAuthCard.background = rounded(Color.parseColor("#141A2B"), 14, Color.parseColor("#22D3EE"))
+            if (shikiClientIdEdit.text.isNullOrBlank() && tokens.clientId.isNotBlank()) {
+                shikiClientIdEdit.setText(tokens.clientId)
+            }
+            if (shikiClientSecretEdit.text.isNullOrBlank() && tokens.clientSecret.isNotBlank()) {
+                shikiClientSecretEdit.setText(tokens.clientSecret)
+            }
+        }
+    }
+
+    private fun openShikimoriAuthBrowser() {
+        val cid = shikiClientIdEdit.text?.toString()?.trim().orEmpty()
+        val csec = shikiClientSecretEdit.text?.toString()?.trim().orEmpty()
+        if (cid.isEmpty()) {
+            shikiNoticeText.text = "Введите Client ID приложения Shikimori (redirect_uri: urn:ietf:wg:oauth:2.0:oob)."
+            shikiNoticeText.setTextColor(Color.parseColor("#F87171"))
+            shikiNoticeText.visibility = View.VISIBLE
+            return
+        }
+        val prev = Storage.loadShikimoriOAuth(activity)
+        Storage.saveShikimoriOAuth(activity, prev.copy(clientId = cid, clientSecret = csec))
+        val url = AnimeApi.buildShikimoriOAuthAuthorizeUrl(cid, prev.effectiveRedirectUri())
+        try {
+            activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            shikiNoticeText.text = "Скопируйте код со страницы Shikimori и вставьте его в поле ниже."
+            shikiNoticeText.setTextColor(Color.parseColor("#4ADE80"))
+            shikiNoticeText.visibility = View.VISIBLE
+        } catch (_: Exception) {
+            toast("Не удалось открыть браузер")
+        }
+    }
+
+    private fun connectShikimoriOAuth() {
+        if (shikiOAuthBusy) return
+        val cid = shikiClientIdEdit.text?.toString()?.trim().orEmpty()
+        val csec = shikiClientSecretEdit.text?.toString()?.trim().orEmpty()
+        val code = shikiCodeEdit.text?.toString()?.trim().orEmpty()
+        val ruri = Storage.loadShikimoriOAuth(activity).effectiveRedirectUri()
+        shikiOAuthBusy = true
+        shikiNoticeText.text = "Подключение Shikimori..."
+        shikiNoticeText.setTextColor(Color.parseColor("#94A3B8"))
+        shikiNoticeText.visibility = View.VISIBLE
+        pool.execute {
+            try {
+                val tokens = AnimeApi.exchangeShikimoriOAuthCode(cid, csec, ruri, code)
+                Storage.saveShikimoriOAuth(activity, tokens)
+                handler.post {
+                    shikiOAuthBusy = false
+                    shikiCodeEdit.setText("")
+                    shikiNoticeText.text = "Shikimori подключён: ${tokens.nickname}"
+                    shikiNoticeText.setTextColor(Color.parseColor("#4ADE80"))
+                    shikiNoticeText.visibility = View.VISIBLE
+                    refreshShikimoriViews()
+                    toast("Shikimori подключён (${tokens.nickname})")
+                }
+            } catch (e: Exception) {
+                handler.post {
+                    shikiOAuthBusy = false
+                    shikiNoticeText.text = e.message ?: "Ошибка OAuth Shikimori"
+                    shikiNoticeText.setTextColor(Color.parseColor("#F87171"))
+                    shikiNoticeText.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
+    private fun refreshShikimoriToken() {
+        if (shikiOAuthBusy) return
+        val tokens = Storage.loadShikimoriOAuth(activity)
+        if (!tokens.isConnected()) return
+        shikiOAuthBusy = true
+        shikiNoticeText.text = "Обновление токена..."
+        shikiNoticeText.setTextColor(Color.parseColor("#94A3B8"))
+        shikiNoticeText.visibility = View.VISIBLE
+        pool.execute {
+            try {
+                val refreshed = AnimeApi.refreshShikimoriOAuthToken(tokens)
+                Storage.saveShikimoriOAuth(activity, refreshed)
+                handler.post {
+                    shikiOAuthBusy = false
+                    shikiNoticeText.text = "Токен Shikimori обновлён"
+                    shikiNoticeText.setTextColor(Color.parseColor("#4ADE80"))
+                    shikiNoticeText.visibility = View.VISIBLE
+                    refreshShikimoriViews()
+                }
+            } catch (e: Exception) {
+                handler.post {
+                    shikiOAuthBusy = false
+                    shikiNoticeText.text = e.message ?: "Ошибка обновления токена"
+                    shikiNoticeText.setTextColor(Color.parseColor("#F87171"))
+                    shikiNoticeText.visibility = View.VISIBLE
+                }
+            }
         }
     }
 
@@ -502,6 +1298,31 @@ class ProfileScreen(
                         }
                     }
                 } else toast("Аватар сохранён локально")
+            }
+        }
+    }
+
+    private fun saveHideWatchingStatus(hide: Boolean) {
+        onProfileChanged(getProfile().copy(hideWatchingStatus = hide))
+        val s = getSession()
+        if (s == null) {
+            toast(if (hide) "Режим невидимки включён локально" else "Режим невидимки выключен локально")
+            return
+        }
+        hideWatchingSwitch.isEnabled = false
+        pool.execute {
+            val res = FirebaseClient.pushHideWatchingStatus(s, hide)
+            handler.post {
+                hideWatchingSwitch.isEnabled = true
+                when (res) {
+                    is ApiResult.Ok -> {
+                        setSession(res.value)
+                        toast(if (hide) "Режим невидимки включён" else "Статус просмотра снова виден друзьям")
+                    }
+                    is ApiResult.Err -> {
+                        toast("Сохранено локально (${res.message})")
+                    }
+                }
             }
         }
     }
@@ -744,6 +1565,73 @@ class ProfileScreen(
         box.addView(grantBtn, lp(12))
         box.addView(revokeBtn, lp(8))
         box.addView(status, lp(8))
+
+        // Admin one-time promo code generator (7 / 30 / 90 days)
+        box.addView(text("🎟 Генератор одноразовых промокодов", 13.5f, "#E8B4FF", true), lp(14))
+        val promoGenOut = text("", 13f, "#4ADE80", true).apply { visibility = View.GONE }
+        val promoRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        fun generatePromo(promoDays: Int) {
+            fun execPromo(token: String) {
+                status.setTextColor(Color.parseColor("#9AA5B8"))
+                status.text = "Генерация промокода ($promoDays дн.)..."
+                pool.execute {
+                    val res = FirebaseClient.createPromoCodeViaCloud(token, promoDays)
+                    handler.post {
+                        when (res) {
+                            is AdminGrantResult.Ok -> {
+                                status.setTextColor(Color.parseColor("#78E1A5"))
+                                status.text = "Промокод на $promoDays дн. создан (нажмите на код, чтобы скопировать):"
+                                promoGenOut.text = res.message
+                                promoGenOut.visibility = View.VISIBLE
+                                promoGenOut.setOnClickListener {
+                                    val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("PromoCode", res.message))
+                                    toast("Промокод скопирован: ${res.message}")
+                                }
+                            }
+                            is AdminGrantResult.TokenExpired -> {
+                                clearAdmin2FAToken()
+                                requestAdmin2FA({ fresh -> execPromo(fresh) }, {
+                                    status.setTextColor(Color.parseColor("#E17878"))
+                                    status.text = "Подтверждение 2FA отменено."
+                                })
+                            }
+                            is AdminGrantResult.Err -> {
+                                status.setTextColor(Color.parseColor("#E17878"))
+                                status.text = res.message
+                            }
+                        }
+                    }
+                }
+            }
+            val tok = getAdmin2FAToken()
+            if (tok.isNullOrBlank()) {
+                requestAdmin2FA({ fresh -> execPromo(fresh) }, {
+                    status.setTextColor(Color.parseColor("#E17878"))
+                    status.text = "Подтверждение 2FA отменено."
+                })
+            } else {
+                execPromo(tok)
+            }
+        }
+        for (d in listOf(7, 30, 90)) {
+            promoRow.addView(
+                text("+ $d дн.", 12f, "#DCE6FA", true).apply {
+                    gravity = Gravity.CENTER
+                    background = rounded(Color.parseColor("#241A40"), 8, Color.parseColor("#A855F7"))
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    setOnClickListener { generatePromo(d) }
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (d != 90) marginEnd = dp(6)
+                }
+            )
+        }
+        box.addView(promoRow, lp(8))
+        box.addView(promoGenOut, lp(6))
         return box
     }
 }

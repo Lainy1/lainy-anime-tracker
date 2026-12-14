@@ -1,0 +1,10 @@
+# Authorized Digital Sellers (app-ads.txt) for Lainy Anime Tracker
+# Published at: https://lainy1.github.io/lainy-anime-tracker/app-ads.txt
+#
+# Инструкция для Рекламной сети Яндекса (РСЯ), приложение ID: 20655289
+# 1. Откройте кабинет РСЯ -> Приложения -> приложение 20655289 -> раздел «app-ads.txt».
+# 2. Скопируйте строку авторизованного продавца (формата: yandex.ru, <publisher_id>, DIRECT, <cert_id>).
+# 3. Вставьте её ниже новой строкой, сохраните и отправьте изменения в ветку main.
+#
+# Пример строки (замените на вашу строку из кабинета РСЯ):
+# yandex.ru, 000000, DIRECT, 0000000000000000

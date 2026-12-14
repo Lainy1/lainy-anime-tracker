@@ -1,6 +1,15 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val keystoreProperties = Properties().apply {
+    if (keystorePropertiesFile.exists()) {
+        keystorePropertiesFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -11,16 +20,22 @@ android {
         applicationId = "com.lainy.animetracker"
         minSdk = 24
         targetSdk = 36
-        versionCode = 18
-        versionName = "1.9.0"
+        versionCode = 19
+        versionName = "2.0.0"
     }
 
     signingConfigs {
         create("release") {
-            storeFile = file("release.jks")
-            storePassword = "LainyTracker#2026!PlayKey"
-            keyAlias = "lainy_key"
-            keyPassword = "LainyTracker#2026!PlayKey"
+            val storePath = keystoreProperties.getProperty("storeFile")?.trim().orEmpty()
+            val sPass = keystoreProperties.getProperty("storePassword")?.trim().orEmpty()
+            val alias = keystoreProperties.getProperty("keyAlias")?.trim().orEmpty()
+            val kPass = keystoreProperties.getProperty("keyPassword")?.trim().orEmpty()
+            if (storePath.isNotEmpty() && sPass.isNotEmpty() && alias.isNotEmpty() && kPass.isNotEmpty()) {
+                storeFile = rootProject.file(storePath)
+                storePassword = sPass
+                keyAlias = alias
+                keyPassword = kPass
+            }
         }
     }
 
@@ -32,7 +47,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("release")
+            val relSigning = signingConfigs.getByName("release")
+            if (relSigning.storeFile != null && relSigning.storeFile!!.exists()) {
+                signingConfig = relSigning
+            }
         }
     }
 
@@ -50,5 +68,5 @@ android {
 }
 
 dependencies {
-    // Pure Android Framework + Kotlin stdlib: zero heavy SDKs, minimal RAM & APK size
+    implementation("com.yandex.android:mobileads:7.8.0")
 }

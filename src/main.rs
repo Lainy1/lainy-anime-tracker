@@ -30,8 +30,8 @@ use models::{
     RelatedAnime, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const APP_VERSION: &str = "v1.9.0";
-const APP_VERSION_NUM: &str = "1.9.0";
+const APP_VERSION: &str = "v2.0.0";
+const APP_VERSION_NUM: &str = "2.0.0";
 const GITHUB_OWNER: &str = "Lainy1";
 const GITHUB_REPO: &str = "lainy-anime-tracker";
 const TELEGRAM_BOT_USERNAME: &str = "lainy_pay_bot";
@@ -210,11 +210,21 @@ struct PlayerIpcEvent {
     #[serde(default)]
     time: u32,
     #[serde(default)]
+    duration: u32,
+    #[serde(default)]
+    immediate: bool,
+    #[serde(default)]
     voice: Option<String>,
     #[serde(default)]
     save_dub: bool,
     #[serde(default)]
     browser_url: Option<String>,
+}
+
+enum ShikimoriOAuthMsg {
+    Connected(Result<storage::ShikimoriOAuthTokens, String>),
+    Refreshed(Result<storage::ShikimoriOAuthTokens, String>),
+    RateSynced(Result<storage::ShikimoriOAuthTokens, String>),
 }
 
 enum FirebaseMsg {
@@ -258,6 +268,9 @@ enum ProfileMsg {
     Saved(Result<AuthSession, String>),
     PaymentCreated(Result<(String, String), String>),
     AdminResult(Result<String, firebase::AdminGrantError>),
+    PromoRedeemed(Result<(AuthSession, String), String>),
+    PromoCreated(Result<String, firebase::AdminGrantError>),
+    TelegramNotifySaved(Result<AuthSession, String>),
 }
 
 struct Pending2FALogin {
@@ -276,8 +289,52 @@ struct PendingAdminGrant {
 }
 
 enum TwoFaMsg {
+    DeviceChecked(Result<firebase::TwoFaCheckResult, String>),
     CodeSent(Result<String, String>),
     Verified(Result<String, String>),
+}
+
+#[derive(Clone, Copy)]
+enum UnifiedButtonStyle {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+fn unified_action_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    style: UnifiedButtonStyle,
+    enabled: bool,
+    full_width: bool,
+) -> egui::Response {
+    let (fill, stroke, text_color) = match style {
+        UnifiedButtonStyle::Primary => (
+            Color32::from_rgb(124, 58, 237),  // #7C3AED
+            Color32::from_rgb(139, 92, 246),  // #8B5CF6
+            Color32::WHITE,
+        ),
+        UnifiedButtonStyle::Secondary => (
+            Color32::from_rgb(30, 34, 51),    // #1E2233
+            Color32::from_rgb(42, 45, 61),    // #2A2D3D
+            Color32::from_rgb(203, 213, 225), // #CBD5E1
+        ),
+        UnifiedButtonStyle::Danger => (
+            Color32::from_rgb(43, 22, 30),    // #2B161E
+            Color32::from_rgb(110, 40, 56),   // #6E2838
+            Color32::from_rgb(248, 113, 113), // #F87171
+        ),
+    };
+    let btn = egui::Button::new(RichText::new(label).size(13.5).strong().color(text_color))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
+        .rounding(Rounding::same(12.0));
+    let min_size = if full_width {
+        Vec2::new(ui.available_width(), 40.0)
+    } else {
+        Vec2::new(0.0, 34.0)
+    };
+    ui.add_enabled(enabled, btn.min_size(min_size))
 }
 
 enum FriendsMsg {
@@ -436,13 +493,17 @@ struct AniLibertyApp {
     friends_busy: bool,
     friends_notice: Option<(String, bool)>,
     selected_friend_uid: Option<String>,
+    friend_detail_tab: usize,
     friend_avatars: HashMap<String, TextureHandle>,
     friends_tx: Sender<FriendsMsg>,
     friends_rx: Receiver<FriendsMsg>,
     last_friends_refresh: Instant,
 
-    // v1.8.1: Admin Telegram 2FA (session_2fa_token kept strictly in memory)
+    // v1.8.1 / v2.0.0: Admin Telegram 2FA + Trusted Device (session_2fa_token kept strictly in memory)
+    device_id: String,
+    device_name: String,
     admin_2fa_token: Option<String>,
+    two_fa_checking_device: bool,
     show_2fa_modal: bool,
     two_fa_code_buf: String,
     two_fa_busy: bool,
@@ -454,6 +515,35 @@ struct AniLibertyApp {
     pending_admin_grant: Option<PendingAdminGrant>,
     two_fa_tx: Sender<TwoFaMsg>,
     two_fa_rx: Receiver<TwoFaMsg>,
+
+    // v2.0.0 Stage 3: Timecode tracking + Shikimori OAuth2 two-way sync
+    last_player_ep: u32,
+    last_player_pos_sec: u32,
+    last_player_dur_sec: u32,
+    shikimori_oauth: storage::ShikimoriOAuthTokens,
+    shiki_client_id_buf: String,
+    shiki_client_secret_buf: String,
+    shiki_code_buf: String,
+    shiki_oauth_busy: bool,
+    shiki_oauth_notice: Option<(String, bool)>,
+    shiki_oauth_tx: Sender<ShikimoriOAuthMsg>,
+    shiki_oauth_rx: Receiver<ShikimoriOAuthMsg>,
+
+    // v2.0.0 Stage 4: Promo codes & Telegram new-episode notifications
+    promo_code_buf: String,
+    promo_busy: bool,
+    promo_notice: Option<(String, bool)>,
+    admin_generated_promo: Option<String>,
+    tg_id_buf: String,
+
+    // v2.0.0 Stage 5: Planned Roulette + Premium theme tracking
+    roulette_short_only: bool,
+    show_roulette_modal: bool,
+    roulette_candidates: Vec<WatchedEntry>,
+    roulette_target_idx: usize,
+    roulette_started_at: Option<Instant>,
+    roulette_finished: bool,
+    applied_accent_theme: String,
 }
 
 impl AniLibertyApp {
@@ -476,6 +566,10 @@ impl AniLibertyApp {
         let (calendar_tx, calendar_rx) = mpsc::channel();
         let (profile_tx, profile_rx) = mpsc::channel();
         let (friends_tx, friends_rx) = mpsc::channel();
+        let (shiki_oauth_tx, shiki_oauth_rx) = mpsc::channel();
+        let shikimori_oauth = storage::load_shikimori_oauth();
+        let shiki_client_id_buf = shikimori_oauth.client_id.clone();
+        let shiki_client_secret_buf = shikimori_oauth.client_secret.clone();
         let (two_fa_tx, two_fa_rx) = mpsc::channel();
         let (poster_queue_tx, poster_queue_rx) = mpsc::channel::<PosterJob>();
 
@@ -526,6 +620,8 @@ impl AniLibertyApp {
             ctx_upd.request_repaint();
         });
 
+        let device_id = storage::load_or_create_device_id();
+        let device_name = storage::device_name();
         let firebase_cfg = FirebaseConfig::load(&storage::data_dir());
         let loaded_session = firebase::load_session();
         let (session, pending_2fa_login, startup_2fa_uid, startup_2fa_email) = match loaded_session {
@@ -549,6 +645,11 @@ impl AniLibertyApp {
         let need_startup_2fa = pending_2fa_login.is_some();
         let profile = firebase::load_profile_cache();
         let profile_nick_buf = profile.nickname.clone();
+        let tg_id_buf = if profile.telegram_id > 0 {
+            profile.telegram_id.to_string()
+        } else {
+            String::new()
+        };
         let avatar_tex = load_avatar_texture(&cc.egui_ctx, &profile.avatar);
         let app_logo = load_app_logo(&cc.egui_ctx);
         let sync_meta = storage::load_sync_meta();
@@ -681,12 +782,16 @@ impl AniLibertyApp {
             friends_busy: false,
             friends_notice: None,
             selected_friend_uid: None,
+            friend_detail_tab: 0,
             friend_avatars: HashMap::new(),
             friends_tx,
             friends_rx,
             last_friends_refresh: Instant::now() - Duration::from_secs(120),
+            device_id,
+            device_name,
             admin_2fa_token: None,
-            show_2fa_modal: need_startup_2fa,
+            two_fa_checking_device: need_startup_2fa,
+            show_2fa_modal: false,
             two_fa_code_buf: String::new(),
             two_fa_busy: false,
             two_fa_notice: None,
@@ -697,10 +802,33 @@ impl AniLibertyApp {
             pending_admin_grant: None,
             two_fa_tx,
             two_fa_rx,
+            last_player_ep: 0,
+            last_player_pos_sec: 0,
+            last_player_dur_sec: 0,
+            shikimori_oauth,
+            shiki_client_id_buf,
+            shiki_client_secret_buf,
+            shiki_code_buf: String::new(),
+            shiki_oauth_busy: false,
+            shiki_oauth_notice: None,
+            shiki_oauth_tx,
+            shiki_oauth_rx,
+            promo_code_buf: String::new(),
+            promo_busy: false,
+            promo_notice: None,
+            admin_generated_promo: None,
+            tg_id_buf,
+            roulette_short_only: false,
+            show_roulette_modal: false,
+            roulette_candidates: Vec::new(),
+            roulette_target_idx: 0,
+            roulette_started_at: None,
+            roulette_finished: false,
+            applied_accent_theme: String::new(),
         };
 
         if need_startup_2fa {
-            app.send_2fa_code_async(&cc.egui_ctx, "login");
+            app.check_2fa_device_async(&cc.egui_ctx);
         } else if app.session.is_some() && app.firebase_cfg.is_configured() {
             app.auto_sync_async(&cc.egui_ctx);
             app.refresh_profile_async(&cc.egui_ctx);
@@ -943,13 +1071,40 @@ impl AniLibertyApp {
                         }
                         match ev.kind.as_str() {
                             "progress" => {
-                                self.record_player_progress(ctx, ev.episode, ev.time, false);
+                                self.last_player_ep = ev.episode;
+                                self.last_player_pos_sec = ev.time;
+                                if ev.duration > 0 {
+                                    self.last_player_dur_sec = ev.duration;
+                                }
+                                self.record_player_progress(
+                                    ctx,
+                                    ev.episode,
+                                    ev.time,
+                                    ev.duration,
+                                    false,
+                                    ev.immediate,
+                                );
                             }
                             "ended" => {
-                                self.record_player_progress(ctx, ev.episode, ev.time, true);
+                                self.last_player_ep = ev.episode;
+                                self.last_player_pos_sec = 0;
+                                if ev.duration > 0 {
+                                    self.last_player_dur_sec = ev.duration;
+                                }
+                                self.record_player_progress(
+                                    ctx,
+                                    ev.episode,
+                                    ev.time,
+                                    ev.duration,
+                                    true,
+                                    true,
+                                );
                             }
                             "episode_change" => {
-                                self.record_player_progress(ctx, ev.episode, 0, false);
+                                self.last_player_ep = ev.episode;
+                                self.last_player_pos_sec = 0;
+                                self.last_player_dur_sec = 0;
+                                self.record_player_progress(ctx, ev.episode, 0, 0, false, false);
                             }
                             "voice_change" => {
                                 if ev.save_dub {
@@ -958,7 +1113,14 @@ impl AniLibertyApp {
                                     }
                                 }
                                 if ev.episode > 0 {
-                                    self.record_player_progress(ctx, ev.episode, ev.time, false);
+                                    self.record_player_progress(
+                                        ctx,
+                                        ev.episode,
+                                        ev.time,
+                                        ev.duration,
+                                        false,
+                                        false,
+                                    );
                                 }
                             }
                             "open_external" => {
@@ -1041,6 +1203,53 @@ impl AniLibertyApp {
             }
         }
 
+        while let Ok(msg) = self.shiki_oauth_rx.try_recv() {
+            match msg {
+                ShikimoriOAuthMsg::Connected(Ok(tokens)) => {
+                    self.shiki_oauth_busy = false;
+                    self.shiki_code_buf.clear();
+                    self.shiki_client_id_buf = tokens.client_id.clone();
+                    self.shiki_client_secret_buf = tokens.client_secret.clone();
+                    self.shikimori_oauth = tokens;
+                    let _ = storage::save_shikimori_oauth(&self.shikimori_oauth);
+                    self.shiki_oauth_notice = Some((
+                        format!("Подключено: {}", self.shikimori_oauth.nickname),
+                        false,
+                    ));
+                    self.toast = Some((
+                        format!("Shikimori подключён ({})", self.shikimori_oauth.nickname),
+                        Instant::now() + Duration::from_secs(4),
+                    ));
+                }
+                ShikimoriOAuthMsg::Connected(Err(err)) => {
+                    self.shiki_oauth_busy = false;
+                    self.shiki_oauth_notice = Some((err, true));
+                }
+                ShikimoriOAuthMsg::Refreshed(Ok(tokens)) => {
+                    self.shiki_oauth_busy = false;
+                    self.shikimori_oauth = tokens;
+                    let _ = storage::save_shikimori_oauth(&self.shikimori_oauth);
+                    self.shiki_oauth_notice =
+                        Some(("Токен Shikimori обновлён".to_string(), false));
+                }
+                ShikimoriOAuthMsg::Refreshed(Err(err)) => {
+                    self.shiki_oauth_busy = false;
+                    self.shiki_oauth_notice = Some((err, true));
+                }
+                ShikimoriOAuthMsg::RateSynced(Ok(tokens)) => {
+                    if tokens.shikimori_access_token != self.shikimori_oauth.shikimori_access_token
+                        || tokens.expires_at_unix != self.shikimori_oauth.expires_at_unix
+                    {
+                        self.shikimori_oauth = tokens;
+                        let _ = storage::save_shikimori_oauth(&self.shikimori_oauth);
+                    }
+                }
+                ShikimoriOAuthMsg::RateSynced(Err(err)) => {
+                    self.shiki_oauth_notice = Some((format!("Ошибка синхронизации: {err}"), true));
+                }
+            }
+        }
+
         while let Ok(msg) = self.profile_rx.try_recv() {
             match msg {
                 ProfileMsg::Loaded(Ok((fresh_sess, prof))) => {
@@ -1054,6 +1263,9 @@ impl AniLibertyApp {
                     }
                     if self.profile_nick_buf.trim().is_empty() && !prof.nickname.is_empty() {
                         self.profile_nick_buf = prof.nickname.clone();
+                    }
+                    if self.tg_id_buf.trim().is_empty() && prof.telegram_id > 0 {
+                        self.tg_id_buf = prof.telegram_id.to_string();
                     }
                     self.profile = prof;
                     firebase::save_profile_cache(&self.profile);
@@ -1121,11 +1333,79 @@ impl AniLibertyApp {
                     self.pending_admin_grant = None;
                     self.admin_notice = Some((err, true));
                 }
+                ProfileMsg::PromoRedeemed(Ok((fresh_sess, msg))) => {
+                    self.promo_busy = false;
+                    self.promo_code_buf.clear();
+                    self.session = Some(fresh_sess.clone());
+                    let _ = firebase::save_session(&fresh_sess);
+                    self.promo_notice = Some((msg.clone(), false));
+                    self.toast = Some((msg, Instant::now() + Duration::from_secs(5)));
+                    self.refresh_profile_async(ctx);
+                }
+                ProfileMsg::PromoRedeemed(Err(err)) => {
+                    self.promo_busy = false;
+                    self.promo_notice = Some((err, true));
+                }
+                ProfileMsg::PromoCreated(Ok(code)) => {
+                    self.admin_busy = false;
+                    self.admin_generated_promo = Some(code.clone());
+                    self.admin_notice = Some((format!("Промокод создан: {code}"), false));
+                }
+                ProfileMsg::PromoCreated(Err(firebase::AdminGrantError::TokenExpired(err))) => {
+                    self.admin_busy = false;
+                    self.admin_2fa_token = None;
+                    self.admin_notice = Some((err, true));
+                }
+                ProfileMsg::PromoCreated(Err(firebase::AdminGrantError::Failed(err))) => {
+                    self.admin_busy = false;
+                    self.admin_notice = Some((err, true));
+                }
+                ProfileMsg::TelegramNotifySaved(Ok(fresh_sess)) => {
+                    self.profile_busy = false;
+                    self.session = Some(fresh_sess.clone());
+                    let _ = firebase::save_session(&fresh_sess);
+                    firebase::save_profile_cache(&self.profile);
+                    self.profile_notice = Some((
+                        "Настройки Telegram-уведомлений сохранены".to_string(),
+                        false,
+                    ));
+                }
+                ProfileMsg::TelegramNotifySaved(Err(err)) => {
+                    self.profile_busy = false;
+                    self.profile_notice = Some((err, true));
+                }
             }
         }
 
         while let Ok(msg) = self.two_fa_rx.try_recv() {
             match msg {
+                TwoFaMsg::DeviceChecked(Ok(firebase::TwoFaCheckResult::Trusted(token))) => {
+                    self.two_fa_checking_device = false;
+                    self.two_fa_busy = false;
+                    self.admin_2fa_token = Some(token);
+                    self.show_2fa_modal = false;
+                    self.two_fa_code_buf.clear();
+                    self.two_fa_notice = None;
+                    if let Some(pending) = self.pending_2fa_login.take() {
+                        self.complete_login_session(
+                            ctx,
+                            pending.session,
+                            pending.cloud_entries,
+                            pending.cloud_updated_at,
+                            pending.from_startup,
+                        );
+                    }
+                }
+                TwoFaMsg::DeviceChecked(Ok(firebase::TwoFaCheckResult::Untrusted(_))) => {
+                    self.two_fa_checking_device = false;
+                    self.show_2fa_modal = true;
+                    self.send_2fa_code_async(ctx, "login");
+                }
+                TwoFaMsg::DeviceChecked(Err(_)) => {
+                    self.two_fa_checking_device = false;
+                    self.show_2fa_modal = true;
+                    self.send_2fa_code_async(ctx, "login");
+                }
                 TwoFaMsg::CodeSent(Ok(resolved_uid)) => {
                     self.two_fa_busy = false;
                     if !resolved_uid.is_empty() {
@@ -1289,8 +1569,9 @@ impl AniLibertyApp {
                             cloud_updated_at,
                             from_startup: false,
                         });
-                        self.show_2fa_modal = true;
-                        self.send_2fa_code_async(ctx, "login");
+                        self.show_2fa_modal = false;
+                        self.two_fa_checking_device = true;
+                        self.check_2fa_device_async(ctx);
                     } else {
                         self.complete_login_session(
                             ctx,
@@ -1834,6 +2115,10 @@ impl AniLibertyApp {
         self.show_refresh_modal = false;
         self.refresh_target = None;
 
+        self.last_player_ep = 0;
+        self.last_player_pos_sec = 0;
+        self.last_player_dur_sec = 0;
+
         if release.shikimori_id == Some(0) {
             release.shikimori_id = None;
         }
@@ -1843,15 +2128,21 @@ impl AniLibertyApp {
                     release.shikimori_id = Some(sh_id);
                 }
             }
+            let now_ts = firebase::now_unix();
+            self.watched[idx].last_watched_at = now_ts;
             if self.watched[idx].has_new_episode {
                 self.watched[idx].has_new_episode = false;
-                self.mark_dirty_and_save(ctx);
             }
             if self.watched[idx].current_episode > 0 {
+                let pos = self.watched[idx].effective_position_sec();
                 self.pending_resume_episode = Some(self.watched[idx].current_episode);
-                self.pending_resume_sec = self.watched[idx].timestamp_sec;
+                self.pending_resume_sec = pos;
+                self.last_player_ep = self.watched[idx].current_episode;
+                self.last_player_pos_sec = pos;
+                self.last_player_dur_sec = self.watched[idx].duration_sec;
             }
             self.current_note_buffer = self.watched[idx].note.clone();
+            self.mark_dirty_and_save(ctx);
         }
 
         self.detail_anim_at = Instant::now();
@@ -1878,6 +2169,24 @@ impl AniLibertyApp {
 
     fn close_detail(&mut self, ctx: &egui::Context) {
         self.flush_current_note(ctx);
+        if let Some(wv) = &self.player_webview {
+            let _ = wv.evaluate_script(
+                "window.__lainyFlushProgress && window.__lainyFlushProgress();",
+            );
+        }
+        if self.last_player_ep > 0 {
+            self.record_player_progress(
+                ctx,
+                self.last_player_ep,
+                self.last_player_pos_sec,
+                self.last_player_dur_sec,
+                false,
+                true,
+            );
+        }
+        self.last_player_ep = 0;
+        self.last_player_pos_sec = 0;
+        self.last_player_dur_sec = 0;
         if self.is_player_fullscreen {
             self.set_player_fullscreen(ctx, false);
         }
@@ -1910,18 +2219,35 @@ impl AniLibertyApp {
 
     fn set_entry_status(&mut self, ctx: &egui::Context, release: &AnimeRelease, new_status: &str) {
         let norm = normalize_status(new_status);
-        if let Some(idx) = self.find_watched_index(release) {
+        let sync_target = if let Some(idx) = self.find_watched_index(release) {
             if self.watched[idx].status != norm {
                 self.watched[idx].status = norm.clone();
                 if norm == STATUS_WATCHING {
                     self.watched[idx].has_new_episode = false;
                 }
                 self.mark_dirty_and_save(ctx);
+                Some((
+                    self.watched[idx].shikimori_id.or_else(|| release.effective_shikimori_id()),
+                    norm,
+                    self.watched[idx].current_episode,
+                    self.watched[idx].rating,
+                ))
+            } else {
+                None
             }
         } else {
-            self.watched
-                .push(WatchedEntry::from_release_with_status(release, &norm));
+            let entry = WatchedEntry::from_release_with_status(release, &norm);
+            let sh_id = entry.shikimori_id.or_else(|| release.effective_shikimori_id());
+            let ep = entry.current_episode;
+            let rating = entry.rating;
+            self.watched.push(entry);
             self.mark_dirty_and_save(ctx);
+            Some((sh_id, norm, ep, rating))
+        };
+        if let Some((Some(sh_id), status_str, ep, rating)) = sync_target {
+            if sh_id > 0 {
+                self.sync_shikimori_rate_async(ctx, sh_id, status_str, ep, rating);
+            }
         }
     }
 
@@ -1972,7 +2298,9 @@ impl AniLibertyApp {
         ctx: &egui::Context,
         episode: u32,
         time_sec: u32,
+        duration_sec: u32,
         ended: bool,
+        immediate_push: bool,
     ) {
         let release = match &self.screen {
             Screen::Detail(r) => r.clone(),
@@ -1990,6 +2318,7 @@ impl AniLibertyApp {
         };
 
         let ep_count_hint = self.al_episodes.len() as u32;
+        let now_ts = firebase::now_unix();
         let entry = &mut self.watched[idx];
         if entry.status == STATUS_PLANNED {
             entry.status = STATUS_WATCHING.to_string();
@@ -1999,7 +2328,13 @@ impl AniLibertyApp {
             entry.episodes_total = Some(ep_count_hint);
         }
         entry.current_episode = episode;
-        entry.timestamp_sec = if ended { 0 } else { time_sec };
+        let saved_pos = if ended { 0 } else { time_sec };
+        entry.timestamp_sec = saved_pos;
+        entry.last_position_sec = saved_pos;
+        if duration_sec > 0 {
+            entry.duration_sec = duration_sec;
+        }
+        entry.last_watched_at = now_ts;
         entry.has_new_episode = false;
         if ended && !entry.watched_episodes.contains(&episode) {
             entry.watched_episodes.push(episode);
@@ -2012,11 +2347,19 @@ impl AniLibertyApp {
         if completed_season {
             entry.status = STATUS_WATCHED.to_string();
             entry.timestamp_sec = 0;
+            entry.last_position_sec = 0;
             self.toast = Some((
                 "Сезон завершён! Перенесено в «Просмотрено»".to_string(),
                 Instant::now() + Duration::from_secs(4),
             ));
         }
+
+        let sh_id = entry
+            .shikimori_id
+            .or_else(|| release.effective_shikimori_id())
+            .unwrap_or(0);
+        let sh_status = entry.status.clone();
+        let sh_rating = entry.rating;
 
         let cw_info = firebase::CurrentWatchingInfo {
             title: entry.title.clone(),
@@ -2027,17 +2370,184 @@ impl AniLibertyApp {
                 .clone()
                 .or_else(|| entry.thumb_url.clone())
                 .unwrap_or_default(),
-            updated_at: firebase::now_unix(),
-            shikimori_id: entry.shikimori_id.unwrap_or(0),
+            updated_at: now_ts,
+            shikimori_id: sh_id,
             anime_id: entry.id,
             source: match entry.source {
                 AnimeSource::Shikimori => "Shikimori".to_string(),
                 AnimeSource::AniLiberty => "AniLiberty".to_string(),
             },
         };
+        let _ = entry;
+        self.record_watch_streak_today(ctx);
 
+        if immediate_push {
+            self.mark_dirty_and_save_immediate(ctx);
+        } else {
+            self.mark_dirty_and_save(ctx);
+        }
+        self.sync_public_status_async(ctx, Some(cw_info));
+
+        if ended && sh_id > 0 {
+            self.sync_shikimori_rate_async(ctx, sh_id, sh_status, episode, sh_rating);
+        }
+    }
+
+    fn increment_episode_at(&mut self, ctx: &egui::Context, idx: usize) {
+        if idx >= self.watched.len() {
+            return;
+        }
+        let now_ts = firebase::now_unix();
+        let total = self.watched[idx].effective_total_episodes();
+        let next_ep = if total > 0 {
+            (self.watched[idx].current_episode + 1).min(total)
+        } else {
+            self.watched[idx].current_episode + 1
+        };
+        let finished = total > 0 && next_ep >= total;
+        {
+            let entry = &mut self.watched[idx];
+            entry.current_episode = next_ep;
+            entry.timestamp_sec = 0;
+            entry.last_position_sec = 0;
+            entry.last_watched_at = now_ts;
+            entry.has_new_episode = false;
+            if !entry.watched_episodes.contains(&next_ep) {
+                entry.watched_episodes.push(next_ep);
+                entry.watched_episodes.sort_unstable();
+            }
+            entry.status = if finished {
+                STATUS_WATCHED.to_string()
+            } else {
+                STATUS_WATCHING.to_string()
+            };
+        }
+        let sh_id = self.watched[idx].shikimori_id.unwrap_or(0);
+        let sh_status = self.watched[idx].status.clone();
+        let sh_rating = self.watched[idx].rating;
+        let cw_info = firebase::CurrentWatchingInfo {
+            title: self.watched[idx].title.clone(),
+            episode: next_ep,
+            episodes_total: total,
+            poster_url: self.watched[idx]
+                .poster_url
+                .clone()
+                .or_else(|| self.watched[idx].thumb_url.clone())
+                .unwrap_or_default(),
+            updated_at: now_ts,
+            shikimori_id: sh_id,
+            anime_id: self.watched[idx].id,
+            source: match self.watched[idx].source {
+                AnimeSource::Shikimori => "Shikimori".to_string(),
+                AnimeSource::AniLiberty => "AniLiberty".to_string(),
+            },
+        };
         self.mark_dirty_and_save(ctx);
         self.sync_public_status_async(ctx, Some(cw_info));
+        if sh_id > 0 {
+            self.sync_shikimori_rate_async(ctx, sh_id, sh_status, next_ep, sh_rating);
+        }
+        if finished {
+            self.toast = Some((
+                "Сезон завершён! Перенесено в «Просмотрено»".to_string(),
+                Instant::now() + Duration::from_secs(4),
+            ));
+        }
+    }
+
+    fn find_continue_watching_entry(&self) -> Option<WatchedEntry> {
+        let mut best: Option<&WatchedEntry> = None;
+        for e in &self.watched {
+            let st = normalize_status(&e.status);
+            if st == STATUS_DROPPED {
+                continue;
+            }
+            let has_activity = e.last_watched_at > 0
+                || (st == STATUS_WATCHING && (e.current_episode > 0 || e.effective_position_sec() > 0));
+            if !has_activity {
+                continue;
+            }
+            match best {
+                None => best = Some(e),
+                Some(cur) => {
+                    if e.last_watched_at > cur.last_watched_at
+                        || (e.last_watched_at == cur.last_watched_at
+                            && st == STATUS_WATCHING
+                            && normalize_status(&cur.status) != STATUS_WATCHING)
+                    {
+                        best = Some(e);
+                    }
+                }
+            }
+        }
+        best.cloned()
+    }
+
+    fn mark_dirty_and_save_immediate(&mut self, ctx: &egui::Context) {
+        self.mark_dirty_and_save(ctx);
+        if self.session.is_some() && self.firebase_cfg.is_configured() {
+            self.dirty_push_deadline = Some(Instant::now());
+            ctx.request_repaint();
+        }
+    }
+
+    fn connect_shikimori_oauth_async(&mut self, ctx: &egui::Context) {
+        let cid = self.shiki_client_id_buf.trim().to_string();
+        let csec = self.shiki_client_secret_buf.trim().to_string();
+        let code = self.shiki_code_buf.trim().to_string();
+        let ruri = self.shikimori_oauth.effective_redirect_uri().to_string();
+        self.shiki_oauth_busy = true;
+        self.shiki_oauth_notice = Some(("Подключение Shikimori...".to_string(), false));
+        let tx = self.shiki_oauth_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = api::exchange_shikimori_oauth_code(&cid, &csec, &ruri, &code);
+            let _ = tx.send(ShikimoriOAuthMsg::Connected(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn refresh_shikimori_oauth_async(&mut self, ctx: &egui::Context) {
+        if !self.shikimori_oauth.is_connected() {
+            return;
+        }
+        self.shiki_oauth_busy = true;
+        self.shiki_oauth_notice = Some(("Обновление токена...".to_string(), false));
+        let tokens = self.shikimori_oauth.clone();
+        let tx = self.shiki_oauth_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = api::refresh_shikimori_oauth_token(&tokens);
+            let _ = tx.send(ShikimoriOAuthMsg::Refreshed(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn sync_shikimori_rate_async(
+        &self,
+        ctx: &egui::Context,
+        shikimori_anime_id: u64,
+        status: String,
+        episodes: u32,
+        score: Option<u8>,
+    ) {
+        if !self.shikimori_oauth.is_connected() || shikimori_anime_id == 0 {
+            return;
+        }
+        let tokens = self.shikimori_oauth.clone();
+        let tx = self.shiki_oauth_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = api::sync_shikimori_user_rate(
+                &tokens,
+                shikimori_anime_id,
+                &status,
+                episodes,
+                score,
+            );
+            let _ = tx.send(ShikimoriOAuthMsg::RateSynced(res));
+            ctx_clone.request_repaint();
+        });
     }
 
     fn remove_watched_at(&mut self, ctx: &egui::Context, idx: usize) {
@@ -2206,13 +2716,22 @@ impl AniLibertyApp {
         if !self.firebase_cfg.is_configured() {
             return;
         }
+        // Stealth mode: do not update public current_watching on player open / episode switch
+        if self.profile.hide_watching_status && explicit_current.is_some() {
+            return;
+        }
         let cfg = self.firebase_cfg.clone();
         let profile = self.profile.clone();
         let entries = self.watched.clone();
         let tx = self.friends_tx.clone();
         let ctx_clone = ctx.clone();
         thread::spawn(move || {
-            let res = firebase::push_public_status(&cfg, &session, &profile, &entries, explicit_current);
+            let effective_current = if profile.hide_watching_status {
+                None
+            } else {
+                explicit_current
+            };
+            let res = firebase::push_public_status(&cfg, &session, &profile, &entries, effective_current);
             let _ = tx.send(FriendsMsg::PublicStatusPushed(res));
             ctx_clone.request_repaint();
         });
@@ -2445,6 +2964,37 @@ impl AniLibertyApp {
         }
     }
 
+    fn check_2fa_device_async(&mut self, ctx: &egui::Context) {
+        self.two_fa_checking_device = true;
+        self.two_fa_busy = true;
+        let email = if !self.two_fa_email.is_empty() {
+            self.two_fa_email.clone()
+        } else if let Some(ref p) = self.pending_2fa_login {
+            p.session.email.clone()
+        } else if let Some(ref s) = self.session {
+            s.email.clone()
+        } else {
+            firebase::ADMIN_EMAIL.to_string()
+        };
+        let uid = if !self.two_fa_uid.is_empty() {
+            self.two_fa_uid.clone()
+        } else if let Some(ref p) = self.pending_2fa_login {
+            p.session.user_id.clone()
+        } else if let Some(ref s) = self.session {
+            s.user_id.clone()
+        } else {
+            String::new()
+        };
+        let device_id = self.device_id.clone();
+        let tx = self.two_fa_tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let res = firebase::check_admin_2fa_trusted(&uid, &email, &device_id);
+            let _ = tx.send(TwoFaMsg::DeviceChecked(res));
+            ctx_c.request_repaint();
+        });
+    }
+
     fn send_2fa_code_async(&mut self, ctx: &egui::Context, action: &str) {
         self.two_fa_action = action.to_string();
         self.two_fa_busy = true;
@@ -2493,10 +3043,12 @@ impl AniLibertyApp {
         } else {
             firebase::ADMIN_EMAIL.to_string()
         };
+        let device_id = self.device_id.clone();
+        let device_name = self.device_name.clone();
         let tx = self.two_fa_tx.clone();
         let ctx_c = ctx.clone();
         thread::spawn(move || {
-            let res = firebase::verify_admin_2fa_code(&uid, &email, &code);
+            let res = firebase::verify_admin_2fa_code(&uid, &email, &code, &device_id, &device_name);
             let _ = tx.send(TwoFaMsg::Verified(res));
             ctx_c.request_repaint();
         });
@@ -2541,6 +3093,7 @@ impl AniLibertyApp {
         storage::clear_sync_meta();
         self.session = None;
         self.admin_2fa_token = None;
+        self.two_fa_checking_device = false;
         self.pending_2fa_login = None;
         self.pending_admin_grant = None;
         self.show_2fa_modal = false;
@@ -2728,33 +3281,354 @@ impl AniLibertyApp {
         self.grouped_entries_for_tab_filtered(tab, None, false)
     }
 
-    fn pick_random_planned(&mut self, ctx: &egui::Context) {
+    fn start_planned_roulette(&mut self, ctx: &egui::Context) {
         let planned: Vec<WatchedEntry> = self
             .watched
             .iter()
             .filter(|w| normalize_status(&w.status) == STATUS_PLANNED)
+            .filter(|w| {
+                if !self.roulette_short_only {
+                    true
+                } else {
+                    let ep = w.effective_total_episodes();
+                    ep > 0 && ep <= 13
+                }
+            })
             .cloned()
             .collect();
-        if planned.len() < 2 {
+        if planned.is_empty() {
+            let msg = if self.roulette_short_only {
+                "В списке «В планах» нет коротких тайтлов (до 13 серий)."
+            } else {
+                "Список «В планах» пуст."
+            };
+            self.toast = Some((msg.to_string(), Instant::now() + Duration::from_secs(3)));
             return;
         }
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as usize)
             .unwrap_or(0);
-        let mut idx = (nanos ^ (nanos >> 16) ^ planned.len().wrapping_mul(2654435761)) % planned.len();
-        if let Some(ref prev) = self.last_random_title {
-            if planned[idx].title == *prev {
-                idx = (idx + 1) % planned.len();
+        let mut idx =
+            (nanos ^ (nanos >> 16) ^ planned.len().wrapping_mul(2654435761)) % planned.len();
+        if planned.len() > 1 {
+            if let Some(ref prev) = self.last_random_title {
+                if planned[idx].title == *prev {
+                    idx = (idx + 1) % planned.len();
+                }
             }
         }
-        let chosen = &planned[idx];
-        self.last_random_title = Some(chosen.title.clone());
-        self.toast = Some((
-            format!("🎲 Случайный выбор: {}", chosen.title),
-            Instant::now() + Duration::from_secs(4),
-        ));
-        self.open_detail(ctx, AnimeRelease::from(chosen));
+        self.last_random_title = Some(planned[idx].title.clone());
+        self.roulette_candidates = planned;
+        self.roulette_target_idx = idx;
+        self.roulette_started_at = Some(Instant::now());
+        self.roulette_finished = false;
+        self.show_roulette_modal = true;
+        ctx.request_repaint();
+    }
+
+    fn render_roulette_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_roulette_modal {
+            return;
+        }
+        let accent = self.accent_primary();
+        let accent_sec = self.accent_secondary();
+        let mut open = self.show_roulette_modal;
+        let mut watch_now: Option<AnimeRelease> = None;
+        let mut spin_again = false;
+
+        let total_steps: usize = 16;
+        let duration_secs: f32 = 1.8;
+        let elapsed = self
+            .roulette_started_at
+            .map(|s| s.elapsed().as_secs_f32())
+            .unwrap_or(duration_secs);
+        let progress = (elapsed / duration_secs).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - progress).powi(3);
+        let step = (eased * total_steps as f32).floor() as usize;
+        if progress >= 1.0 {
+            self.roulette_finished = true;
+        } else {
+            ctx.request_repaint();
+        }
+
+        let current_entry: Option<WatchedEntry> = if self.roulette_candidates.is_empty() {
+            None
+        } else {
+            let n = self.roulette_candidates.len();
+            let display_idx = if self.roulette_finished {
+                self.roulette_target_idx % n
+            } else {
+                (self.roulette_target_idx + total_steps.saturating_sub(step)) % n
+            };
+            self.roulette_candidates.get(display_idx).cloned()
+        };
+
+        let win_w = (ctx.screen_rect().width() - 32.0).clamp(360.0, 480.0);
+        egui::Window::new("🎲 Рулетка «Запланировано»")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .min_width(win_w)
+            .max_width(win_w)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(Color32::from_rgb(18, 24, 41))
+                    .stroke(Stroke::new(1.5, if self.roulette_finished { accent_sec } else { accent }))
+                    .rounding(Rounding::same(14.0))
+                    .inner_margin(egui::Margin::same(16.0)),
+            )
+            .show(ctx, |ui| {
+                // Filter toggle: Все | Короткие до 13 серий
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Фильтр:")
+                            .size(12.0)
+                            .color(Color32::from_rgb(160, 175, 200)),
+                    );
+                    let all_active = !self.roulette_short_only;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Все")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(if all_active {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(175, 190, 215)
+                                    }),
+                            )
+                            .fill(if all_active {
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 55)
+                            } else {
+                                Color32::from_rgb(22, 30, 51)
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if all_active {
+                                    accent
+                                } else {
+                                    Color32::from_rgb(35, 46, 74)
+                                },
+                            ))
+                            .rounding(Rounding::same(7.0)),
+                        )
+                        .clicked()
+                    {
+                        self.roulette_short_only = false;
+                        spin_again = true;
+                    }
+                    let short_active = self.roulette_short_only;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Короткие до 13 серий")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(if short_active {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(175, 190, 215)
+                                    }),
+                            )
+                            .fill(if short_active {
+                                Color32::from_rgba_unmultiplied(accent_sec.r(), accent_sec.g(), accent_sec.b(), 55)
+                            } else {
+                                Color32::from_rgb(22, 30, 51)
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if short_active {
+                                    accent_sec
+                                } else {
+                                    Color32::from_rgb(35, 46, 74)
+                                },
+                            ))
+                            .rounding(Rounding::same(7.0)),
+                        )
+                        .clicked()
+                    {
+                        self.roulette_short_only = true;
+                        spin_again = true;
+                    }
+                });
+
+                ui.add_space(12.0);
+                let status_text = if self.roulette_finished {
+                    "✨ Выпало аниме!"
+                } else {
+                    "🎰 Крутим рулетку..."
+                };
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(status_text)
+                            .size(14.0)
+                            .strong()
+                            .color(if self.roulette_finished {
+                                accent_sec
+                            } else {
+                                accent
+                            }),
+                    );
+                });
+                ui.add_space(8.0);
+
+                if let Some(entry) = &current_entry {
+                    let card_border = if self.roulette_finished {
+                        Stroke::new(2.2, accent_sec)
+                    } else {
+                        Stroke::new(1.2, accent)
+                    };
+                    let card_fill = if self.roulette_finished {
+                        Color32::from_rgb(24, 28, 52)
+                    } else {
+                        Color32::from_rgb(16, 22, 38)
+                    };
+                    egui::Frame::none()
+                        .fill(card_fill)
+                        .stroke(card_border)
+                        .rounding(Rounding::same(12.0))
+                        .inner_margin(egui::Margin::same(12.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let poster_size = Vec2::new(76.0, 108.0);
+                                let rel = AnimeRelease::from(entry);
+                                let poster_url = rel.poster_thumb_url().or_else(|| rel.poster_full_url());
+                                if let Some(url) = poster_url {
+                                    if let ImageState::Loaded(tex) = self.get_or_load_image_cached(
+                                        ctx,
+                                        &url,
+                                        rel.effective_shikimori_id(),
+                                        true,
+                                    ) {
+                                        ui.add(
+                                            egui::Image::new(tex)
+                                                .fit_to_exact_size(poster_size)
+                                                .rounding(Rounding::same(8.0)),
+                                        );
+                                    } else {
+                                        let (rect, _) = ui.allocate_exact_size(poster_size, egui::Sense::hover());
+                                        ui.painter().rect_filled(rect, Rounding::same(8.0), Color32::from_rgb(22, 30, 51));
+                                    }
+                                } else {
+                                    let (rect, _) = ui.allocate_exact_size(poster_size, egui::Sense::hover());
+                                    ui.painter().rect_filled(rect, Rounding::same(8.0), Color32::from_rgb(22, 30, 51));
+                                }
+
+                                ui.add_space(10.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(&entry.title)
+                                            .size(15.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(245, 248, 255)),
+                                    );
+                                    if let Some(eng) = &entry.english_title {
+                                        if !eng.trim().is_empty() && eng != &entry.title {
+                                            ui.label(
+                                                RichText::new(eng)
+                                                    .size(11.5)
+                                                    .color(Color32::from_rgb(148, 163, 184)),
+                                            );
+                                        }
+                                    }
+                                    ui.add_space(6.0);
+                                    let mut meta_parts = Vec::new();
+                                    if let Some(y) = entry.year {
+                                        meta_parts.push(y.to_string());
+                                    }
+                                    let ep_total = entry.effective_total_episodes();
+                                    if ep_total > 0 {
+                                        meta_parts.push(format!("{ep_total} эп."));
+                                    }
+                                    if let Some(t) = &entry.release_type {
+                                        if !t.is_empty() {
+                                            meta_parts.push(t.clone());
+                                        }
+                                    }
+                                    if !meta_parts.is_empty() {
+                                        ui.label(
+                                            RichText::new(meta_parts.join("  •  "))
+                                                .size(12.0)
+                                                .color(accent),
+                                        );
+                                    }
+                                    if !entry.genres.is_empty() {
+                                        ui.add_space(4.0);
+                                        let g_line = entry
+                                            .genres
+                                            .iter()
+                                            .take(4)
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                            .join(", ");
+                                        ui.label(
+                                            RichText::new(g_line)
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(148, 163, 184)),
+                                        );
+                                    }
+                                });
+                            });
+                        });
+                }
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let can_act = self.roulette_finished && current_entry.is_some();
+                    if ui
+                        .add_enabled(
+                            can_act,
+                            egui::Button::new(
+                                RichText::new("▶ Смотреть сейчас")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(10, 14, 24)),
+                            )
+                            .fill(accent)
+                            .rounding(Rounding::same(9.0))
+                            .min_size(Vec2::new(175.0, 34.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        if let Some(entry) = current_entry {
+                            watch_now = Some(AnimeRelease::from(&entry));
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("🎲 Крутить ещё")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(235, 240, 255)),
+                            )
+                            .fill(Color32::from_rgb(26, 34, 58))
+                            .stroke(Stroke::new(1.0, accent_sec))
+                            .rounding(Rounding::same(9.0))
+                            .min_size(Vec2::new(130.0, 34.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        spin_again = true;
+                    }
+                });
+            });
+
+        self.show_roulette_modal = open;
+        if let Some(rel) = watch_now {
+            self.show_roulette_modal = false;
+            self.open_detail(ctx, rel);
+        } else if spin_again {
+            self.start_planned_roulette(ctx);
+        }
     }
 
     fn render_home(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -2921,25 +3795,30 @@ impl AniLibertyApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                if let Some(av) = &self.avatar_tex {
-                                    ui.add(
-                                        egui::Image::new(av)
-                                            .fit_to_exact_size(Vec2::splat(20.0))
-                                            .rounding(Rounding::same(10.0)),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new("👤")
-                                            .size(13.0)
-                                            .color(Color32::from_rgb(56, 189, 248)),
-                                    );
-                                }
+                                draw_avatar_with_frame(
+                                    ui,
+                                    ctx,
+                                    self.avatar_tex.as_ref(),
+                                    20.0,
+                                    10.0,
+                                    self.profile.effective_avatar_frame(),
+                                    self.profile.is_premium_active(),
+                                    self.accent_primary(),
+                                );
                                 ui.label(
                                     RichText::new(format!("{display_name}{tier_badge}"))
                                         .size(12.0)
                                         .strong()
                                         .color(Color32::from_rgb(230, 242, 255)),
                                 );
+                                if self.profile.watch_streak_days > 0 {
+                                    ui.label(
+                                        RichText::new(format!("🔥 {}", self.profile.watch_streak_days))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(251, 146, 60)),
+                                    );
+                                }
                             });
                         })
                         .response
@@ -3064,6 +3943,186 @@ impl AniLibertyApp {
                     .size(13.0)
                     .color(Color32::from_rgb(120, 225, 165)),
             );
+        }
+
+        // Compact "Continue Watching" card right under the header
+        if let Some(cw_entry) = self.find_continue_watching_entry() {
+            let mut open_cw = false;
+            let cw_ep = cw_entry.current_episode.max(1);
+            let cw_pos = cw_entry.effective_position_sec();
+            let cw_dur = cw_entry.duration_sec;
+            let cw_mm = cw_pos / 60;
+            let cw_ss = cw_pos % 60;
+            let cw_total_ep = cw_entry.effective_total_episodes();
+            let poster_url = cw_entry
+                .thumb_url
+                .clone()
+                .or_else(|| cw_entry.poster_url.clone())
+                .unwrap_or_default();
+            let poster_tex_id = if !poster_url.is_empty() {
+                match self.get_or_load_poster(
+                    ctx,
+                    &poster_url,
+                    cw_entry.shikimori_id,
+                    true,
+                    Some(&cw_entry.title),
+                    cw_entry.english_title.as_deref(),
+                    cw_entry.year,
+                    cw_entry.poster_url.as_deref(),
+                ) {
+                    ImageState::Loaded(tex) => Some(tex.id()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            ui.add_space(8.0);
+            egui::Frame::none()
+                .fill(Color32::from_rgb(18, 24, 41))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(0, 195, 225)))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        if let Some(tex_id) = poster_tex_id {
+                            let img_resp = ui.add(
+                                egui::Image::new((tex_id, Vec2::new(40.0, 56.0)))
+                                    .rounding(Rounding::same(6.0))
+                                    .sense(egui::Sense::click()),
+                            );
+                            if img_resp.clicked() {
+                                open_cw = true;
+                            }
+                        } else {
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new(40.0, 56.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                rect,
+                                Rounding::same(6.0),
+                                Color32::from_rgb(28, 36, 58),
+                            );
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "▶",
+                                egui::FontId::proportional(16.0),
+                                Color32::from_rgb(0, 229, 255),
+                            );
+                        }
+
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("▶ Продолжить просмотр")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(0, 229, 255)),
+                                );
+                                if cw_total_ep > 0 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "• Серия {} / {}",
+                                            cw_ep, cw_total_ep
+                                        ))
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!("• Серия {}", cw_ep))
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(148, 163, 184)),
+                                    );
+                                }
+                                if cw_dur > 0 {
+                                    let dmm = cw_dur / 60;
+                                    let dss = cw_dur % 60;
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "({:02}:{:02} / {:02}:{:02})",
+                                            cw_mm, cw_ss, dmm, dss
+                                        ))
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(165, 180, 205)),
+                                    );
+                                }
+                            });
+
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&cw_entry.title)
+                                        .size(14.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(240, 246, 255)),
+                                )
+                                .truncate(),
+                            );
+
+                            let frac = if cw_dur > 0 {
+                                (cw_pos as f32 / cw_dur as f32).clamp(0.0, 1.0)
+                            } else if cw_total_ep > 0 {
+                                (cw_ep as f32 / cw_total_ep as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let bar_w = (ui.available_width() - 260.0).clamp(110.0, 320.0);
+                            let (bar_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(bar_w, 5.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                bar_rect,
+                                Rounding::same(2.5),
+                                Color32::from_rgb(30, 41, 59),
+                            );
+                            if frac > 0.0 {
+                                let fill_rect = egui::Rect::from_min_size(
+                                    bar_rect.min,
+                                    Vec2::new(bar_rect.width() * frac, bar_rect.height()),
+                                );
+                                ui.painter().rect_filled(
+                                    fill_rect,
+                                    Rounding::same(2.5),
+                                    Color32::from_rgb(0, 229, 255),
+                                );
+                            }
+                        });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let btn_text = format!(
+                                "Продолжить с {} серии ({:02}:{:02})",
+                                cw_ep, cw_mm, cw_ss
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(btn_text)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(11, 15, 25)),
+                                    )
+                                    .fill(Color32::from_rgb(0, 229, 255))
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(0.0, 32.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                open_cw = true;
+                            }
+                        });
+                    });
+                });
+
+            if open_cw {
+                self.open_detail(ctx, AnimeRelease::from(&cw_entry));
+                return;
+            }
         }
 
         ui.add_space(10.0);
@@ -3318,8 +4377,42 @@ impl AniLibertyApp {
                     }
                 });
 
-            if self.home_tab == HomeTab::Planned && planned_raw_count >= 2 {
+            if self.home_tab == HomeTab::Planned && planned_raw_count >= 1 {
                 ui.add_space(8.0);
+                let filter_lbl = if self.roulette_short_only {
+                    "Фильтр: ≤13 серий"
+                } else {
+                    "Фильтр: Все"
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(filter_lbl)
+                                .size(11.5)
+                                .color(if self.roulette_short_only {
+                                    Color32::from_rgb(165, 243, 252)
+                                } else {
+                                    Color32::from_rgb(190, 205, 230)
+                                }),
+                        )
+                        .fill(Color32::from_rgb(20, 28, 48))
+                        .stroke(Stroke::new(
+                            1.0,
+                            if self.roulette_short_only {
+                                self.accent_primary()
+                            } else {
+                                Color32::from_rgb(45, 58, 92)
+                            },
+                        ))
+                        .rounding(Rounding::same(7.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Переключить фильтр рулетки: Все / Короткие до 13 серий")
+                    .clicked()
+                {
+                    self.roulette_short_only = !self.roulette_short_only;
+                }
+                ui.add_space(4.0);
                 if ui
                     .add(
                         egui::Button::new(
@@ -3329,7 +4422,7 @@ impl AniLibertyApp {
                                 .color(Color32::from_rgb(245, 205, 255)),
                         )
                         .fill(Color32::from_rgb(44, 22, 66))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(213, 0, 249)))
+                        .stroke(Stroke::new(1.0, self.accent_secondary()))
                         .rounding(Rounding::same(7.0)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -3340,7 +4433,7 @@ impl AniLibertyApp {
             }
         });
         if pick_random_clicked {
-            self.pick_random_planned(ctx);
+            self.start_planned_roulette(ctx);
             return;
         }
         ui.add_space(6.0);
@@ -3374,6 +4467,7 @@ impl AniLibertyApp {
         let show_status_pill = self.home_tab == HomeTab::All;
         let mut open_release: Option<AnimeRelease> = None;
         let mut remove_indices: Vec<usize> = Vec::new();
+        let mut plus_one_idx: Option<usize> = None;
         let mut toggle_folder: Option<String> = None;
 
         egui::ScrollArea::vertical()
@@ -3390,7 +4484,7 @@ impl AniLibertyApp {
                     if group.items.len() == 1 {
                         let (orig_idx, entry) = &group.items[0];
                         let label_text = format!("{}. {}", group_idx + 1, entry.title);
-                        let (clicked_title, clicked_del) = render_watched_row(
+                        let (clicked_title, clicked_del, clicked_plus) = render_watched_row(
                             ui,
                             row_bg,
                             None,
@@ -3406,6 +4500,9 @@ impl AniLibertyApp {
                         if clicked_del {
                             remove_indices.push(*orig_idx);
                         }
+                        if clicked_plus {
+                            plus_one_idx = Some(*orig_idx);
+                        }
                     } else {
                         let is_open = self.open_folders.contains(&group.key);
                         let arrow = if is_open { "▼" } else { "▶" };
@@ -3417,7 +4514,7 @@ impl AniLibertyApp {
                             group.items.len()
                         );
 
-                        let (clicked_folder, clicked_del) = render_watched_row(
+                        let (clicked_folder, clicked_del, _) = render_watched_row(
                             ui,
                             row_bg,
                             None,
@@ -3441,24 +4538,28 @@ impl AniLibertyApp {
                                 ui.add_space(3.0);
                                 ui.horizontal(|ui| {
                                     ui.add_space(22.0);
-                                    let (clicked_item, clicked_item_del) = render_watched_row(
-                                        ui,
-                                        Color32::from_rgb(20, 24, 32),
-                                        Some(Stroke::new(
-                                            1.0_f32,
-                                            Color32::from_rgb(38, 45, 58),
-                                        )),
-                                        &format!("• {}", entry.title),
-                                        &entry.title,
-                                        false,
-                                        Some(entry),
-                                        show_status_pill,
-                                    );
+                                    let (clicked_item, clicked_item_del, clicked_item_plus) =
+                                        render_watched_row(
+                                            ui,
+                                            Color32::from_rgb(20, 24, 32),
+                                            Some(Stroke::new(
+                                                1.0_f32,
+                                                Color32::from_rgb(38, 45, 58),
+                                            )),
+                                            &format!("• {}", entry.title),
+                                            &entry.title,
+                                            false,
+                                            Some(entry),
+                                            show_status_pill,
+                                        );
                                     if clicked_item {
                                         open_release = Some(AnimeRelease::from(entry));
                                     }
                                     if clicked_item_del {
                                         remove_indices.push(*orig_idx);
+                                    }
+                                    if clicked_item_plus {
+                                        plus_one_idx = Some(*orig_idx);
                                     }
                                 });
                             }
@@ -3472,6 +4573,9 @@ impl AniLibertyApp {
             if !self.open_folders.remove(&key) {
                 self.open_folders.insert(key);
             }
+        }
+        if let Some(idx) = plus_one_idx {
+            self.increment_episode_at(ctx, idx);
         }
         if !remove_indices.is_empty() {
             if remove_indices.len() == 1 {
@@ -5071,15 +6175,14 @@ impl AniLibertyApp {
                         {
                             self.auto_sync_async(ctx);
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Выйти")
-                                        .color(Color32::from_rgb(240, 130, 130)),
-                                )
-                                .fill(Color32::from_rgb(56, 30, 34)),
-                            )
-                            .clicked()
+                        if unified_action_button(
+                            ui,
+                            "Выйти из аккаунта",
+                            UnifiedButtonStyle::Danger,
+                            true,
+                            false,
+                        )
+                        .clicked()
                         {
                             self.logout();
                         }
@@ -5164,126 +6267,173 @@ impl AniLibertyApp {
         let mut do_resend = false;
         let mut do_cancel = false;
 
-        egui::Window::new("🔐 Подтверждение входа (2FA)")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, dy))
-            .fixed_size(Vec2::new(400.0, 240.0))
-            .frame(
-                egui::Frame::window(&ctx.style())
-                    .fill(scale_alpha(Color32::from_rgba_unmultiplied(16, 19, 30, 250), alpha))
-                    .stroke(Stroke::new(1.5, scale_alpha(Color32::from_rgb(168, 85, 247), alpha)))
-                    .rounding(Rounding::same(12.0))
-                    .inner_margin(egui::Margin::same(18.0)),
-            )
+        let screen = ctx.screen_rect();
+        let backdrop_alpha = if is_login_gate { 255 } else { 235 };
+        egui::Area::new(egui::Id::new("modal_2fa_overlay"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .interactable(true)
             .show(ctx, |ui| {
-                ui.set_opacity(alpha);
-                let subtitle = if is_login_gate {
-                    "Для входа в аккаунт администратора введите 6-значный код, отправленный в Telegram."
-                } else {
-                    "Для выполнения действия администратора введите 6-значный код из Telegram."
-                };
-                ui.label(
-                    RichText::new(subtitle)
-                        .size(13.0)
-                        .color(Color32::from_rgb(203, 213, 225)),
-                );
-                ui.add_space(10.0);
+                egui::Frame::none()
+                    .fill(scale_alpha(
+                        Color32::from_rgba_unmultiplied(13, 14, 20, backdrop_alpha),
+                        alpha,
+                    ))
+                    .show(ui, |ui| {
+                        ui.set_min_size(screen.size());
+                        ui.with_layout(
+                            egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                            |ui| {
+                                ui.add_space(dy.max(0.0));
+                                let card_w = (screen.width() - 48.0).clamp(320.0, 420.0);
+                                egui::Frame::none()
+                                    .fill(scale_alpha(Color32::from_rgb(22, 24, 34), alpha)) // #161822
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        scale_alpha(Color32::from_rgb(42, 45, 61), alpha), // #2A2D3D
+                                    ))
+                                    .rounding(Rounding::same(20.0))
+                                    .inner_margin(egui::Margin::same(24.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_w);
+                                        ui.set_opacity(alpha);
 
-                ui.label(
-                    RichText::new("Код из Telegram (6 цифр):")
-                        .size(13.0)
-                        .strong()
-                        .color(Color32::from_rgb(232, 180, 255)),
-                );
-                ui.add_space(4.0);
-                let code_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.two_fa_code_buf)
-                        .hint_text("123456")
-                        .desired_width(f32::INFINITY)
-                        .font(egui::FontId::monospace(18.0)),
-                );
-                // Keep digits only, max 6 chars
-                self.two_fa_code_buf.retain(|c| c.is_ascii_digit());
-                if self.two_fa_code_buf.len() > 6 {
-                    self.two_fa_code_buf.truncate(6);
-                }
-                if code_resp.clicked() || code_resp.gained_focus() {
-                    self.request_host_focus = true;
-                }
-                if code_resp.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    && !self.two_fa_busy
-                {
-                    do_verify = true;
-                }
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new("🔐 Подтверждение входа (2FA)")
+                                                    .size(18.0)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(240, 244, 250)),
+                                            );
+                                            ui.add_space(8.0);
 
-                ui.add_space(12.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.two_fa_busy,
-                            egui::Button::new(
-                                RichText::new("Подтвердить")
-                                    .color(Color32::WHITE)
-                                    .strong(),
-                            )
-                            .fill(Color32::from_rgb(138, 60, 215))
-                            .rounding(Rounding::same(8.0)),
-                        )
-                        .clicked()
-                    {
-                        do_verify = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.two_fa_busy,
-                            egui::Button::new(
-                                RichText::new("Отправить код повторно")
-                                    .color(Color32::from_rgb(125, 211, 252)),
-                            )
-                            .fill(Color32::from_rgb(24, 34, 56))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
-                            .rounding(Rounding::same(8.0)),
-                        )
-                        .clicked()
-                    {
-                        do_resend = true;
-                    }
-                    let cancel_label = if is_login_gate { "Выйти" } else { "Отмена" };
-                    if ui
-                        .add_enabled(
-                            !self.two_fa_busy,
-                            egui::Button::new(
-                                RichText::new(cancel_label)
-                                    .color(Color32::from_rgb(240, 145, 145)),
-                            )
-                            .fill(Color32::from_rgb(56, 26, 36))
-                            .rounding(Rounding::same(8.0)),
-                        )
-                        .clicked()
-                    {
-                        do_cancel = true;
-                    }
-                });
+                                            let subtitle = if is_login_gate {
+                                                "Для входа в аккаунт администратора введите 6-значный код, отправленный в Telegram."
+                                            } else {
+                                                "Для выполнения действия администратора введите 6-значный код из Telegram."
+                                            };
+                                            ui.label(
+                                                RichText::new(subtitle)
+                                                    .size(13.0)
+                                                    .color(Color32::from_rgb(148, 163, 184)),
+                                            );
+                                            ui.add_space(14.0);
 
-                if self.two_fa_busy {
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Связь с сервером 2FA...");
+                                            ui.label(
+                                                RichText::new("Код из Telegram (6 цифр)")
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(203, 213, 225)),
+                                            );
+                                            ui.add_space(6.0);
+
+                                            let code_resp = egui::Frame::none()
+                                                .fill(Color32::from_rgb(13, 14, 20)) // #0D0E14
+                                                .stroke(Stroke::new(
+                                                    1.0,
+                                                    Color32::from_rgb(42, 45, 61), // #2A2D3D
+                                                ))
+                                                .rounding(Rounding::same(12.0))
+                                                .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.two_fa_code_buf,
+                                                        )
+                                                        .frame(false)
+                                                        .hint_text("123456")
+                                                        .horizontal_align(egui::Align::Center)
+                                                        .desired_width(f32::INFINITY)
+                                                        .font(egui::FontId::monospace(20.0)),
+                                                    )
+                                                })
+                                                .inner;
+
+                                            // Keep digits only, max 6 chars
+                                            self.two_fa_code_buf.retain(|c| c.is_ascii_digit());
+                                            if self.two_fa_code_buf.len() > 6 {
+                                                self.two_fa_code_buf.truncate(6);
+                                            }
+                                            if code_resp.clicked() || code_resp.gained_focus() {
+                                                self.request_host_focus = true;
+                                            }
+                                            if code_resp.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                                && !self.two_fa_busy
+                                            {
+                                                do_verify = true;
+                                            }
+
+                                            ui.add_space(16.0);
+                                            if unified_action_button(
+                                                ui,
+                                                "Подтвердить",
+                                                UnifiedButtonStyle::Primary,
+                                                !self.two_fa_busy,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                do_verify = true;
+                                            }
+
+                                            ui.add_space(8.0);
+                                            if unified_action_button(
+                                                ui,
+                                                "Отправить код повторно",
+                                                UnifiedButtonStyle::Secondary,
+                                                !self.two_fa_busy,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                do_resend = true;
+                                            }
+
+                                            ui.add_space(8.0);
+                                            let cancel_label = if is_login_gate {
+                                                "Выйти из аккаунта"
+                                            } else {
+                                                "Отмена"
+                                            };
+                                            if unified_action_button(
+                                                ui,
+                                                cancel_label,
+                                                UnifiedButtonStyle::Danger,
+                                                !self.two_fa_busy,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                do_cancel = true;
+                                            }
+
+                                            if self.two_fa_busy {
+                                                ui.add_space(10.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.spinner();
+                                                    ui.label(
+                                                        RichText::new("Связь с сервером 2FA...")
+                                                            .size(12.5)
+                                                            .color(Color32::from_rgb(148, 163, 184)),
+                                                    );
+                                                });
+                                            }
+
+                                            if let Some((msg, is_err)) = &self.two_fa_notice {
+                                                ui.add_space(10.0);
+                                                let color = if *is_err {
+                                                    Color32::from_rgb(248, 113, 113)
+                                                } else {
+                                                    Color32::from_rgb(120, 225, 165)
+                                                };
+                                                ui.label(RichText::new(msg).size(12.5).color(color));
+                                            }
+                                        });
+                                    });
+                            },
+                        );
                     });
-                }
-
-                if let Some((msg, is_err)) = &self.two_fa_notice {
-                    ui.add_space(8.0);
-                    let color = if *is_err {
-                        Color32::from_rgb(248, 113, 113)
-                    } else {
-                        Color32::from_rgb(120, 225, 165)
-                    };
-                    ui.label(RichText::new(msg).size(12.5).color(color));
-                }
             });
 
         if do_verify {
@@ -5295,6 +6445,7 @@ impl AniLibertyApp {
         }
         if do_cancel {
             self.show_2fa_modal = false;
+            self.two_fa_checking_device = false;
             self.two_fa_code_buf.clear();
             self.two_fa_notice = None;
             if is_login_gate {
@@ -5544,6 +6695,112 @@ impl AniLibertyApp {
         });
     }
 
+    fn save_hide_watching_status_async(&mut self, ctx: &egui::Context, hide: bool) {
+        self.profile.hide_watching_status = hide;
+        firebase::save_profile_cache(&self.profile);
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !self.firebase_cfg.is_configured() {
+            self.profile_notice = Some(("Firebase не настроен.".to_string(), true));
+            return;
+        }
+        self.profile_busy = true;
+        self.profile_notice = None;
+        let cfg = self.firebase_cfg.clone();
+        let tx = self.profile_tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let res = firebase::push_hide_watching_status(&cfg, &session, hide);
+            let _ = tx.send(ProfileMsg::Saved(res));
+            ctx_c.request_repaint();
+        });
+        if !hide {
+            self.sync_public_status_async(ctx, None);
+        }
+    }
+
+    fn accent_primary(&self) -> Color32 {
+        accent_theme_colors(self.profile.effective_accent_theme()).0
+    }
+
+    fn accent_secondary(&self) -> Color32 {
+        accent_theme_colors(self.profile.effective_accent_theme()).1
+    }
+
+    fn apply_accent_theme_if_needed(&mut self, ctx: &egui::Context) {
+        let theme = self.profile.effective_accent_theme().to_string();
+        if self.applied_accent_theme == theme {
+            return;
+        }
+        self.applied_accent_theme = theme.clone();
+        let (primary, secondary) = accent_theme_colors(&theme);
+        ctx.style_mut(|style| {
+            style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, primary);
+            style.visuals.widgets.active.bg_fill = primary;
+            style.visuals.selection.bg_fill =
+                Color32::from_rgba_unmultiplied(primary.r(), primary.g(), primary.b(), 65);
+            style.visuals.selection.stroke = Stroke::new(1.0, secondary);
+            style.visuals.hyperlink_color = primary;
+        });
+    }
+
+    fn record_watch_streak_today(&mut self, ctx: &egui::Context) {
+        if !self.profile.record_watch_today() {
+            return;
+        }
+        firebase::save_profile_cache(&self.profile);
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !self.firebase_cfg.is_configured() {
+            return;
+        }
+        let cfg = self.firebase_cfg.clone();
+        let streak = self.profile.watch_streak_days;
+        let date = self.profile.last_watch_date.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let _ = firebase::push_watch_streak(&cfg, &session, streak, &date);
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn save_premium_cosmetics_async(
+        &mut self,
+        ctx: &egui::Context,
+        accent_theme: String,
+        avatar_frame: String,
+    ) {
+        if !self.profile.is_premium_active() {
+            self.profile_notice = Some((
+                "Персонализация доступна только с подпиской Premium.".to_string(),
+                true,
+            ));
+            return;
+        }
+        self.profile.accent_theme = accent_theme.clone();
+        self.profile.avatar_frame = avatar_frame.clone();
+        firebase::save_profile_cache(&self.profile);
+        self.apply_accent_theme_if_needed(ctx);
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !self.firebase_cfg.is_configured() {
+            return;
+        }
+        self.profile_busy = true;
+        self.profile_notice = None;
+        let cfg = self.firebase_cfg.clone();
+        let tx = self.profile_tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let res = firebase::push_premium_cosmetics(&cfg, &session, &accent_theme, &avatar_frame);
+            let _ = tx.send(ProfileMsg::Saved(res));
+            ctx_c.request_repaint();
+        });
+    }
+
     fn start_payment_async(&mut self, ctx: &egui::Context, plan: &str) {
         let Some(session) = self.session.clone() else {
             self.profile_notice = Some(("Сначала войдите в аккаунт.".to_string(), true));
@@ -5605,6 +6862,68 @@ impl AniLibertyApp {
         }
     }
 
+    fn save_telegram_notify_async(&mut self, ctx: &egui::Context, notify: bool, tg_id: u64) {
+        let Some(sess) = self.session.clone() else {
+            return;
+        };
+        self.profile.notify_new_episodes = notify;
+        if tg_id > 0 {
+            self.profile.telegram_id = tg_id;
+        }
+        firebase::save_profile_cache(&self.profile);
+        self.profile_busy = true;
+        let cfg = self.firebase_cfg.clone();
+        let tx = self.profile_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = firebase::push_telegram_notify_settings(&cfg, &sess, notify, tg_id);
+            let _ = tx.send(ProfileMsg::TelegramNotifySaved(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn redeem_promo_async(&mut self, ctx: &egui::Context) {
+        let Some(sess) = self.session.clone() else {
+            self.promo_notice = Some(("Войдите в аккаунт для активации промокода.".to_string(), true));
+            return;
+        };
+        let code = self.promo_code_buf.trim().to_uppercase();
+        if code.is_empty() {
+            self.promo_notice = Some(("Введите промокод.".to_string(), true));
+            return;
+        }
+        self.promo_busy = true;
+        self.promo_notice = Some(("Проверка промокода...".to_string(), false));
+        let cfg = self.firebase_cfg.clone();
+        let tx = self.profile_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = firebase::redeem_promo_code(&cfg, &sess, &code);
+            let _ = tx.send(ProfileMsg::PromoRedeemed(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn admin_create_promo_async(&mut self, ctx: &egui::Context, days: u64) {
+        let Some(token) = self.admin_2fa_token.clone() else {
+            self.admin_notice = Some((
+                "Требуется активная 2FA-сессия. Сначала пройдите подтверждение в Telegram.".to_string(),
+                true,
+            ));
+            self.open_2fa_for_admin_grant(ctx);
+            return;
+        };
+        self.admin_busy = true;
+        self.admin_notice = Some((format!("Генерация промокода на {days} дн..."), false));
+        let tx = self.profile_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = firebase::create_promo_code_via_cloud(&token, days);
+            let _ = tx.send(ProfileMsg::PromoCreated(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
     fn render_profile_modal(&mut self, ctx: &egui::Context) {
         let (alpha, dy) = modal_anim(ctx, "modal_profile", self.show_profile_window);
         if !self.show_profile_window {
@@ -5625,6 +6944,15 @@ impl AniLibertyApp {
         let mut do_logout = false;
         let mut admin_grant = false;
         let mut admin_revoke = false;
+        let mut toggle_hide_status: Option<bool> = None;
+        let mut shiki_open_auth = false;
+        let mut shiki_connect = false;
+        let mut shiki_refresh = false;
+        let mut shiki_disconnect = false;
+        let mut save_tg_notify: Option<(bool, u64)> = None;
+        let mut do_redeem_promo = false;
+        let mut admin_create_promo_days: Option<u64> = None;
+        let mut save_cosmetics: Option<(String, String)> = None;
 
         let win_w = (ctx.screen_rect().width() - 32.0).clamp(360.0, 520.0);
 
@@ -5659,48 +6987,54 @@ impl AniLibertyApp {
                             .show(ui, |ui| {
                                 ui.set_width((content_w - 20.0).max(260.0));
                                 ui.horizontal(|ui| {
-                                    // Strict 80x80 avatar container (never stretches)
-                                    let avatar_size = Vec2::splat(80.0);
-                                    if let Some(av) = &self.avatar_tex {
-                                        ui.add(
-                                            egui::Image::new(av)
-                                                .fit_to_exact_size(avatar_size)
-                                                .rounding(Rounding::same(16.0)),
-                                        );
-                                    } else {
-                                        let (rect, _) =
-                                            ui.allocate_exact_size(avatar_size, egui::Sense::hover());
-                                        ui.painter().rect(
-                                            rect,
-                                            Rounding::same(16.0),
-                                            Color32::from_rgb(22, 30, 51),
-                                            Stroke::new(1.0, Color32::from_rgb(56, 189, 248)),
-                                        );
-                                        ui.painter().text(
-                                            rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            "👤",
-                                            egui::FontId::proportional(30.0),
-                                            Color32::from_rgb(190, 215, 245),
-                                        );
-                                    }
+                                    // Strict 80x80 avatar container with optional animated Premium frame
+                                    draw_avatar_with_frame(
+                                        ui,
+                                        ctx,
+                                        self.avatar_tex.as_ref(),
+                                        80.0,
+                                        16.0,
+                                        self.profile.effective_avatar_frame(),
+                                        self.profile.is_premium_active(),
+                                        self.accent_primary(),
+                                    );
 
                                     ui.add_space(10.0);
                                     let right_w = ui.available_width().max(160.0);
                                     ui.allocate_ui_with_layout(
-                                        Vec2::new(right_w, 84.0),
+                                        Vec2::new(right_w, 92.0),
                                         egui::Layout::top_down(egui::Align::LEFT),
                                         |ui| {
                                             ui.set_max_width(right_w);
-                                            // Single-line truncated email
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&sess.email)
-                                                        .size(12.5)
-                                                        .color(Color32::from_rgb(148, 163, 184)),
-                                                )
-                                                .truncate(),
-                                            );
+                                            // Single-line truncated email + Watch Streak flame badge
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&sess.email)
+                                                            .size(12.0)
+                                                            .color(Color32::from_rgb(148, 163, 184)),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.add_space(6.0);
+                                                let streak = self.profile.watch_streak_days;
+                                                egui::Frame::none()
+                                                    .fill(Color32::from_rgb(48, 26, 14))
+                                                    .stroke(Stroke::new(
+                                                        1.0,
+                                                        Color32::from_rgb(249, 115, 22),
+                                                    ))
+                                                    .rounding(Rounding::same(999.0))
+                                                    .inner_margin(egui::Margin::symmetric(7.0, 2.0))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!("🔥 {streak} дн."))
+                                                                .size(11.0)
+                                                                .strong()
+                                                                .color(Color32::from_rgb(253, 186, 116)),
+                                                        );
+                                                    });
+                                            });
                                             ui.add_space(5.0);
                                             let save_w = 88.0;
                                             let nick_w = (right_w - save_w - 8.0).max(90.0);
@@ -5749,6 +7083,37 @@ impl AniLibertyApp {
                             });
 
                         ui.add_space(10.0);
+                        // Privacy setting: hide "Watching now" status (stealth mode)
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(22, 30, 51))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(35, 46, 74)))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(egui::Margin::same(10.0))
+                            .show(ui, |ui| {
+                                ui.set_width((content_w - 20.0).max(260.0));
+                                let mut hide_val = self.profile.hide_watching_status;
+                                let cb = ui.add_enabled(
+                                    !self.profile_busy,
+                                    egui::Checkbox::new(
+                                        &mut hide_val,
+                                        RichText::new("Скрывать статус \"Смотрю сейчас\" (режим невидимки)")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(226, 232, 240)),
+                                    ),
+                                );
+                                if cb.changed() {
+                                    toggle_hide_status = Some(hide_val);
+                                }
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new("Друзья будут видеть «Статус просмотра скрыт» вместо текущего аниме и серии.")
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                            });
+
+                        ui.add_space(10.0);
                         // Current subscription badge
                         let tier_lbl = self.profile.tier_label();
                         let is_active = self.profile.is_premium_active();
@@ -5790,6 +7155,149 @@ impl AniLibertyApp {
                                         .size(12.0)
                                         .color(Color32::from_rgb(165, 180, 205)),
                                 );
+                            });
+
+                        ui.add_space(10.0);
+                        // v2.0.0 Stage 5: Premium Customization (Accent Theme + Animated Avatar Frame)
+                        let accent_now = self.profile.effective_accent_theme().to_string();
+                        let frame_now = self.profile.effective_avatar_frame().to_string();
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(22, 30, 51))
+                            .stroke(Stroke::new(
+                                1.0,
+                                if is_active {
+                                    self.accent_primary()
+                                } else {
+                                    Color32::from_rgb(35, 46, 74)
+                                },
+                            ))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(egui::Margin::same(10.0))
+                            .show(ui, |ui| {
+                                ui.set_width((content_w - 20.0).max(260.0));
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("🎨 Персонализация Premium")
+                                            .size(13.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(240, 246, 255)),
+                                    );
+                                    if !is_active {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("🔒 Требуется Premium")
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(245, 158, 11)),
+                                        );
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Акцентный цвет интерфейса:")
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(165, 180, 205)),
+                                );
+                                ui.add_space(4.0);
+                                let theme_presets = [
+                                    ("default", "Стандартный"),
+                                    ("cyberpunk_pink", "Киберпанк"),
+                                    ("emerald", "Изумрудный"),
+                                    ("gold", "Золотой"),
+                                ];
+                                ui.horizontal_wrapped(|ui| {
+                                    for (id, label) in theme_presets {
+                                        let (p_col, _) = accent_theme_colors(id);
+                                        let selected = accent_now == id;
+                                        if ui
+                                            .add_enabled(
+                                                is_active && !self.profile_busy,
+                                                egui::Button::new(
+                                                    RichText::new(format!("● {label}"))
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(if selected {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            p_col
+                                                        }),
+                                                )
+                                                .fill(if selected {
+                                                    Color32::from_rgba_unmultiplied(
+                                                        p_col.r(),
+                                                        p_col.g(),
+                                                        p_col.b(),
+                                                        65,
+                                                    )
+                                                } else {
+                                                    Color32::from_rgb(14, 20, 36)
+                                                })
+                                                .stroke(Stroke::new(
+                                                    if selected { 1.6 } else { 1.0 },
+                                                    p_col,
+                                                ))
+                                                .rounding(Rounding::same(8.0)),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            save_cosmetics = Some((id.to_string(), frame_now.clone()));
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("Анимированная градиентная рамка аватара (видна друзьям):")
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(165, 180, 205)),
+                                );
+                                ui.add_space(4.0);
+                                let frame_presets = [
+                                    ("none", "Без рамки", Color32::from_rgb(148, 163, 184)),
+                                    ("neon_cyber", "Киберпанк", Color32::from_rgb(255, 46, 147)),
+                                    ("emerald_pulse", "Изумруд", Color32::from_rgb(16, 185, 129)),
+                                    ("solar_gold", "Золото", Color32::from_rgb(251, 191, 36)),
+                                    ("aurora", "Аврора", Color32::from_rgb(168, 85, 247)),
+                                ];
+                                ui.horizontal_wrapped(|ui| {
+                                    for (id, label, col) in frame_presets {
+                                        let selected = frame_now == id;
+                                        if ui
+                                            .add_enabled(
+                                                is_active && !self.profile_busy,
+                                                egui::Button::new(
+                                                    RichText::new(label)
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(if selected {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            col
+                                                        }),
+                                                )
+                                                .fill(if selected {
+                                                    Color32::from_rgba_unmultiplied(
+                                                        col.r(),
+                                                        col.g(),
+                                                        col.b(),
+                                                        60,
+                                                    )
+                                                } else {
+                                                    Color32::from_rgb(14, 20, 36)
+                                                })
+                                                .stroke(Stroke::new(
+                                                    if selected { 1.6 } else { 1.0 },
+                                                    col,
+                                                ))
+                                                .rounding(Rounding::same(8.0)),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            save_cosmetics = Some((accent_now.clone(), id.to_string()));
+                                        }
+                                    }
+                                });
                             });
 
                         ui.add_space(10.0);
@@ -5964,6 +7472,116 @@ impl AniLibertyApp {
                             );
                         }
 
+                        // Promo code redemption card
+                        ui.add_space(10.0);
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(20, 26, 46))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(168, 85, 247)))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(egui::Margin::same(10.0))
+                            .show(ui, |ui| {
+                                let pr_w = (content_w - 20.0).max(260.0);
+                                ui.set_width(pr_w);
+                                ui.label(
+                                    RichText::new("🎟 Активировать промокод")
+                                        .size(13.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(232, 190, 255)),
+                                );
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.promo_code_buf)
+                                            .desired_width((pr_w - 118.0).max(120.0))
+                                            .hint_text("LAINY-XXXX-XXXX"),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            !self.promo_busy,
+                                            egui::Button::new(
+                                                RichText::new("Активировать")
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgb(138, 60, 215))
+                                            .rounding(Rounding::same(7.0)),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        do_redeem_promo = true;
+                                    }
+                                });
+                                if let Some((msg, is_err)) = &self.promo_notice {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(msg).size(11.5).color(if *is_err {
+                                            Color32::from_rgb(248, 113, 113)
+                                        } else {
+                                            Color32::from_rgb(120, 225, 165)
+                                        }),
+                                    );
+                                }
+                            });
+
+                        // Telegram new-episode notifications card
+                        ui.add_space(10.0);
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(20, 26, 46))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 211, 238)))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(egui::Margin::same(10.0))
+                            .show(ui, |ui| {
+                                let tg_w = (content_w - 20.0).max(260.0);
+                                ui.set_width(tg_w);
+                                let mut notify_val = self.profile.notify_new_episodes;
+                                if ui
+                                    .checkbox(
+                                        &mut notify_val,
+                                        RichText::new("🔔 Уведомлять в Telegram о новых сериях")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(230, 242, 255)),
+                                    )
+                                    .changed()
+                                {
+                                    let parsed_tg = self.tg_id_buf.trim().parse::<u64>().unwrap_or(self.profile.telegram_id);
+                                    save_tg_notify = Some((notify_val, parsed_tg));
+                                }
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Telegram ID:")
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(165, 180, 205)),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.tg_id_buf)
+                                            .desired_width((tg_w - 175.0).max(90.0))
+                                            .hint_text("например, 7881379983"),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            !self.profile_busy,
+                                            egui::Button::new(
+                                                RichText::new("Сохранить")
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(11, 15, 25)),
+                                            )
+                                            .fill(Color32::from_rgb(34, 211, 238))
+                                            .rounding(Rounding::same(7.0)),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        let parsed_tg = self.tg_id_buf.trim().parse::<u64>().unwrap_or(0);
+                                        save_tg_notify = Some((self.profile.notify_new_episodes, parsed_tg));
+                                    }
+                                });
+                            });
+
                         // Admin panel strictly for aleksandrlapoha53@gmail.com
                         if sess.email.trim().eq_ignore_ascii_case(firebase::ADMIN_EMAIL) {
                             ui.add_space(12.0);
@@ -6045,8 +7663,218 @@ impl AniLibertyApp {
                                             }),
                                         );
                                     }
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("🎟 Генератор одноразовых промокодов")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(232, 180, 255)),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        for days in [7u64, 30, 90] {
+                                            if ui
+                                                .add_enabled(
+                                                    !self.admin_busy,
+                                                    egui::Button::new(
+                                                        RichText::new(format!("+ Промокод {days} дн."))
+                                                            .size(11.5)
+                                                            .color(Color32::from_rgb(220, 235, 255)),
+                                                    )
+                                                    .fill(Color32::from_rgb(36, 26, 64))
+                                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(168, 85, 247)))
+                                                    .rounding(Rounding::same(7.0)),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                admin_create_promo_days = Some(days);
+                                            }
+                                        }
+                                    });
+                                    if let Some(code) = &self.admin_generated_promo {
+                                        ui.add_space(4.0);
+                                        let mut ro = code.clone();
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut ro)
+                                                    .desired_width(170.0),
+                                            );
+                                            if ui.button("📋 Копировать").clicked() {
+                                                ui.output_mut(|o| o.copied_text = code.clone());
+                                            }
+                                        });
+                                    }
                                 });
                         }
+
+                        // Shikimori OAuth2 two-way progress sync card
+                        ui.add_space(10.0);
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(20, 26, 46))
+                            .stroke(Stroke::new(
+                                1.0,
+                                if self.shikimori_oauth.is_connected() {
+                                    Color32::from_rgb(74, 222, 128)
+                                } else {
+                                    Color32::from_rgb(56, 189, 248)
+                                },
+                            ))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(egui::Margin::same(10.0))
+                            .show(ui, |ui| {
+                                let sh_w = (content_w - 20.0).max(260.0);
+                                ui.set_width(sh_w);
+                                ui.label(
+                                    RichText::new("🌸 Синхронизация со Shikimori (OAuth2)")
+                                        .size(13.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(230, 242, 255)),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "При +1 серии, смене статуса или завершении серии прогресс автоматически отправляется в Shikimori (user_rates).",
+                                    )
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                                ui.add_space(6.0);
+
+                                if self.shikimori_oauth.is_connected() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "✓ Подключено: {} (ID: {})",
+                                            self.shikimori_oauth.nickname,
+                                            self.shikimori_oauth.user_id
+                                        ))
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(74, 222, 128)),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .add_enabled(
+                                                !self.shiki_oauth_busy,
+                                                egui::Button::new(
+                                                    RichText::new("🔄 Обновить токен")
+                                                        .size(12.0)
+                                                        .color(Color32::from_rgb(200, 230, 255)),
+                                                )
+                                                .fill(Color32::from_rgb(24, 34, 58))
+                                                .stroke(Stroke::new(1.0, Color32::from_rgb(44, 70, 108)))
+                                                .rounding(Rounding::same(7.0)),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            shiki_refresh = true;
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !self.shiki_oauth_busy,
+                                                egui::Button::new(
+                                                    RichText::new("Отвязать Shikimori")
+                                                        .size(12.0)
+                                                        .color(Color32::from_rgb(255, 180, 180)),
+                                                )
+                                                .fill(Color32::from_rgb(64, 24, 38))
+                                                .stroke(Stroke::new(1.0, Color32::from_rgb(225, 100, 120)))
+                                                .rounding(Rounding::same(7.0)),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            shiki_disconnect = true;
+                                        }
+                                    });
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Client ID:")
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(175, 190, 215)),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.shiki_client_id_buf)
+                                                .desired_width((sh_w - 86.0).max(140.0))
+                                                .hint_text("OAuth Client ID"),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Secret:")
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(175, 190, 215)),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.shiki_client_secret_buf)
+                                                .password(true)
+                                                .desired_width((sh_w - 86.0).max(140.0))
+                                                .hint_text("OAuth Client Secret"),
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    if ui
+                                        .add_enabled(
+                                            !self.shiki_oauth_busy,
+                                            egui::Button::new(
+                                                RichText::new("1. Открыть авторизацию Shikimori")
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(11, 15, 25)),
+                                            )
+                                            .min_size(Vec2::new(sh_w, 28.0))
+                                            .fill(Color32::from_rgb(56, 189, 248))
+                                            .rounding(Rounding::same(7.0)),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        shiki_open_auth = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.shiki_code_buf)
+                                                .desired_width((sh_w - 118.0).max(120.0))
+                                                .hint_text("Код авторизации OAuth"),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !self.shiki_oauth_busy,
+                                                egui::Button::new(
+                                                    RichText::new("2. Подключить")
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(Color32::from_rgb(138, 60, 215))
+                                                .rounding(Rounding::same(7.0)),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            shiki_connect = true;
+                                        }
+                                    });
+                                }
+
+                                if let Some((msg, is_err)) = &self.shiki_oauth_notice {
+                                    ui.add_space(5.0);
+                                    ui.label(
+                                        RichText::new(msg).size(11.5).color(if *is_err {
+                                            Color32::from_rgb(248, 113, 113)
+                                        } else {
+                                            Color32::from_rgb(120, 225, 165)
+                                        }),
+                                    );
+                                }
+                            });
 
                         ui.add_space(10.0);
                         ui.separator();
@@ -6055,15 +7883,14 @@ impl AniLibertyApp {
                                 open_cloud = true;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Выйти")
-                                                .color(Color32::from_rgb(255, 175, 175)),
-                                        )
-                                        .fill(Color32::from_rgb(56, 26, 43)),
-                                    )
-                                    .clicked()
+                                if unified_action_button(
+                                    ui,
+                                    "Выйти из аккаунта",
+                                    UnifiedButtonStyle::Danger,
+                                    true,
+                                    false,
+                                )
+                                .clicked()
                                 {
                                     do_logout = true;
                                 }
@@ -6076,6 +7903,9 @@ impl AniLibertyApp {
         if save_nick {
             let n = self.profile_nick_buf.trim().to_string();
             self.save_profile_async(ctx, Some(n), None);
+        }
+        if let Some(hide) = toggle_hide_status {
+            self.save_hide_watching_status_async(ctx, hide);
         }
         if pick_avatar {
             if let Some(path) = rfd::FileDialog::new()
@@ -6106,6 +7936,52 @@ impl AniLibertyApp {
         if admin_revoke {
             self.admin_subscription_async(ctx, false);
         }
+        if let Some((notify, tg_id)) = save_tg_notify {
+            self.save_telegram_notify_async(ctx, notify, tg_id);
+        }
+        if let Some((theme_id, frame_id)) = save_cosmetics {
+            self.save_premium_cosmetics_async(ctx, theme_id, frame_id);
+        }
+        if do_redeem_promo {
+            self.redeem_promo_async(ctx);
+        }
+        if let Some(days) = admin_create_promo_days {
+            self.admin_create_promo_async(ctx, days);
+        }
+        if shiki_open_auth {
+            let cid = self.shiki_client_id_buf.trim().to_string();
+            if cid.is_empty() {
+                self.shiki_oauth_notice = Some((
+                    "Введите Client ID приложения Shikimori (redirect_uri: urn:ietf:wg:oauth:2.0:oob).".to_string(),
+                    true,
+                ));
+            } else {
+                self.shikimori_oauth.client_id = cid.clone();
+                self.shikimori_oauth.client_secret = self.shiki_client_secret_buf.trim().to_string();
+                let _ = storage::save_shikimori_oauth(&self.shikimori_oauth);
+                let url = api::build_shikimori_oauth_authorize_url(
+                    &cid,
+                    self.shikimori_oauth.effective_redirect_uri(),
+                );
+                open_in_browser(&url);
+                self.shiki_oauth_notice = Some((
+                    "Скопируйте код со страницы Shikimori и вставьте его в поле ниже.".to_string(),
+                    false,
+                ));
+            }
+        }
+        if shiki_connect {
+            self.connect_shikimori_oauth_async(ctx);
+        }
+        if shiki_refresh {
+            self.refresh_shikimori_oauth_async(ctx);
+        }
+        if shiki_disconnect {
+            storage::clear_shikimori_oauth();
+            self.shikimori_oauth = storage::load_shikimori_oauth();
+            self.shiki_code_buf.clear();
+            self.shiki_oauth_notice = Some(("Аккаунт Shikimori отвязан".to_string(), false));
+        }
         if open_cloud {
             self.show_profile_window = false;
             self.show_auth_window = true;
@@ -6115,6 +7991,7 @@ impl AniLibertyApp {
             firebase::clear_profile_cache();
             self.session = None;
             self.admin_2fa_token = None;
+            self.two_fa_checking_device = false;
             self.pending_2fa_login = None;
             self.pending_admin_grant = None;
             self.show_2fa_modal = false;
@@ -6146,11 +8023,13 @@ impl AniLibertyApp {
         let mut open_friend_list: Option<String> = None;
         let mut close_friend_list = false;
         let mut add_planned_item: Option<firebase::FriendWatchingItem> = None;
+        let mut open_anime_ep: Option<(AnimeRelease, Option<u32>)> = None;
 
         let win_w = (ctx.screen_rect().width() - 32.0).clamp(380.0, 560.0);
         let friends_snapshot = self.friends_list.clone();
         let search_snapshot = self.friends_search_results.clone();
         let selected_uid = self.selected_friend_uid.clone();
+        let my_watched_snapshot = self.watched.clone();
 
         egui::Window::new("👥 Друзья и активность")
             .open(&mut open)
@@ -6170,7 +8049,7 @@ impl AniLibertyApp {
                 ui.set_opacity(alpha);
                 let content_w = ui.available_width().max(320.0);
 
-                // If viewing a specific friend's watching list
+                // If viewing a specific friend's profile (Watching list + Common anime compatibility)
                 if let Some(fuid) = &selected_uid {
                     if let Some(friend) = friends_snapshot.iter().find(|f| &f.uid == fuid) {
                         ui.horizontal(|ui| {
@@ -6182,7 +8061,7 @@ impl AniLibertyApp {
                                             .color(Color32::from_rgb(215, 226, 244)),
                                     )
                                     .fill(Color32::from_rgb(20, 26, 43))
-                                    .stroke(Stroke::new(1.0, Color32::from_rgb(38, 50, 80)))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 80)))
                                     .rounding(Rounding::same(999.0)),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -6193,19 +8072,208 @@ impl AniLibertyApp {
                             ui.add_space(6.0);
                             let crown = if friend.is_premium { " 👑" } else { "" };
                             ui.label(
-                                RichText::new(format!("Список «Смотрю»: {}{}", friend.display_name(), crown))
-                                    .size(14.5)
+                                RichText::new(format!("{}{}", friend.display_name(), crown))
+                                    .size(15.0)
                                     .strong()
                                     .color(Color32::from_rgb(240, 246, 255)),
                             );
                         });
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
+
+                        // Compute shared anime & taste match percentage
+                        let mut common_items: Vec<(WatchedEntry, WatchedEntry)> = Vec::new();
+                        for fe in &friend.all_entries {
+                            let f_key = storage::normalize_title_key(&fe.title);
+                            let f_sh = fe.shikimori_id.filter(|&id| id > 0);
+                            if let Some(me) = my_watched_snapshot.iter().find(|m| {
+                                (f_sh.is_some() && m.shikimori_id == f_sh)
+                                    || (!f_key.is_empty()
+                                        && storage::normalize_title_key(&m.title) == f_key)
+                            }) {
+                                common_items.push((me.clone(), fe.clone()));
+                            }
+                        }
+                        let union_count = (my_watched_snapshot.len() + friend.all_entries.len())
+                            .saturating_sub(common_items.len());
+                        let compat_pct = if union_count > 0 {
+                            ((common_items.len() as f32 / union_count as f32) * 100.0).round()
+                                as u32
+                        } else {
+                            0
+                        };
+
+                        ui.horizontal(|ui| {
+                            let tab0_sel = self.friend_detail_tab == 0;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!(
+                                            "▶ Смотрю ({})",
+                                            friend.watching_list.len()
+                                        ))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(if tab0_sel {
+                                            Color32::from_rgb(11, 15, 25)
+                                        } else {
+                                            Color32::from_rgb(200, 218, 244)
+                                        }),
+                                    )
+                                    .fill(if tab0_sel {
+                                        Color32::from_rgb(34, 211, 238)
+                                    } else {
+                                        Color32::from_rgb(20, 26, 43)
+                                    })
+                                    .rounding(Rounding::same(999.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.friend_detail_tab = 0;
+                            }
+                            let tab1_sel = self.friend_detail_tab == 1;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!(
+                                            "✦ Общие аниме ({})",
+                                            common_items.len()
+                                        ))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(if tab1_sel {
+                                            Color32::from_rgb(11, 15, 25)
+                                        } else {
+                                            Color32::from_rgb(220, 195, 255)
+                                        }),
+                                    )
+                                    .fill(if tab1_sel {
+                                        Color32::from_rgb(168, 85, 247)
+                                    } else {
+                                        Color32::from_rgb(20, 26, 43)
+                                    })
+                                    .rounding(Rounding::same(999.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.friend_detail_tab = 1;
+                            }
+                        });
+                        ui.add_space(8.0);
 
                         egui::ScrollArea::vertical()
-                            .max_height((ctx.screen_rect().height() - 160.0).clamp(300.0, 500.0))
+                            .max_height((ctx.screen_rect().height() - 190.0).clamp(280.0, 480.0))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                if friend.watching_list.is_empty() {
+                                if self.friend_detail_tab == 1 {
+                                    egui::Frame::none()
+                                        .fill(Color32::from_rgb(24, 18, 44))
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(168, 85, 247)))
+                                        .rounding(Rounding::same(10.0))
+                                        .inner_margin(egui::Margin::same(10.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width((content_w - 24.0).max(260.0));
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "✦ Совпадение вкусов: {compat_pct}% • Общих тайтлов: {}",
+                                                    common_items.len()
+                                                ))
+                                                .size(13.5)
+                                                .strong()
+                                                .color(Color32::from_rgb(232, 190, 255)),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "В вашем списке: {} • У друга: {}",
+                                                    my_watched_snapshot.len(),
+                                                    friend.all_entries.len()
+                                                ))
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(156, 170, 196)),
+                                            );
+                                        });
+                                    ui.add_space(8.0);
+
+                                    if common_items.is_empty() {
+                                        ui.label(
+                                            RichText::new("Общих аниме пока не найдено.")
+                                                .size(13.0)
+                                                .color(Color32::from_rgb(148, 163, 184)),
+                                        );
+                                    } else {
+                                        for (me, fe) in &common_items {
+                                            egui::Frame::none()
+                                                .fill(Color32::from_rgb(20, 26, 43))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 80)))
+                                                .rounding(Rounding::same(10.0))
+                                                .inner_margin(egui::Margin::same(9.0))
+                                                .show(ui, |ui| {
+                                                    ui.set_width((content_w - 24.0).max(260.0));
+                                                    ui.horizontal(|ui| {
+                                                        ui.vertical(|ui| {
+                                                            ui.label(
+                                                                RichText::new(&me.title)
+                                                                    .size(13.0)
+                                                                    .strong()
+                                                                    .color(Color32::from_rgb(240, 246, 255)),
+                                                            );
+                                                            let my_r = me
+                                                                .rating
+                                                                .map(|r| format!("★ {r}"))
+                                                                .unwrap_or_else(|| "—".to_string());
+                                                            let fr_r = fe
+                                                                .rating
+                                                                .map(|r| format!("★ {r}"))
+                                                                .unwrap_or_else(|| "—".to_string());
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(
+                                                                    RichText::new(format!("Вы: {my_r}"))
+                                                                        .size(11.5)
+                                                                        .color(Color32::from_rgb(56, 189, 248)),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new("•")
+                                                                        .size(11.5)
+                                                                        .color(Color32::from_rgb(100, 116, 139)),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "{}: {fr_r}",
+                                                                        friend.display_name()
+                                                                    ))
+                                                                    .size(11.5)
+                                                                    .color(Color32::from_rgb(250, 204, 21)),
+                                                                );
+                                                            });
+                                                        });
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(egui::Align::Center),
+                                                            |ui| {
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            RichText::new("Открыть")
+                                                                                .size(11.5)
+                                                                                .strong()
+                                                                                .color(Color32::from_rgb(11, 15, 25)),
+                                                                        )
+                                                                        .fill(Color32::from_rgb(34, 211, 238))
+                                                                        .rounding(Rounding::same(999.0)),
+                                                                    )
+                                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                                    .clicked()
+                                                                {
+                                                                    open_anime_ep = Some((AnimeRelease::from(me), None));
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                });
+                                            ui.add_space(6.0);
+                                        }
+                                    }
+                                } else if friend.watching_list.is_empty() {
                                     ui.label(
                                         RichText::new("У друга пока нет тайтлов во вкладке «Смотрю».")
                                             .size(13.0)
@@ -6382,15 +8450,16 @@ impl AniLibertyApp {
                                     .show(ui, |ui| {
                                         ui.set_width((content_w - 24.0).max(260.0));
                                         ui.horizontal(|ui| {
-                                            if let Some(tex) = self.friend_avatars.get(&u.uid) {
-                                                ui.add(
-                                                    egui::Image::new(tex)
-                                                        .fit_to_exact_size(Vec2::splat(36.0))
-                                                        .rounding(Rounding::same(18.0)),
-                                                );
-                                            } else {
-                                                ui.label(RichText::new("👤").size(22.0));
-                                            }
+                                            draw_avatar_with_frame(
+                                                ui,
+                                                ctx,
+                                                self.friend_avatars.get(&u.uid),
+                                                36.0,
+                                                12.0,
+                                                &u.avatar_frame,
+                                                u.is_premium,
+                                                Color32::from_rgb(56, 189, 248),
+                                            );
                                             ui.add_space(6.0);
                                             ui.vertical(|ui| {
                                                 let crown = if u.is_premium { " 👑" } else { "" };
@@ -6492,15 +8561,16 @@ impl AniLibertyApp {
                                     .show(ui, |ui| {
                                         ui.set_width((content_w - 24.0).max(260.0));
                                         ui.horizontal(|ui| {
-                                            if let Some(tex) = self.friend_avatars.get(&f.uid) {
-                                                ui.add(
-                                                    egui::Image::new(tex)
-                                                        .fit_to_exact_size(Vec2::splat(36.0))
-                                                        .rounding(Rounding::same(18.0)),
-                                                );
-                                            } else {
-                                                ui.label(RichText::new("👤").size(22.0));
-                                            }
+                                            draw_avatar_with_frame(
+                                                ui,
+                                                ctx,
+                                                self.friend_avatars.get(&f.uid),
+                                                36.0,
+                                                12.0,
+                                                &f.avatar_frame,
+                                                f.is_premium,
+                                                Color32::from_rgb(74, 222, 128),
+                                            );
                                             ui.add_space(6.0);
                                             ui.vertical(|ui| {
                                                 let crown = if f.is_premium { " 👑" } else { "" };
@@ -6581,7 +8651,7 @@ impl AniLibertyApp {
                         } else {
                             for f in accepted {
                                 let online = f.is_online_recently();
-                                let stroke_col = if online && f.current_watching.is_some() {
+                                let stroke_col = if !f.hide_watching_status && online && f.current_watching.is_some() {
                                     Color32::from_rgb(74, 222, 128)
                                 } else if f.is_premium {
                                     Color32::from_rgb(155, 81, 224)
@@ -6596,31 +8666,16 @@ impl AniLibertyApp {
                                     .show(ui, |ui| {
                                         ui.set_width((content_w - 24.0).max(260.0));
                                         ui.horizontal(|ui| {
-                                            if let Some(tex) = self.friend_avatars.get(&f.uid) {
-                                                ui.add(
-                                                    egui::Image::new(tex)
-                                                        .fit_to_exact_size(Vec2::splat(42.0))
-                                                        .rounding(Rounding::same(12.0)),
-                                                );
-                                            } else {
-                                                let (rect, _) = ui.allocate_exact_size(
-                                                    Vec2::splat(42.0),
-                                                    egui::Sense::hover(),
-                                                );
-                                                ui.painter().rect(
-                                                    rect,
-                                                    Rounding::same(12.0),
-                                                    Color32::from_rgb(28, 36, 58),
-                                                    Stroke::new(1.0, stroke_col),
-                                                );
-                                                ui.painter().text(
-                                                    rect.center(),
-                                                    egui::Align2::CENTER_CENTER,
-                                                    "👤",
-                                                    egui::FontId::proportional(20.0),
-                                                    Color32::from_rgb(200, 220, 245),
-                                                );
-                                            }
+                                            draw_avatar_with_frame(
+                                                ui,
+                                                ctx,
+                                                self.friend_avatars.get(&f.uid),
+                                                42.0,
+                                                12.0,
+                                                &f.avatar_frame,
+                                                f.is_premium,
+                                                stroke_col,
+                                            );
                                             ui.add_space(8.0);
                                             ui.vertical(|ui| {
                                                 ui.horizontal(|ui| {
@@ -6690,8 +8745,22 @@ impl AniLibertyApp {
                                             });
                                         });
 
-                                        // Current Watching block
-                                        if let Some(cw) = &f.current_watching {
+                                        // Current Watching block (or stealth neutral status)
+                                        if f.hide_watching_status {
+                                            ui.add_space(8.0);
+                                            egui::Frame::none()
+                                                .fill(Color32::from_rgb(15, 20, 34))
+                                                .stroke(Stroke::new(1.0, Color32::from_rgb(38, 50, 82)))
+                                                .rounding(Rounding::same(10.0))
+                                                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new("🕶 Статус просмотра скрыт")
+                                                            .size(12.0)
+                                                            .color(Color32::from_rgb(148, 163, 184)),
+                                                    );
+                                                });
+                                        } else if let Some(cw) = &f.current_watching {
                                             ui.add_space(8.0);
                                             egui::Frame::none()
                                                 .fill(Color32::from_rgb(14, 22, 36))
@@ -6754,6 +8823,55 @@ impl AniLibertyApp {
                                                                     .color(Color32::from_rgb(34, 211, 238)),
                                                             );
                                                         });
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(egui::Align::Center),
+                                                            |ui| {
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            RichText::new("▶ Открыть")
+                                                                                .size(11.5)
+                                                                                .strong()
+                                                                                .color(Color32::from_rgb(11, 15, 25)),
+                                                                        )
+                                                                        .fill(Color32::from_rgb(74, 222, 128))
+                                                                        .rounding(Rounding::same(999.0)),
+                                                                    )
+                                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                                    .on_hover_text("Открыть тайтл и перейти к этой серии")
+                                                                    .clicked()
+                                                                {
+                                                                    let src = if cw.source.eq_ignore_ascii_case("Shikimori") {
+                                                                        AnimeSource::Shikimori
+                                                                    } else {
+                                                                        AnimeSource::AniLiberty
+                                                                    };
+                                                                    let rel = AnimeRelease {
+                                                                        id: cw.anime_id,
+                                                                        source: src,
+                                                                        name: models::AnimeName {
+                                                                            main: cw.title.clone(),
+                                                                            english: None,
+                                                                            alternative: None,
+                                                                        },
+                                                                        episodes_total: (cw.episodes_total > 0)
+                                                                            .then_some(cw.episodes_total),
+                                                                        poster: (!cw.poster_url.is_empty()).then(|| models::Poster {
+                                                                            src: Some(cw.poster_url.clone()),
+                                                                            preview: Some(cw.poster_url.clone()),
+                                                                            thumbnail: Some(cw.poster_url.clone()),
+                                                                        }),
+                                                                        shikimori_id: (cw.shikimori_id > 0)
+                                                                            .then_some(cw.shikimori_id),
+                                                                        ..Default::default()
+                                                                    };
+                                                                    open_anime_ep = Some((
+                                                                        rel,
+                                                                        (cw.episode > 0).then_some(cw.episode),
+                                                                    ));
+                                                                }
+                                                            },
+                                                        );
                                                     });
                                                 });
                                         }
@@ -6819,9 +8937,23 @@ impl AniLibertyApp {
         self.show_friends_window = open;
         if close_friend_list {
             self.selected_friend_uid = None;
+            self.friend_detail_tab = 0;
         }
         if let Some(uid) = open_friend_list {
             self.selected_friend_uid = Some(uid);
+            self.friend_detail_tab = 0;
+        }
+        if let Some((rel, ep_opt)) = open_anime_ep {
+            self.show_friends_window = false;
+            self.selected_friend_uid = None;
+            self.open_detail(ctx, rel);
+            if let Some(ep) = ep_opt {
+                if ep > 0 {
+                    self.pending_resume_episode = Some(ep);
+                    self.pending_resume_sec = 0;
+                    self.player_sources_dirty = true;
+                }
+            }
         }
         if let Some(item) = add_planned_item {
             self.add_friend_anime_to_planned(ctx, &item);
@@ -7126,28 +9258,179 @@ fn format_unix_date(unix_secs: u64) -> String {
     format!("{d:02}.{m:02}.{yr:04}")
 }
 
+fn accent_theme_colors(theme_id: &str) -> (Color32, Color32) {
+    match theme_id.trim() {
+        "cyberpunk_pink" => (
+            Color32::from_rgb(255, 46, 147),
+            Color32::from_rgb(217, 70, 239),
+        ),
+        "emerald" => (
+            Color32::from_rgb(16, 185, 129),
+            Color32::from_rgb(6, 182, 212),
+        ),
+        "gold" => (
+            Color32::from_rgb(245, 158, 11),
+            Color32::from_rgb(249, 115, 22),
+        ),
+        _ => (
+            Color32::from_rgb(56, 189, 248),
+            Color32::from_rgb(168, 85, 247),
+        ),
+    }
+}
+
+fn avatar_frame_colors(frame_id: &str) -> Option<[Color32; 3]> {
+    match frame_id.trim() {
+        "neon_cyber" => Some([
+            Color32::from_rgb(56, 189, 248),
+            Color32::from_rgb(217, 70, 239),
+            Color32::from_rgb(255, 46, 147),
+        ]),
+        "emerald_pulse" => Some([
+            Color32::from_rgb(16, 185, 129),
+            Color32::from_rgb(52, 211, 153),
+            Color32::from_rgb(6, 182, 212),
+        ]),
+        "solar_gold" => Some([
+            Color32::from_rgb(251, 191, 36),
+            Color32::from_rgb(249, 115, 22),
+            Color32::from_rgb(244, 63, 94),
+        ]),
+        "aurora" => Some([
+            Color32::from_rgb(168, 85, 247),
+            Color32::from_rgb(59, 130, 246),
+            Color32::from_rgb(45, 212, 191),
+        ]),
+        _ => None,
+    }
+}
+
+fn lerp_color32(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    Color32::from_rgba_unmultiplied(
+        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8,
+        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8,
+        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8,
+        (a.a() as f32 + (b.a() as f32 - a.a() as f32) * t).round() as u8,
+    )
+}
+
+fn sample_gradient3(cols: [Color32; 3], phase: f32) -> Color32 {
+    let p = phase.rem_euclid(1.0) * 3.0;
+    let idx = (p.floor() as usize) % 3;
+    let next = (idx + 1) % 3;
+    let frac = p - p.floor();
+    lerp_color32(cols[idx], cols[next], frac)
+}
+
+fn draw_avatar_with_frame(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    tex: Option<&TextureHandle>,
+    size: f32,
+    rounding: f32,
+    frame_id: &str,
+    is_premium: bool,
+    fallback_stroke: Color32,
+) {
+    let palette = if is_premium {
+        avatar_frame_colors(frame_id)
+    } else {
+        None
+    };
+    let pad = if palette.is_some() { 3.0 } else { 0.0 };
+    let total = size + pad * 2.0;
+    let (outer_rect, _) = ui.allocate_exact_size(Vec2::splat(total), egui::Sense::hover());
+    let inner_rect = outer_rect.shrink(pad);
+
+    if let Some(cols) = palette {
+        let t = (ctx.input(|i| i.time) * 0.35) as f32;
+        let c1 = sample_gradient3(cols, t);
+        let c2 = sample_gradient3(cols, t + 0.33);
+        let c3 = sample_gradient3(cols, t + 0.66);
+        let painter = ui.painter();
+        // Soft outer halo
+        painter.rect_stroke(
+            outer_rect.expand(1.5),
+            Rounding::same(rounding + pad + 1.0),
+            Stroke::new(3.0, Color32::from_rgba_unmultiplied(c1.r(), c1.g(), c1.b(), 65)),
+        );
+        // Primary animated gradient ring
+        painter.rect_stroke(
+            outer_rect,
+            Rounding::same(rounding + pad),
+            Stroke::new(2.6, c1),
+        );
+        // Secondary shimmering inner accent ring
+        painter.rect_stroke(
+            outer_rect.shrink(1.2),
+            Rounding::same(rounding + pad - 1.0),
+            Stroke::new(1.2, lerp_color32(c2, c3, 0.5)),
+        );
+        ctx.request_repaint_after(Duration::from_millis(40));
+    }
+
+    if let Some(av) = tex {
+        let img = egui::Image::new(av)
+            .fit_to_exact_size(Vec2::splat(size))
+            .rounding(Rounding::same(rounding));
+        img.paint_at(ui, inner_rect);
+    } else {
+        ui.painter().rect(
+            inner_rect,
+            Rounding::same(rounding),
+            Color32::from_rgb(22, 30, 51),
+            Stroke::new(1.0, fallback_stroke),
+        );
+        ui.painter().text(
+            inner_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "👤",
+            egui::FontId::proportional((size * 0.42).clamp(11.0, 30.0)),
+            Color32::from_rgb(190, 215, 245),
+        );
+    }
+}
+
 impl eframe::App for AniLibertyApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.apply_accent_theme_if_needed(ctx);
         self.poll_background(ctx);
-        let locked_by_2fa_login = self.pending_2fa_login.is_some() && self.show_2fa_modal;
+        let locked_by_2fa_login =
+            self.pending_2fa_login.is_some() && (self.show_2fa_modal || self.two_fa_checking_device);
 
         if locked_by_2fa_login {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::none()
-                        .fill(Color32::from_rgb(11, 15, 25))
+                        .fill(Color32::from_rgb(13, 14, 20)) // #0D0E14
                         .inner_margin(egui::Margin::same(18.0)),
                 )
                 .show(ctx, |ui| {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new("🔐 Требуется подтверждение входа администратора (2FA)")
-                                .size(16.0)
-                                .color(Color32::from_rgb(148, 163, 184)),
-                        );
-                    });
+                    if self.two_fa_checking_device {
+                        ui.centered_and_justified(|ui| {
+                            egui::Frame::none()
+                                .fill(Color32::from_rgb(22, 24, 34)) // #161822
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(42, 45, 61))) // #2A2D3D
+                                .rounding(Rounding::same(20.0))
+                                .inner_margin(egui::Margin::same(24.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new("Проверка доверенного устройства...")
+                                                .size(14.0)
+                                                .color(Color32::from_rgb(203, 213, 225)),
+                                        );
+                                    });
+                                });
+                        });
+                    }
                 });
-            self.render_2fa_modal(ctx);
+            if !self.two_fa_checking_device {
+                self.render_2fa_modal(ctx);
+            }
             self.sync_player_webview(ctx, frame, None);
             return;
         }
@@ -7156,6 +9439,7 @@ impl eframe::App for AniLibertyApp {
         self.render_2fa_modal(ctx);
         self.render_profile_modal(ctx);
         self.render_friends_modal(ctx);
+        self.render_roulette_modal(ctx);
         self.render_mark_episodes_modal(ctx);
         self.render_shiki_import_modal(ctx);
         self.render_refresh_modal(ctx);
@@ -7438,10 +9722,12 @@ impl AniLibertyApp {
         if is_minimized
             || self.show_auth_window
             || self.show_2fa_modal
+            || self.two_fa_checking_device
             || self.show_profile_window
             || self.show_mark_window
             || self.show_refresh_modal
             || self.show_shiki_import_modal
+            || self.show_roulette_modal
             || target.is_none()
         {
             if let Some(wv) = &self.player_webview {
@@ -7947,13 +10233,16 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   }}
   #skipSegmentBtn {{
     position: absolute; right: 16px; bottom: 56px; z-index: 22; display: none;
-    height: 34px; padding: 0 14px; border-radius: 8px; cursor: pointer;
-    background: rgba(14, 24, 42, 0.92); color: #00e5ff;
-    border: 1.5px solid #00e5ff; font-weight: 700; font-size: 12.5px;
-    box-shadow: 0 0 16px rgba(0, 229, 255, 0.35);
+    height: 36px; padding: 0 16px; border-radius: 10px; cursor: pointer;
+    background: rgba(14, 24, 42, 0.72); color: #f0faff;
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    border: 1.5px solid rgba(56, 189, 248, 0.85); font-weight: 700; font-size: 13px;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45), 0 0 16px rgba(56, 189, 248, 0.32);
+    transition: transform 0.14s ease, background 0.14s ease;
   }}
   #skipSegmentBtn:hover {{
-    background: rgba(0, 229, 255, 0.2);
+    background: rgba(20, 56, 82, 0.88);
+    transform: translateY(-1px);
   }}
   #nextEpOverlay {{
     position: absolute; right: 16px; bottom: 56px; z-index: 23; display: none;
@@ -7984,27 +10273,21 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     flex: 1 1 auto; width: 100%; height: 100%; border: 0; background: #000;
   }}
   #adOverlay {{
-    position: absolute; inset: 0; z-index: 40; display: none; background: #000;
-    align-items: center; justify-content: center; flex-direction: column;
+    position: absolute; inset: 0; z-index: 40; display: none; background: #080a0f;
+    flex-direction: column;
   }}
-  #adVideo {{ width: 100%; height: 100%; background: #000; object-fit: contain; cursor: pointer; }}
-  #adBadge {{
-    position: absolute; top: 10px; left: 10px; z-index: 42; padding: 3px 9px; border-radius: 6px;
-    background: rgba(11, 15, 25, 0.88); color: #38BDF8; border: 1px solid #38BDF8; font-size: 11px; font-weight: 700;
+  #adFrame {{
+    flex: 1 1 auto; width: 100%; height: 100%; border: 0; background: #080a0f;
   }}
-  #adSkipBtn {{
-    position: absolute; right: 14px; bottom: 16px; z-index: 42; height: 34px; padding: 0 14px; border-radius: 8px;
-    background: rgba(18, 24, 41, 0.94); color: #EAF1FF; border: 1.5px solid #38BDF8; font-weight: 700; font-size: 12.5px; cursor: pointer;
+  #adFooterBar {{
+    flex: 0 0 38px; height: 38px; display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 0 12px; background: #0e131f; border-top: 1px solid #1e2a44;
   }}
-  #adSkipBtn:disabled {{ opacity: 0.62; color: #9AA5B8; border-color: #232E4A; cursor: default; }}
-  #adPromo {{
-    position: absolute; inset: 0; z-index: 41; display: none; flex-direction: column; align-items: center;
-    justify-content: center; gap: 14px; padding: 20px; text-align: center;
-    background: linear-gradient(135deg, #0B0F19, #1A1233);
+  #adTimerText {{
+    font-size: 12px; color: #b8d4f5; font-weight: 600;
   }}
-  #adPromoText {{ font-size: 15px; color: #C7D4EC; line-height: 1.45; }}
   #adPromoBtn {{
-    height: 38px; padding: 0 18px; border: 0; border-radius: 10px; font-weight: 700; font-size: 13px; color: #0B0F19; cursor: pointer;
+    height: 26px; padding: 0 12px; border: 0; border-radius: 7px; font-weight: 700; font-size: 11.5px; color: #0B0F19; cursor: pointer;
     background: linear-gradient(90deg, #38BDF8, #A855F7);
   }}
 </style>
@@ -8026,6 +10309,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       <option value="480">480p</option>
     </select>
     <button id="autoSkipOpBtn" class="auto-op-btn" type="button" title="Автоматически пропускать опенинг">Автопропуск OP</button>
+    <button id="autoNextEpBtn" class="auto-op-btn" type="button" title="Автопереход на следующую серию">Автопереход: ВКЛ</button>
     <select id="mirrorSelect" title="Зеркало плеера Kodik">
       <option value="kodikplayer.com">Зеркало: kodikplayer.com</option>
       <option value="kodik.biz">Зеркало: kodik.biz</option>
@@ -8052,13 +10336,11 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       <iframe id="trailerFrame" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin"></iframe>
     </div>
     <div id="adOverlay">
-      <video id="adVideo" playsinline></video>
-      <div id="adPromo">
-        <div id="adPromoText">Реклама недоступна.<br/>Подписка Premium полностью отключает рекламу в плеере.</div>
-        <button id="adPromoBtn" type="button">Убрать рекламу — от 135 ₽/мес</button>
+      <iframe id="adFrame" referrerpolicy="no-referrer-when-downgrade" allow="autoplay"></iframe>
+      <div id="adFooterBar">
+        <span id="adTimerText">Реклама Яндекс • запуск серии через 10 с...</span>
+        <button id="adPromoBtn" type="button">Убрать рекламу с Premium</button>
       </div>
-      <span id="adBadge">Реклама</span>
-      <button id="adSkipBtn" type="button" disabled>Пропустить через 15 с...</button>
     </div>
     <div id="noticeBanner">
       <span id="noticeText"></span>
@@ -8082,6 +10364,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   const nextEpBtn = document.getElementById('nextEpBtn');
   const qualitySelect = document.getElementById('qualitySelect');
   const autoSkipOpBtn = document.getElementById('autoSkipOpBtn');
+  const autoNextEpBtn = document.getElementById('autoNextEpBtn');
   const mirrorSelect = document.getElementById('mirrorSelect');
   const video = document.getElementById('hlsVideo');
   const kodikFrame = document.getElementById('kodikFrame');
@@ -8119,8 +10402,62 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   let activeKodikSrc = '';
   let autoSkipOp = false;
   try {{ autoSkipOp = localStorage.getItem('lainy_auto_skip_op') === '1'; }} catch (_) {{}}
+  let autoNextEp = true;
+  try {{
+    const savedAutoNext = localStorage.getItem('lainy_auto_next_ep');
+    if (savedAutoNext === '0') autoNextEp = false;
+  }} catch (_) {{}}
   let autoSkippedOpEp = -1;
   let currentSkipTargetSec = null;
+  const aniSkipCache = Object.create(null);
+
+  function fetchAniSkipTimes(malId, epNum) {{
+    const mid = Number(malId);
+    const ep = Number(epNum);
+    if (!Number.isFinite(mid) || mid <= 0 || !Number.isFinite(ep) || ep <= 0) return;
+    const key = mid + ':' + ep;
+    if (aniSkipCache[key] !== undefined) return;
+    aniSkipCache[key] = null;
+    const url = 'https://api.aniskip.com/v2/skip-times/' + mid + '/' + ep + '?types=op&types=ed&episodeLength=0';
+    fetch(url, {{ method: 'GET' }})
+      .then(resp => {{
+        if (!resp.ok) return null;
+        return resp.json();
+      }})
+      .then(data => {{
+        if (!data || !data.found || !Array.isArray(data.results)) return;
+        const parsed = {{ opStart: null, opEnd: null, edStart: null, edEnd: null }};
+        for (const item of data.results) {{
+          const iv = item && item.interval;
+          if (!iv) continue;
+          const st = Number(iv.startTime);
+          const en = Number(iv.endTime);
+          if (!Number.isFinite(st) || !Number.isFinite(en) || en <= st + 2) continue;
+          if (item.skipType === 'op' && parsed.opStart === null) {{
+            parsed.opStart = st;
+            parsed.opEnd = en;
+          }} else if (item.skipType === 'ed' && parsed.edStart === null) {{
+            parsed.edStart = st;
+            parsed.edEnd = en;
+          }}
+        }}
+        if (parsed.opStart !== null || parsed.edStart !== null) {{
+          aniSkipCache[key] = parsed;
+        }}
+      }})
+      .catch(() => {{}});
+  }}
+
+  function getSkipIntervalsForEpisode(epNum) {{
+    const epObj = pickAlEpisodeObject(epNum);
+    const mid = Number(state.shikimoriId);
+    const cached = (Number.isFinite(mid) && mid > 0) ? aniSkipCache[mid + ':' + epNum] : null;
+    const opStart = (cached && cached.opStart != null) ? cached.opStart : (epObj ? epObj.openingStart : null);
+    const opEnd = (cached && cached.opEnd != null) ? cached.opEnd : (epObj ? epObj.openingStop : null);
+    const edStart = (cached && cached.edStart != null) ? cached.edStart : (epObj ? epObj.endingStart : null);
+    const edEnd = (cached && cached.edEnd != null) ? cached.edEnd : (epObj ? epObj.endingStop : null);
+    return {{ opStart, opEnd, edStart, edEnd }};
+  }}
   let nextEpTimer = null;
   let nextEpCountdown = 0;
   let nextEpCancelledForEp = -1;
@@ -8174,6 +10511,22 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     try {{ localStorage.setItem('lainy_auto_skip_op', autoSkipOp ? '1' : '0'); }} catch (_) {{}}
     syncAutoSkipBtn();
   }});
+  function syncAutoNextBtn() {{
+    if (!autoNextEpBtn) return;
+    autoNextEpBtn.classList.toggle('active', autoNextEp);
+    autoNextEpBtn.textContent = autoNextEp ? 'Автопереход: ВКЛ' : 'Автопереход: ВЫКЛ';
+  }}
+  syncAutoNextBtn();
+  if (autoNextEpBtn) {{
+    autoNextEpBtn.addEventListener('click', () => {{
+      autoNextEp = !autoNextEp;
+      try {{ localStorage.setItem('lainy_auto_next_ep', autoNextEp ? '1' : '0'); }} catch (_) {{}}
+      syncAutoNextBtn();
+      if (!autoNextEp) {{
+        cancelAutoNextCountdown(false);
+      }}
+    }});
+  }}
   if (mirrorSelect) {{
     mirrorSelect.addEventListener('change', () => {{
       const picked = mirrorSelect.value;
@@ -8206,6 +10559,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   }}
 
   function startAutoNextCountdown(startFromSec) {{
+    if (!autoNextEp) return;
     const maxEp = computeMaxEpisodes();
     if (currentEpisode >= maxEp || nextEpCancelledForEp === currentEpisode) return;
     if (nextEpTimer) return;
@@ -8450,109 +10804,51 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     nextEpBtn.disabled = currentEpisode >= maxEp;
   }}
 
-  // ---------- Pre-roll VAST ad (strictly at episode start; skipped for Premium/Special) ----------
+  // ---------- Yandex RSYA Pre-roll (episode start only; skipped for Premium/Special) ----------
+  const PREROLL_URL = 'https://lainy1.github.io/lainy-anime-tracker/ads/preroll.html';
   const adOverlay = document.getElementById('adOverlay');
-  const adVideo = document.getElementById('adVideo');
-  const adSkipBtn = document.getElementById('adSkipBtn');
-  const adPromo = document.getElementById('adPromo');
+  const adFrame = document.getElementById('adFrame');
+  const adTimerText = document.getElementById('adTimerText');
   const adPromoBtn = document.getElementById('adPromoBtn');
   let adDoneEp = -1;
   let adActive = false;
   let adPending = null;
   let adFinishFn = null;
 
-  function firePixel(u) {{
-    if (!u) return;
-    try {{ const im = new Image(); im.src = u; }} catch (_) {{}}
-  }}
-  function parseVast(txt) {{
-    const doc = new DOMParser().parseFromString(txt, 'application/xml');
-    const tx = (n) => ((n && n.textContent) || '').trim();
-    const out = {{ media: '', impr: [], click: '', track: [], wrapper: '' }};
-    doc.querySelectorAll('Impression').forEach((n) => {{ const u = tx(n); if (u) out.impr.push(u); }});
-    const files = Array.from(doc.querySelectorAll('MediaFile')).map((n) => ({{
-      u: tx(n), t: (n.getAttribute('type') || ''), w: Number(n.getAttribute('width')) || 0
-    }})).filter((f) => f.u && (f.t.indexOf('mp4') !== -1 || /\.mp4(\?|$)/i.test(f.u)));
-    files.sort((a, b) => Math.abs(a.w - 720) - Math.abs(b.w - 720));
-    if (files.length) out.media = files[0].u;
-    out.click = tx(doc.querySelector('ClickThrough'));
-    doc.querySelectorAll('ClickTracking').forEach((n) => {{ const u = tx(n); if (u) out.track.push(u); }});
-    out.wrapper = tx(doc.querySelector('VASTAdTagURI'));
-    return out;
-  }}
-  async function loadVast(url) {{
-    const acc = {{ media: '', impr: [], click: '', track: [] }};
-    let cur = url;
-    for (let depth = 0; depth < 3 && cur; depth++) {{
-      const r = await fetch(cur, {{ cache: 'no-store' }});
-      if (!r.ok) throw new Error('vast http ' + r.status);
-      const v = parseVast(await r.text());
-      acc.impr = acc.impr.concat(v.impr);
-      acc.track = acc.track.concat(v.track);
-      if (v.click) acc.click = v.click;
-      if (v.media) {{ acc.media = v.media; return acc; }}
-      cur = v.wrapper;
-    }}
-    throw new Error('vast: no mp4');
-  }}
   function runPreroll() {{
+    if (state.premium) return;
     adActive = true;
     adOverlay.style.display = 'flex';
-    adPromo.style.display = 'none';
-    adVideo.style.display = 'block';
     let finished = false;
-    let skipLeft = 15;
-    let impSent = false;
-    let promoTimer = null;
-    function setSkip() {{
-      if (skipLeft > 0) {{
-        adSkipBtn.disabled = true;
-        adSkipBtn.textContent = 'Пропустить через ' + skipLeft + ' с...';
-      }} else {{
-        adSkipBtn.disabled = false;
-        adSkipBtn.textContent = 'Пропустить рекламу';
+    let left = 10;
+    function updateTimer() {{
+      if (adTimerText) {{
+        adTimerText.textContent = left > 0
+          ? ('Реклама Яндекс • запуск серии через ' + left + ' с...')
+          : 'Запуск серии...';
       }}
     }}
-    setSkip();
-    const skipTimer = setInterval(() => {{ if (skipLeft > 0) {{ skipLeft--; setSkip(); }} }}, 1000);
+    updateTimer();
     function finish() {{
       if (finished) return;
       finished = true;
-      clearInterval(skipTimer);
-      if (promoTimer) clearTimeout(promoTimer);
-      try {{ adVideo.pause(); adVideo.removeAttribute('src'); adVideo.load(); }} catch (_) {{}}
+      clearInterval(timer);
+      try {{ adFrame.src = 'about:blank'; }} catch (_) {{}}
       adOverlay.style.display = 'none';
-      adPromo.style.display = 'none';
       adActive = false;
       adFinishFn = null;
       const next = adPending;
       adPending = null;
       if (next) next();
     }}
+    const timer = setInterval(() => {{
+      left -= 1;
+      updateTimer();
+      if (left <= 0) finish();
+    }}, 1000);
     adFinishFn = finish;
-    adSkipBtn.onclick = () => {{ if (skipLeft <= 0) finish(); }};
-    function promo() {{
-      if (finished || adPromo.style.display === 'flex') return;
-      try {{ adVideo.pause(); }} catch (_) {{}}
-      adVideo.style.display = 'none';
-      adPromo.style.display = 'flex';
-      if (!promoTimer) promoTimer = setTimeout(finish, 15000);
-    }}
     adPromoBtn.onclick = () => {{ sendIpc({{ type: 'open_profile' }}); }};
-    loadVast(state.vastUrl || '').then((v) => {{
-      if (finished) return;
-      adVideo.onplaying = () => {{ if (!impSent) {{ impSent = true; v.impr.forEach(firePixel); }} }};
-      adVideo.onended = finish;
-      adVideo.onerror = promo;
-      adVideo.onclick = () => {{
-        if (!v.click) return;
-        v.track.forEach(firePixel);
-        sendIpc({{ type: 'open_external', browser_url: v.click }});
-      }};
-      adVideo.src = v.media;
-      adVideo.play().catch(() => {{}});
-      setTimeout(() => {{ if (!finished && !impSent && adPromo.style.display !== 'flex') promo(); }}, 8000);
-    }}).catch(() => promo());
+    adFrame.src = PREROLL_URL + '?ep=' + encodeURIComponent(String(currentEpisode)) + '&_=' + Date.now();
   }}
   function adGate(fn) {{
     if (state.premium) return false;
@@ -8614,6 +10910,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
 
   function playAniLiberty(resumeTimeOverride, shouldAutoPlay) {{
     if (adGate(() => playAniLiberty(resumeTimeOverride, shouldAutoPlay))) return;
+    fetchAniSkipTimes(state.shikimoriId, currentEpisode);
     stopKodikFrame();
     if (mirrorSelect) mirrorSelect.style.display = 'none';
     qualitySelect.style.display = 'inline-block';
@@ -8908,36 +11205,52 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     }}
   }});
 
+  window.__lainyFlushProgress = function() {{
+    if (activeKind === 'al') {{
+      const t = Math.max(0, Math.floor(Number(video.currentTime) || 0));
+      const d = Math.max(0, Math.floor(Number(video.duration) || 0));
+      sendIpc({{ type: 'progress', episode: currentEpisode, time: t, duration: d, immediate: true }});
+    }}
+  }};
+  window.addEventListener('pagehide', () => window.__lainyFlushProgress());
+  window.addEventListener('beforeunload', () => window.__lainyFlushProgress());
+
   video.addEventListener('timeupdate', () => {{
     if (activeKind !== 'al') return;
     const now = Date.now();
     const t = Number(video.currentTime) || 0;
     const dur = Number(video.duration) || 0;
-    if (now - lastProgressMs >= 10000) {{
+    if (now - lastProgressMs >= 15000) {{
       lastProgressMs = now;
-      sendIpc({{ type: 'progress', episode: currentEpisode, time: Math.max(0, Math.floor(t)) }});
+      sendIpc({{
+        type: 'progress',
+        episode: currentEpisode,
+        time: Math.max(0, Math.floor(t)),
+        duration: Math.max(0, Math.floor(dur)),
+        immediate: false
+      }});
     }}
 
-    const epObj = pickAlEpisodeObject(currentEpisode);
+    const skipIv = getSkipIntervalsForEpisode(currentEpisode);
     let shownSkip = false;
-    if (epObj && epObj.openingStart != null && epObj.openingStop != null && epObj.openingStop > epObj.openingStart + 2) {{
-      if (t >= epObj.openingStart && t < epObj.openingStop - 1) {{
+    if (skipIv.opStart != null && skipIv.opEnd != null && skipIv.opEnd > skipIv.opStart + 2) {{
+      if (t >= skipIv.opStart && t < skipIv.opEnd - 0.5) {{
         if (autoSkipOp && autoSkippedOpEp !== currentEpisode) {{
           autoSkippedOpEp = currentEpisode;
-          try {{ video.currentTime = epObj.openingStop; }} catch (_) {{}}
+          try {{ video.currentTime = skipIv.opEnd; }} catch (_) {{}}
           showNotice('Опенинг пропущен');
           hideSkipSegmentBtn();
         }} else {{
-          currentSkipTargetSec = epObj.openingStop;
+          currentSkipTargetSec = skipIv.opEnd;
           skipSegmentBtn.textContent = 'Пропустить опенинг ⏭';
           skipSegmentBtn.style.display = 'inline-block';
           shownSkip = true;
         }}
       }}
     }}
-    if (!shownSkip && epObj && epObj.endingStart != null && epObj.endingStop != null && epObj.endingStop > epObj.endingStart + 2) {{
-      if (t >= epObj.endingStart && t < epObj.endingStop - 1) {{
-        currentSkipTargetSec = epObj.endingStop;
+    if (!shownSkip && skipIv.edStart != null && skipIv.edEnd != null && skipIv.edEnd > skipIv.edStart + 2) {{
+      if (t >= skipIv.edStart && t < skipIv.edEnd - 0.5) {{
+        currentSkipTargetSec = skipIv.edEnd;
         skipSegmentBtn.textContent = 'Пропустить эндинг ⏭';
         skipSegmentBtn.style.display = 'inline-block';
         shownSkip = true;
@@ -8947,7 +11260,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       hideSkipSegmentBtn();
     }}
 
-    if (dur > 15 && !video.paused && !video.ended && currentEpisode < computeMaxEpisodes() && nextEpCancelledForEp !== currentEpisode) {{
+    if (autoNextEp && dur > 15 && !video.paused && !video.ended && currentEpisode < computeMaxEpisodes() && nextEpCancelledForEp !== currentEpisode) {{
       const rem = dur - t;
       if (rem > 0.1 && rem <= 5.2) {{
         nextEpOverlay.style.display = 'flex';
@@ -8955,20 +11268,29 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       }} else if (!nextEpTimer) {{
         nextEpOverlay.style.display = 'none';
       }}
+    }} else if (!autoNextEp && !nextEpTimer) {{
+      nextEpOverlay.style.display = 'none';
     }}
   }});
 
   video.addEventListener('pause', () => {{
     if (activeKind === 'al' && !video.ended) {{
-      sendIpc({{ type: 'progress', episode: currentEpisode, time: Math.max(0, Math.floor(video.currentTime || 0)) }});
+      sendIpc({{
+        type: 'progress',
+        episode: currentEpisode,
+        time: Math.max(0, Math.floor(video.currentTime || 0)),
+        duration: Math.max(0, Math.floor(video.duration || 0)),
+        immediate: true
+      }});
     }}
   }});
 
   video.addEventListener('ended', () => {{
     hideSkipSegmentBtn();
     if (activeKind === 'al') {{
-      sendIpc({{ type: 'ended', episode: currentEpisode, time: Math.max(0, Math.floor(video.duration || video.currentTime || 0)) }});
-      if (currentEpisode < computeMaxEpisodes() && nextEpCancelledForEp !== currentEpisode) {{
+      const d = Math.max(0, Math.floor(video.duration || video.currentTime || 0));
+      sendIpc({{ type: 'ended', episode: currentEpisode, time: d, duration: d, immediate: true }});
+      if (autoNextEp && currentEpisode < computeMaxEpisodes() && nextEpCancelledForEp !== currentEpisode) {{
         if (nextEpOverlay.style.display === 'flex' && !nextEpTimer) {{
           nextEpOverlay.style.display = 'none';
           switchEpisode(currentEpisode + 1);
@@ -9060,6 +11382,14 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
 
   window.addEventListener('message', (e) => {{
     if (!e || !e.data) return;
+    if (e.data.__lainyPrerollDone && adFinishFn) {{
+      adFinishFn();
+      return;
+    }}
+    if (e.data.__lainyOpenProfile) {{
+      sendIpc({{ type: 'open_profile' }});
+      return;
+    }}
     if (typeof e.data.__lainyFs === 'string') {{
       sendIpc(e.data.__lainyFs);
       return;
@@ -9083,13 +11413,17 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     }} else if (msg.key === 'kodik_player_time_update') {{
       const sec = Math.max(0, Math.floor(Number(msg.value) || 0));
       const now = Date.now();
-      if (now - lastKodikReportMs >= 10000) {{
+      if (now - lastKodikReportMs >= 15000) {{
         lastKodikReportMs = now;
-        sendIpc({{ type: 'progress', episode: currentEpisode, time: sec }});
+        sendIpc({{ type: 'progress', episode: currentEpisode, time: sec, duration: 0, immediate: false }});
       }}
+    }} else if (msg.key === 'kodik_player_pause') {{
+      sendIpc({{ type: 'progress', episode: currentEpisode, time: Math.max(0, Math.floor(Number(msg.value) || 0)), duration: 0, immediate: true }});
     }} else if (msg.key === 'kodik_player_video_ended') {{
-      sendIpc({{ type: 'ended', episode: currentEpisode, time: 0 }});
-      startAutoNextCountdown(5);
+      sendIpc({{ type: 'ended', episode: currentEpisode, time: 0, duration: 0, immediate: true }});
+      if (autoNextEp) {{
+        startAutoNextCountdown(5);
+      }}
     }}
   }});
 
@@ -9115,9 +11449,10 @@ fn render_watched_row(
     is_bold: bool,
     entry: Option<&WatchedEntry>,
     show_status_pill: bool,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let mut clicked_title = false;
     let mut clicked_del = false;
+    let mut clicked_plus = false;
 
     let mut frame = egui::Frame::none()
         .fill(fill)
@@ -9140,6 +11475,27 @@ fn render_watched_row(
 
                 if let Some(e) = entry {
                     let norm_st = normalize_status(&e.status);
+                    if norm_st == STATUS_WATCHING {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("+1")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(11, 15, 25)),
+                                )
+                                .fill(Color32::from_rgb(0, 229, 255))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(28.0, 20.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Добавить +1 просмотренную серию")
+                            .clicked()
+                        {
+                            clicked_plus = true;
+                        }
+                        ui.add_space(4.0);
+                    }
                     if show_status_pill {
                         let (st_bg, st_fg) = match norm_st.as_str() {
                             STATUS_WATCHING => (
@@ -9268,7 +11624,7 @@ fn render_watched_row(
         );
     });
 
-    (clicked_title, clicked_del)
+    (clicked_title, clicked_del, clicked_plus)
 }
 
 fn delete_button(ui: &mut egui::Ui) -> egui::Response {

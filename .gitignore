@@ -5,11 +5,15 @@
 *.pdb
 .DS_Store
 Thumbs.db
-# Android build outputs
+# Android build outputs & signing keys
 mobile/.gradle/
 mobile/app/build/
 mobile/build/
 mobile/local.properties
+*.jks
+*.keystore
+keystore.properties
+mobile/keystore.properties
 
 # Secrets & local bot backend
 server/yandex-cloud-telegram-bot/

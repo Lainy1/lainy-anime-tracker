@@ -114,6 +114,22 @@
           </button>
         </div>
 
+        <div class="gift-box" style="margin-top:12px;padding:12px;border-radius:12px;background:rgba(20,26,43,0.9);border:1px solid #263252;">
+          <label style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;font-size:13.5px;font-weight:600;color:#eef4ff;">
+            <span>🎁 Купить в подарок другу</span>
+            <input id="gift-toggle" type="checkbox" style="width:18px;height:18px;accent-color:#a855f7;cursor:pointer;" />
+          </label>
+          <div id="gift-recipient-wrap" class="hidden" style="margin-top:8px;">
+            <input
+              id="gift-recipient-input"
+              type="text"
+              class="input"
+              placeholder="Никнейм или Email получателя..."
+              autocomplete="off"
+            />
+          </div>
+        </div>
+
         <div class="pay-actions">
           <button id="btn-pay-stars" class="btn btn-primary" type="button">
             <span class="btn-icon">★</span>
