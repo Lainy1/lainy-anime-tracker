@@ -777,11 +777,12 @@ object FirebaseClient {
         }
     }
 
-    fun createPromoCodeViaCloud(session2FAToken: String, days: Int): AdminGrantResult {
+    fun createPromoCodeViaCloud(session2FAToken: String, days: Int, maxUses: Int = 1): AdminGrantResult {
         val url = "$CLOUD_BACKEND_URL?route=api/promo/create"
         val payload = JSONObject().apply {
             put("session_2fa_token", session2FAToken)
             put("days", days)
+            put("max_uses", maxUses)
         }.toString()
         val resp = when (
             val r = executeHttp(
@@ -806,6 +807,41 @@ object FirebaseClient {
             val code = obj.optString("code", "").trim()
             if (code.isEmpty()) AdminGrantResult.Err("Сервер не вернул промокод")
             else AdminGrantResult.Ok(code)
+        } catch (e: Exception) {
+            AdminGrantResult.Err("Ошибка ответа сервера: ${e.message}")
+        }
+    }
+
+    fun deletePromoCodeViaCloud(session2FAToken: String, code: String): AdminGrantResult {
+        val clean = code.trim().uppercase()
+        if (clean.isEmpty()) return AdminGrantResult.Err("Введите промокод для удаления.")
+        val url = "$CLOUD_BACKEND_URL?route=api/promo/delete"
+        val payload = JSONObject().apply {
+            put("session_2fa_token", session2FAToken)
+            put("code", clean)
+        }.toString()
+        val resp = when (
+            val r = executeHttp(
+                url,
+                "POST",
+                mapOf(
+                    "Content-Type" to "application/json",
+                    "X-2FA-Token" to session2FAToken
+                ),
+                payload
+            )
+        ) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return AdminGrantResult.Err(r.message)
+        }
+        val (status, body) = resp
+        if (status == 401) return AdminGrantResult.TokenExpired(extractCloudError(body, status))
+        if (status >= 400) return AdminGrantResult.Err(extractCloudError(body, status))
+        return try {
+            val obj = JSONObject(body)
+            if (!obj.optBoolean("ok", false)) return AdminGrantResult.Err(extractCloudError(body, status))
+            val msg = obj.optString("message", "").trim().ifEmpty { "Промокод $clean удалён." }
+            AdminGrantResult.Ok(msg)
         } catch (e: Exception) {
             AdminGrantResult.Err("Ошибка ответа сервера: ${e.message}")
         }
@@ -905,10 +941,11 @@ object FirebaseClient {
         }
         try {
             val o = JSONObject(raw)
+            val isAppError = o.has("ok") && !o.optBoolean("ok", true)
             for (key in listOf("error", "errorMessage", "message", "reason")) {
                 val msg = sanitizeErrorMessage(o.optString(key, "")).trim()
                 if (msg.isNotEmpty()) {
-                    return if (status == 403) "HTTP 403: $msg" else msg
+                    return if (status == 403 && !isAppError) "HTTP 403: $msg" else msg
                 }
             }
         } catch (_: Exception) {

@@ -588,11 +588,12 @@ fn extract_cloud_error(body: &str, status: u16) -> String {
         eprintln!("[cloud] HTTP 403 response body: {clean_body}");
     }
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        let is_app_error = v.get("ok").and_then(|x| x.as_bool()) == Some(false);
         for key in ["error", "errorMessage", "message", "reason"] {
             if let Some(msg) = v.get(key).and_then(|x| x.as_str()) {
                 let m = sanitize_error_text(msg).trim().to_string();
                 if !m.is_empty() {
-                    if status == 403 {
+                    if status == 403 && !is_app_error {
                         return format!("HTTP 403: {m}");
                     }
                     return m;
@@ -1282,15 +1283,17 @@ pub fn redeem_promo_code(
     Ok((active, msg))
 }
 
-/// POST ?route=api/promo/create -> admin generates a one-time promo code (7/30/90 days)
+/// POST ?route=api/promo/create -> admin generates a promo code (days, max_uses: 1 = one-time, 0 = unlimited)
 pub fn create_promo_code_via_cloud(
     session_2fa_token: &str,
     days: u64,
+    max_uses: u32,
 ) -> Result<String, AdminGrantError> {
     let url = format!("{CLOUD_BACKEND_URL}?route=api/promo/create");
     let payload = json!({
         "session_2fa_token": session_2fa_token,
         "days": days,
+        "max_uses": max_uses,
     })
     .to_string();
     let (status, body) = execute_with_retry(|ag| {
@@ -1318,6 +1321,48 @@ pub fn create_promo_code_via_cloud(
         .ok_or_else(|| AdminGrantError::Failed("Сервер не вернул промокод".to_string()))?
         .to_string();
     Ok(code)
+}
+
+/// POST ?route=api/promo/delete -> admin deletes a promo code from Firestore `promo_codes`
+pub fn delete_promo_code_via_cloud(
+    session_2fa_token: &str,
+    code: &str,
+) -> Result<String, AdminGrantError> {
+    let clean_code = code.trim().to_uppercase();
+    if clean_code.is_empty() {
+        return Err(AdminGrantError::Failed("Введите промокод для удаления.".to_string()));
+    }
+    let url = format!("{CLOUD_BACKEND_URL}?route=api/promo/delete");
+    let payload = json!({
+        "session_2fa_token": session_2fa_token,
+        "code": clean_code,
+    })
+    .to_string();
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
+            .set("Content-Type", "application/json")
+            .set("X-2FA-Token", session_2fa_token)
+            .send_string(&payload)
+    })
+    .map_err(AdminGrantError::Failed)?;
+    if status == 401 {
+        return Err(AdminGrantError::TokenExpired(extract_cloud_error(&body, status)));
+    }
+    if status >= 400 {
+        return Err(AdminGrantError::Failed(extract_cloud_error(&body, status)));
+    }
+    let v: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| AdminGrantError::Failed(format!("Ошибка ответа сервера: {e}")))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(AdminGrantError::Failed(extract_cloud_error(&body, status)));
+    }
+    let msg = v
+        .get("message")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Промокод {clean_code} удалён."));
+    Ok(msg)
 }
 
 /// Admin: find a user's uid by email field (structured runQuery on `users`).

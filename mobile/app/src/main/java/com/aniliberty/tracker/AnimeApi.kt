@@ -1375,6 +1375,32 @@ object AnimeApi {
             ?: extractTargetSeason(item.optString("title_orig", ""))
             ?: extractTargetSeason(item.optString("title", ""))
 
+    private fun kodikItemHasSeason(item: JSONObject, targetSeason: Int): Boolean {
+        val seasonsObj = item.optJSONObject("seasons") ?: return false
+        return seasonsObj.has(targetSeason.toString())
+    }
+
+    private fun kodikItemSeasonCount(item: JSONObject): Int {
+        return item.optJSONObject("seasons")?.length() ?: 0
+    }
+
+    private fun kodikItemSeasonLinkAndEps(item: JSONObject, targetSeason: Int): Pair<String?, Int?> {
+        val seasonObj = item.optJSONObject("seasons")?.optJSONObject(targetSeason.toString())
+            ?: return null to null
+        val link = seasonObj.optString("link", "").trim()
+            .takeIf { it.isNotEmpty() }
+            ?.let { normalizeKodikUrl(it) }
+            ?.takeIf { it.isNotEmpty() }
+        val eps = seasonObj.optJSONObject("episodes")?.length()?.takeIf { it > 0 }
+        return link to eps
+    }
+
+    private fun appendKodikSeasonParam(url: String, season: Int): String {
+        if (url.lowercase().contains("season=")) return url
+        val sep = if (url.contains("?")) "&" else "?"
+        return "$url${sep}season=$season"
+    }
+
     private fun scoreKodikItem(
         item: JSONObject,
         targetShId: String,
@@ -1389,18 +1415,26 @@ object AnimeApi {
             score += 10_000
         }
 
-        // Priority 2: season number match (last_season == target_season or season in title / title_orig)
+        // Priority 2: season number match (last_season, title/title_orig, or `seasons` dict key)
         val itemLastSeason = kodikItemLastSeason(item)
         val titleSeason = extractTargetSeason(item.optString("title", ""))
         val origSeason = extractTargetSeason(item.optString("title_orig", ""))
         val resolvedSeason = itemLastSeason ?: origSeason ?: titleSeason
+        val seasonsCount = kodikItemSeasonCount(item)
 
         if (targetSeason != null) {
-            val matched = itemLastSeason == targetSeason ||
+            val hasInSeasons = kodikItemHasSeason(item, targetSeason)
+            val directMatch = itemLastSeason == targetSeason ||
                 titleSeason == targetSeason ||
                 origSeason == targetSeason
-            if (matched) {
+            if (directMatch) {
                 score += 1_000
+                if (seasonsCount <= 1) {
+                    score += 150
+                }
+            } else if (hasInSeasons) {
+                // Multi-season Kodik object containing targetSeason in `seasons` dictionary
+                score += 750
             } else if (resolvedSeason != null && resolvedSeason != targetSeason) {
                 score -= 400
             } else if (targetSeason == 1) {
@@ -1427,14 +1461,35 @@ object AnimeApi {
         return score
     }
 
-    private fun kodikItemsToTranslations(items: List<JSONObject>): List<KodikTranslation>? {
+    private fun kodikItemsToTranslations(
+        items: List<JSONObject>,
+        targetSeason: Int?
+    ): List<KodikTranslation>? {
         val translations = ArrayList<KodikTranslation>(items.size)
         val seen = HashSet<String>()
 
         for (item in items) {
             val rawLink = item.optString("link", "").trim()
-            val embedUrl = normalizeKodikUrl(rawLink)
+            var embedUrl = normalizeKodikUrl(rawLink)
             if (embedUrl.isEmpty()) continue
+
+            val mediaType = item.optString("type", "")
+            val isMovie = mediaType.equals("anime", ignoreCase = true) ||
+                embedUrl.lowercase().contains("/video/")
+
+            var seasonEpsOverride: Int? = null
+            if (targetSeason != null && !isMovie && kodikItemHasSeason(item, targetSeason)) {
+                val isMultiSeason = kodikItemSeasonCount(item) > 1 ||
+                    kodikItemLastSeason(item) != targetSeason
+                val (seasonLink, seasonEps) = kodikItemSeasonLinkAndEps(item, targetSeason)
+                if (!seasonLink.isNullOrEmpty()) {
+                    embedUrl = seasonLink
+                }
+                if (isMultiSeason || targetSeason > 1) {
+                    embedUrl = appendKodikSeasonParam(embedUrl, targetSeason)
+                }
+                seasonEpsOverride = seasonEps
+            }
 
             val trObj = item.optJSONObject("translation")
             val trId = trObj?.optLong("id", 0L) ?: 0L
@@ -1450,14 +1505,12 @@ object AnimeApi {
             val dedupKey = "$trId:$embedUrl"
             if (!seen.add(dedupKey)) continue
 
-            val mediaType = item.optString("type", "")
-            val isMovie = mediaType.equals("anime", ignoreCase = true) ||
-                embedUrl.lowercase().contains("/video/")
             val episodesCount = if (isMovie) {
                 1
             } else {
-                val epCount = item.optInt("episodes_count", 0)
-                if (epCount > 0) epCount else item.optInt("last_episode", 0)
+                seasonEpsOverride
+                    ?: item.optInt("episodes_count", 0).takeIf { it > 0 }
+                    ?: item.optInt("last_episode", 0)
             }
             translations.add(
                 KodikTranslation(
@@ -1483,7 +1536,7 @@ object AnimeApi {
     ): List<KodikTranslation>? {
         val valid = results.filter { normalizeKodikUrl(it.optString("link", "")).isNotEmpty() }
         if (valid.isEmpty()) return null
-        if (!pickBestRelease) return kodikItemsToTranslations(valid)
+        if (!pickBestRelease) return kodikItemsToTranslations(valid, targetSeason)
 
         val scored = valid.map { it to scoreKodikItem(it, targetShId, targetSeason, targetYear) }
         val (bestItem, bestScore) = scored.maxByOrNull { it.second } ?: return null
@@ -1509,7 +1562,7 @@ object AnimeApi {
             }
         }.map { it.first }
 
-        return kodikItemsToTranslations(group)
+        return kodikItemsToTranslations(group, targetSeason)
     }
 
     /**
@@ -1572,6 +1625,17 @@ object AnimeApi {
         year: Int? = null
     ): ApiResult<KodikCatalog> = fetchKodikCatalogWithTitles(shikimoriId.toString(), titleOrig, titleRu, year)
 
+    private fun pushUniqueKodikVariant(list: MutableList<String>, seen: MutableSet<String>, raw: String?) {
+        if (raw.isNullOrBlank()) return
+        val cleaned = cleanRussianTitleForKodik(raw)
+        if (cleaned.isEmpty()) return
+        if (seen.add(cleaned.lowercase())) {
+            list.add(cleaned)
+        }
+    }
+
+    private fun hasCyrillic(s: String): Boolean = s.any { it in '\u0400'..'\u04FF' }
+
     fun fetchKodikCatalogWithTitles(
         shikimoriIdRaw: String,
         titleOrig: String? = null,
@@ -1587,8 +1651,9 @@ object AnimeApi {
             return ApiResult.Err("Отсутствует Shikimori ID и название для поиска Kodik")
         }
 
-        val targetSeason = cleanOrig.takeIf { it.isNotEmpty() }?.let { extractTargetSeason(it) }
+        var targetSeason = cleanOrig.takeIf { it.isNotEmpty() }?.let { extractTargetSeason(it) }
             ?: cleanRu.takeIf { it.isNotEmpty() }?.let { extractTargetSeason(it) }
+        var effectiveYear = year
 
         val defaultBrowserUrl = if (numericId > 0L) {
             "https://$KODIK_PRIMARY_HOST/find-player?shikimoriID=$numericId"
@@ -1601,55 +1666,114 @@ object AnimeApi {
             translations = translations
         )
 
-        // 4-stage cascading Kodik API search (with_material_data=true&with_episodes=true, no blocked_countries filtering):
+        // 4-stage cascading Kodik API search (with_material_data=true&with_episodes=true, no strict/full_match/year):
         // Stage 1: Clean numeric shikimori_id (without `types` restriction)
         if (numericId > 0L) {
             queryKodikApiRaw("shikimori_id", cleanId)?.let { items ->
-                selectBestKodikTranslations(items, cleanId, targetSeason, year, pickBestRelease = false)?.let {
+                selectBestKodikTranslations(items, cleanId, targetSeason, effectiveYear, pickBestRelease = false)?.let {
                     return ApiResult.Ok(makeCatalog(it))
                 }
             }
         }
 
-        // Stage 2: Full original title (`title_orig`)
-        if (cleanOrig.isNotEmpty()) {
-            queryKodikApiRaw("title_orig", cleanOrig)?.let { items ->
-                selectBestKodikTranslations(items, cleanId, targetSeason, year, pickBestRelease = true)?.let {
-                    return ApiResult.Ok(makeCatalog(it))
-                }
-            }
-        }
+        // Collect all title variants from caller + Shikimori detail (`russian`, `name`, `english[]`, `synonyms[]`)
+        val origVariants = ArrayList<String>()
+        val origSeen = HashSet<String>()
+        val ruVariants = ArrayList<String>()
+        val ruSeen = HashSet<String>()
 
-        // Stage 3: Full Russian title cleaned of guillemets «» (`title`)
-        val cleanedRuFull = cleanRu.takeIf { it.isNotEmpty() }?.let { cleanRussianTitleForKodik(it) }.orEmpty()
-        if (cleanedRuFull.isNotEmpty()) {
-            queryKodikApiRaw("title", cleanedRuFull)?.let { items ->
-                selectBestKodikTranslations(items, cleanId, targetSeason, year, pickBestRelease = true)?.let {
-                    return ApiResult.Ok(makeCatalog(it))
-                }
-            }
-        }
+        pushUniqueKodikVariant(origVariants, origSeen, cleanOrig)
+        pushUniqueKodikVariant(ruVariants, ruSeen, cleanRu)
 
-        // Stage 4: Base franchise title (`title_orig=<base_title_orig>`, then `title=<base_title_ru>`)
-        // Selects the best match by priority: shikimori_id -> target_season -> year
-        if (cleanOrig.isNotEmpty()) {
-            val baseOrig = buildBaseFranchiseTitle(cleanOrig)
-            if (baseOrig.isNotEmpty() && !baseOrig.equals(cleanOrig, ignoreCase = true)) {
-                queryKodikApiRaw("title_orig", baseOrig)?.let { items ->
-                    selectBestKodikTranslations(items, cleanId, targetSeason, year, pickBestRelease = true)?.let {
-                        return ApiResult.Ok(makeCatalog(it))
+        if (numericId > 0L) {
+            val detailBody = (getShikimoriJson("/api/animes/$numericId") as? ApiResult.Ok)?.value?.first
+            if (!detailBody.isNullOrBlank()) {
+                try {
+                    val obj = JSONObject(detailBody)
+                    if (effectiveYear == null) {
+                        val aired = obj.optString("aired_on", "").trim()
+                        if (aired.length >= 4) {
+                            effectiveYear = aired.substring(0, 4).toIntOrNull()
+                        }
                     }
+                    pushUniqueKodikVariant(origVariants, origSeen, obj.optString("name", ""))
+                    val engArr = obj.optJSONArray("english")
+                    if (engArr != null) {
+                        for (i in 0 until engArr.length()) {
+                            pushUniqueKodikVariant(origVariants, origSeen, engArr.optString(i, ""))
+                        }
+                    }
+                    pushUniqueKodikVariant(ruVariants, ruSeen, obj.optString("russian", ""))
+                    val synArr = obj.optJSONArray("synonyms")
+                    if (synArr != null) {
+                        for (i in 0 until synArr.length()) {
+                            val syn = synArr.optString(i, "")
+                            if (hasCyrillic(syn)) {
+                                pushUniqueKodikVariant(ruVariants, ruSeen, syn)
+                            } else {
+                                pushUniqueKodikVariant(origVariants, origSeen, syn)
+                                pushUniqueKodikVariant(ruVariants, ruSeen, syn)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
                 }
             }
         }
 
-        if (cleanRu.isNotEmpty()) {
-            val baseRu = buildBaseFranchiseTitle(cleanRu)
-            if (baseRu.isNotEmpty() && !baseRu.equals(cleanedRuFull, ignoreCase = true)) {
-                queryKodikApiRaw("title", baseRu)?.let { items ->
-                    selectBestKodikTranslations(items, cleanId, targetSeason, year, pickBestRelease = true)?.let {
-                        return ApiResult.Ok(makeCatalog(it))
-                    }
+        if (targetSeason == null) {
+            targetSeason = origVariants.firstNotNullOfOrNull { extractTargetSeason(it) }
+                ?: ruVariants.firstNotNullOfOrNull { extractTargetSeason(it) }
+        }
+
+        // Stage 2: Iterate all original / English title variants (`title_orig=<variant>`)
+        for (orig in origVariants) {
+            queryKodikApiRaw("title_orig", orig)?.let { items ->
+                selectBestKodikTranslations(items, cleanId, targetSeason, effectiveYear, pickBestRelease = true)?.let {
+                    return ApiResult.Ok(makeCatalog(it))
+                }
+            }
+        }
+
+        // Stage 3: Iterate all Russian titles & synonyms (`title=<variant>`)
+        for (ru in ruVariants) {
+            queryKodikApiRaw("title", ru)?.let { items ->
+                selectBestKodikTranslations(items, cleanId, targetSeason, effectiveYear, pickBestRelease = true)?.let {
+                    return ApiResult.Ok(makeCatalog(it))
+                }
+            }
+        }
+
+        // Stage 4: Base franchise titles (`title_orig=<base_orig>`, then `title=<base_ru>`) without `strict`.
+        // Selects the best match by priority: shikimori_id -> target_season / `seasons` dict key -> year.
+        val baseOrigVariants = ArrayList<String>()
+        val baseOrigSeen = HashSet(origSeen)
+        for (orig in origVariants) {
+            val base = buildBaseFranchiseTitle(orig)
+            if (base.isNotEmpty() && baseOrigSeen.add(base.lowercase())) {
+                baseOrigVariants.add(base)
+            }
+        }
+        for (baseOrig in baseOrigVariants) {
+            queryKodikApiRaw("title_orig", baseOrig)?.let { items ->
+                selectBestKodikTranslations(items, cleanId, targetSeason, effectiveYear, pickBestRelease = true)?.let {
+                    return ApiResult.Ok(makeCatalog(it))
+                }
+            }
+        }
+
+        val baseRuVariants = ArrayList<String>()
+        val baseRuSeen = HashSet(ruSeen)
+        for (ru in ruVariants) {
+            val base = buildBaseFranchiseTitle(ru)
+            if (base.isNotEmpty() && baseRuSeen.add(base.lowercase())) {
+                baseRuVariants.add(base)
+            }
+        }
+        for (baseRu in baseRuVariants) {
+            queryKodikApiRaw("title", baseRu)?.let { items ->
+                selectBestKodikTranslations(items, cleanId, targetSeason, effectiveYear, pickBestRelease = true)?.let {
+                    return ApiResult.Ok(makeCatalog(it))
                 }
             }
         }
