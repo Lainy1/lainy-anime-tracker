@@ -7,19 +7,19 @@
     <img src="https://img.shields.io/badge/Windows-Rust%20%2F%20eframe-38BDF8?style=for-the-badge&logo=windows" alt="Windows" />
     <img src="https://img.shields.io/badge/Android-Kotlin-A855F7?style=for-the-badge&logo=android" alt="Android" />
     <img src="https://img.shields.io/badge/Sync-Firebase%20Firestore-EC4899?style=for-the-badge&logo=firebase" alt="Firebase" />
-    <img src="https://img.shields.io/badge/Release-v2.0.1-38BDF8?style=for-the-badge" alt="Version v2.0.1" />
+    <img src="https://img.shields.io/badge/Release-v2.0.2-38BDF8?style=for-the-badge" alt="Version v2.0.2" />
   </p>
 
   <p>
     <a href="https://lainy1.github.io/lainy-anime-tracker/"><strong>🌐 Скачать с сайта (GitHub Pages)</strong></a> •
-    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.1"><strong>📦 Релиз v2.0.1</strong></a> •
+    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.2"><strong>📦 Релиз v2.0.2</strong></a> •
     <a href="https://lainy1.github.io/lainy-anime-tracker/miniapp/"><strong>✨ Telegram Mini App (Premium)</strong></a>
   </p>
 </div>
 
 ---
 
-## ✦ Возможности (v2.0.1)
+## ✦ Возможности (v2.0.2)
 
 - **Система друзей и статус «Что смотрит друг» (Windows и Android):** поиск друзей по нику или Email, заявки в друзья, индикатор активности, отображение текущего аниме и серии друга в реальном времени и просмотр вкладки «Смотрю» друга с быстрым добавлением в «В планах».
 
@@ -31,6 +31,14 @@
 - **Умное восстановление обложек и офлайн-кэш:** параллельная загрузка постеров с `https://shikimori.io`, проверка HTTP 200 / `image/*`, каскадный фолбэк (`original` → `preview`/`x96` → постер AniLiberty → градиентная заглушка) и автоочистка битого кэша `covers_cache/`.
 - **Импорт со Shikimori, хронология франшиз и JSON-бэкап:** импорт списка со `https://shikimori.io` по нику с резервным прокси Яндекс Облака (`?route=api/shikimori-proxy`), нечёткое сравнение названий, ручная привязка по ссылке, лента связанных релизов (приквелы, сиквелы, фильмы, OVA), сортировка, фильтры по жанрам, «Случайный тайтл» и экспорт/импорт `.json` / `.txt`.
 - **Автосинхронизация в реальном времени (ПК ↔ Android):** фоновый двусторонний обмен с Cloud Firestore каждые 5 минут и при локальных правках.
+
+---
+
+## 🆕 Что нового в v2.0.2
+
+- **Исправлен критический вылет на Android (`protocol TLSv1 is not supported`):** обновлён `com.yandex.android:mobileads` до `7.12.0` и добавлена защита в `App.kt` (`Thread.UncaughtExceptionHandler`), перехватывающая и логирующая ошибки фоновых потоков рекламного SDK (`YandexAds.*`) без падения процесса.
+- **Чистое HTML-оформление анонсов релизов в Telegram:** обновлена GitHub Actions-интеграция `.github/workflows/telegram-release-notify.yml` — Markdown релиза автоматически преобразуется в валидный Telegram HTML без сырых символов `##`, `**` и `` ` ``, с отключённым превью ссылок.
+- **Обновлены сборки Windows (`.exe`) и Android (`.apk`):** актуальная версия `v2.0.2`.
 
 ---
 

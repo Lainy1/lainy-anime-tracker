@@ -106,7 +106,7 @@ object FirebaseClient {
     private const val KEY_ID_TOKEN = "id_token"
     private const val KEY_REFRESH_TOKEN = "refresh_token"
     private const val KEY_EXPIRES_AT = "expires_at_unix"
-    private const val USER_AGENT = "LainyAnimeTracker/2.0.1"
+    private const val USER_AGENT = "LainyAnimeTracker/2.0.2"
     const val CLOUD_BACKEND_URL = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp"
     private const val CONNECT_TLS_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 20_000
