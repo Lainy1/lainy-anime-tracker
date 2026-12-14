@@ -44,6 +44,8 @@ data class SearchReleasesResult(
 
 object AnimeApi {
     private val USER_AGENT: String = "LainyAnimeTracker/${BuildConfig.VERSION_NAME}"
+    const val SHIKIMORI_USER_AGENT: String = "LainyAnimeTracker"
+    const val SHIKIMORI_OAUTH_REDIRECT_URI: String = "urn:ietf:wg:oauth:2.0:oob"
     private const val SHIKIMORI_TIMEOUT_MS = 12_000
     private const val SEARCH_PROXY_URL = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp"
     private const val ANILIBRIA_V3_BASE_URL = "https://api.anilibria.tv"
@@ -82,7 +84,8 @@ object AnimeApi {
     private fun getJsonText(
         urlStr: String,
         require200: Boolean = false,
-        timeoutMs: Int = SHIKIMORI_TIMEOUT_MS
+        timeoutMs: Int = SHIKIMORI_TIMEOUT_MS,
+        userAgent: String = USER_AGENT
     ): ApiResult<String> {
         var conn: HttpURLConnection? = null
         return try {
@@ -91,7 +94,7 @@ object AnimeApi {
                 requestMethod = "GET"
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
-                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("User-Agent", userAgent)
                 setRequestProperty("Accept", "application/json")
             }
             val code = conn.responseCode
@@ -145,7 +148,12 @@ object AnimeApi {
     fun getShikimoriJson(pathAndQuery: String): ApiResult<Pair<String, String>> {
         val normalizedPath = if (pathAndQuery.startsWith("/")) pathAndQuery else "/$pathAndQuery"
         val primaryUrl = "$SHIKIMORI_BASE_URL$normalizedPath"
-        val primaryRes = getJsonText(primaryUrl, require200 = true, timeoutMs = SHIKIMORI_TIMEOUT_MS)
+        val primaryRes = getJsonText(
+            primaryUrl,
+            require200 = true,
+            timeoutMs = SHIKIMORI_TIMEOUT_MS,
+            userAgent = SHIKIMORI_USER_AGENT
+        )
         if (primaryRes is ApiResult.Ok) {
             return ApiResult.Ok(primaryRes.value to SHIKIMORI_BASE_URL)
         }
@@ -154,7 +162,12 @@ object AnimeApi {
             return primaryRes
         }
         val proxyUrl = buildShikimoriProxyUrl(normalizedPath)
-        val proxyRes = getJsonText(proxyUrl, require200 = true, timeoutMs = SHIKIMORI_TIMEOUT_MS)
+        val proxyRes = getJsonText(
+            proxyUrl,
+            require200 = true,
+            timeoutMs = SHIKIMORI_TIMEOUT_MS,
+            userAgent = SHIKIMORI_USER_AGENT
+        )
         if (proxyRes is ApiResult.Ok) {
             return ApiResult.Ok(proxyRes.value to SHIKIMORI_BASE_URL)
         }
@@ -2252,9 +2265,12 @@ object AnimeApi {
 
     // ===================== v2.0.0: Shikimori OAuth2 & user_rates sync =====================
 
-    fun buildShikimoriOAuthAuthorizeUrl(clientId: String, redirectUri: String = "urn:ietf:wg:oauth:2.0:oob"): String {
-        val cid = URLEncoder.encode(clientId.trim(), "UTF-8")
-        val ruri = URLEncoder.encode(redirectUri.trim().ifEmpty { "urn:ietf:wg:oauth:2.0:oob" }, "UTF-8")
+    fun buildShikimoriOAuthAuthorizeUrl(
+        clientId: String,
+        @Suppress("UNUSED_PARAMETER") redirectUri: String = SHIKIMORI_OAUTH_REDIRECT_URI
+    ): String {
+        val cid = URLEncoder.encode(clientId.trim(), "UTF-8").replace("+", "%20")
+        val ruri = URLEncoder.encode(SHIKIMORI_OAUTH_REDIRECT_URI, "UTF-8")
         return "$SHIKIMORI_BASE_URL/oauth/authorize?client_id=$cid&redirect_uri=$ruri&response_type=code&scope=user_rates"
     }
 
@@ -2277,7 +2293,7 @@ object AnimeApi {
                 requestMethod = method
                 connectTimeout = 12000
                 readTimeout = 12000
-                setRequestProperty("User-Agent", APP_USER_AGENT)
+                setRequestProperty("User-Agent", SHIKIMORI_USER_AGENT)
                 setRequestProperty("Accept", "application/json")
                 for ((k, v) in headers) setRequestProperty(k, v)
                 if (body != null) {
@@ -2298,7 +2314,7 @@ object AnimeApi {
         body: String,
         clientId: String,
         clientSecret: String,
-        redirectUri: String,
+        @Suppress("UNUSED_PARAMETER") redirectUri: String,
         prevUserId: Long,
         prevNickname: String
     ): ShikimoriOAuthTokens {
@@ -2312,7 +2328,7 @@ object AnimeApi {
         return ShikimoriOAuthTokens(
             clientId = clientId.trim(),
             clientSecret = clientSecret.trim(),
-            redirectUri = redirectUri.trim().ifEmpty { "urn:ietf:wg:oauth:2.0:oob" },
+            redirectUri = SHIKIMORI_OAUTH_REDIRECT_URI,
             accessToken = accessToken,
             refreshToken = refreshToken,
             expiresAtUnix = nowUnix() + expiresIn,
@@ -2338,13 +2354,13 @@ object AnimeApi {
     fun exchangeShikimoriOAuthCode(
         clientId: String,
         clientSecret: String,
-        redirectUri: String,
+        @Suppress("UNUSED_PARAMETER") redirectUri: String,
         code: String
     ): ShikimoriOAuthTokens {
         val cid = clientId.trim()
         val csec = clientSecret.trim()
         val cleanCode = code.trim()
-        val ruri = redirectUri.trim().ifEmpty { "urn:ietf:wg:oauth:2.0:oob" }
+        val ruri = SHIKIMORI_OAUTH_REDIRECT_URI
         if (cid.isEmpty() || csec.isEmpty()) {
             throw IllegalArgumentException("Укажите Client ID и Client Secret приложения Shikimori.")
         }
@@ -2373,14 +2389,17 @@ object AnimeApi {
     }
 
     fun refreshShikimoriOAuthToken(tokens: ShikimoriOAuthTokens): ShikimoriOAuthTokens {
-        if (tokens.clientId.isBlank() || tokens.clientSecret.isBlank() || tokens.refreshToken.isBlank()) {
+        val cid = tokens.clientId.trim()
+        val csec = tokens.clientSecret.trim()
+        val rtok = tokens.refreshToken.trim()
+        if (cid.isEmpty() || csec.isEmpty() || rtok.isEmpty()) {
             throw IllegalStateException("Недостаточно данных для обновления токена Shikimori.")
         }
         val form = listOf(
             "grant_type=refresh_token",
-            "client_id=${URLEncoder.encode(tokens.clientId.trim(), "UTF-8")}",
-            "client_secret=${URLEncoder.encode(tokens.clientSecret.trim(), "UTF-8")}",
-            "refresh_token=${URLEncoder.encode(tokens.refreshToken.trim(), "UTF-8")}"
+            "client_id=${URLEncoder.encode(cid, "UTF-8")}",
+            "client_secret=${URLEncoder.encode(csec, "UTF-8")}",
+            "refresh_token=${URLEncoder.encode(rtok, "UTF-8")}"
         ).joinToString("&")
         val (status, body) = executeShikimoriOAuthHttp(
             urlStr = "$SHIKIMORI_BASE_URL/oauth/token",
@@ -2393,9 +2412,9 @@ object AnimeApi {
         }
         var refreshed = parseShikimoriTokenResponse(
             body,
-            tokens.clientId,
-            tokens.clientSecret,
-            tokens.effectiveRedirectUri(),
+            cid,
+            csec,
+            SHIKIMORI_OAUTH_REDIRECT_URI,
             tokens.userId,
             tokens.nickname
         )

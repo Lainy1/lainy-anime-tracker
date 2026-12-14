@@ -7,19 +7,19 @@
     <img src="https://img.shields.io/badge/Windows-Rust%20%2F%20eframe-38BDF8?style=for-the-badge&logo=windows" alt="Windows" />
     <img src="https://img.shields.io/badge/Android-Kotlin-A855F7?style=for-the-badge&logo=android" alt="Android" />
     <img src="https://img.shields.io/badge/Sync-Firebase%20Firestore-EC4899?style=for-the-badge&logo=firebase" alt="Firebase" />
-    <img src="https://img.shields.io/badge/Release-v2.0.4-38BDF8?style=for-the-badge" alt="Version v2.0.4" />
+    <img src="https://img.shields.io/badge/Release-v2.0.5-38BDF8?style=for-the-badge" alt="Version v2.0.5" />
   </p>
 
   <p>
     <a href="https://lainy1.github.io/lainy-anime-tracker/"><strong>🌐 Скачать с сайта (GitHub Pages)</strong></a> •
-    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.4"><strong>📦 Релиз v2.0.4</strong></a> •
+    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.5"><strong>📦 Релиз v2.0.5</strong></a> •
     <a href="https://lainy1.github.io/lainy-anime-tracker/miniapp/"><strong>✨ Telegram Mini App (Premium)</strong></a>
   </p>
 </div>
 
 ---
 
-## ✦ Возможности (v2.0.4)
+## ✦ Возможности (v2.0.5)
 
 - **Система друзей и статус «Что смотрит друг» (Windows и Android):** поиск друзей по нику или Email, заявки в друзья, индикатор активности, отображение текущего аниме и серии друга в реальном времени и просмотр вкладки «Смотрю» друга с быстрым добавлением в «В планах».
 
@@ -31,6 +31,15 @@
 - **Умное восстановление обложек и офлайн-кэш:** параллельная загрузка постеров с `https://shikimori.io`, проверка HTTP 200 / `image/*`, каскадный фолбэк (`original` → `preview`/`x96` → постер AniLiberty → градиентная заглушка) и автоочистка битого кэша `covers_cache/`.
 - **Импорт со Shikimori, хронология франшиз и JSON-бэкап:** импорт списка со `https://shikimori.io` по нику с резервным прокси Яндекс Облака (`?route=api/shikimori-proxy`), нечёткое сравнение названий, ручная привязка по ссылке, лента связанных релизов (приквелы, сиквелы, фильмы, OVA), сортировка, фильтры по жанрам, «Случайный тайтл» и экспорт/импорт `.json` / `.txt`.
 - **Автосинхронизация в реальном времени (ПК ↔ Android):** фоновый двусторонний обмен с Cloud Firestore каждые 5 минут и при локальных правках.
+
+---
+
+## 🆕 Что нового в v2.0.5
+
+- **Исправлена OAuth2-авторизация Shikimori (Windows и Android):** стандартизирован URL `https://shikimori.io/oauth/authorize` с `redirect_uri=urn%3Aietf%3Awg%3Aoauth%3A2.0%3Aoob` и `scope=user_rates`, добавлена очистка `client_id` / `client_secret` через `.trim()` и обязательный заголовок `User-Agent: LainyAnimeTracker` во всех запросах API Shikimori.
+- **Исправлена ошибка `403` при активации промокода:** принудительное обновление Firebase `idToken` перед запросом в облачную функцию, резервная передача токена через `X-Firebase-Token` и вывод причины отказа сервера в лог и UI.
+- **Универсальный 4-ступенчатый поиск плеера Kodik для всех сезонов и продолжений:** добавлены параметры `with_material_data=true&with_episodes=true`, снято ограничение `types` при поиске по `shikimori_id`, реализовано извлечение номера сезона и подбор лучшего релиза по базовому названию франшизы (`shikimori_id` → сезон → год).
+- **Обновлены сборки Windows (`.exe`) и Android (`.apk`):** актуальная версия `v2.0.5`.
 
 ---
 
