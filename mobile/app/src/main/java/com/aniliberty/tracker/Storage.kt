@@ -34,8 +34,13 @@ object Storage {
     private const val DEVICE_PREFS = "aniliberty_device"
     private const val SHIKIMORI_OAUTH_PREFS = "aniliberty_shikimori_oauth"
     private const val KEY_DEVICE_ID = "device_id"
+    private const val KEY_TRUSTED_DEVICE_ID = "trusted_device_id"
+    private const val KEY_TRUSTED_UNTIL = "trusted_until"
+    private const val KEY_TRUSTED_UID = "trusted_uid"
+    private const val KEY_TRUSTED_EMAIL = "trusted_email"
     private const val KEY_LOCAL_UPDATED_AT = "local_updated_at"
     private const val KEY_LAST_SYNCED_AT = "last_synced_at"
+    const val TRUSTED_DEVICE_TTL_SECS = 30L * 86_400L
 
     fun loadShikimoriOAuth(context: Context): ShikimoriOAuthTokens {
         return try {
@@ -126,6 +131,49 @@ object Storage {
             else -> "Android ($manufacturer $model)"
         }
         return label.replace(Regex("\\s+"), " ").trim()
+    }
+
+    fun isDeviceLocallyTrusted(
+        context: Context,
+        deviceId: String,
+        uid: String,
+        email: String,
+        nowUnix: Long = nowUnix()
+    ): Boolean {
+        return try {
+            val prefs = context.getSharedPreferences(DEVICE_PREFS, Context.MODE_PRIVATE)
+            val savedId = prefs.getString(KEY_TRUSTED_DEVICE_ID, "")?.trim().orEmpty()
+            val trustedUntil = prefs.getLong(KEY_TRUSTED_UNTIL, 0L)
+            val savedUid = prefs.getString(KEY_TRUSTED_UID, "")?.trim().orEmpty()
+            val savedEmail = prefs.getString(KEY_TRUSTED_EMAIL, "")?.trim().orEmpty()
+            if (savedId.isEmpty() || savedId != deviceId.trim()) return false
+            if (trustedUntil <= nowUnix) return false
+            val uidOk = savedUid.isEmpty() || uid.trim().isEmpty() || savedUid == uid.trim()
+            val emailOk = savedEmail.isEmpty() || email.trim().isEmpty() || savedEmail.equals(email.trim(), ignoreCase = true)
+            uidOk && emailOk
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun saveTrustedDevice(
+        context: Context,
+        deviceId: String,
+        uid: String,
+        email: String,
+        nowUnix: Long = nowUnix()
+    ): Long {
+        val trustedUntil = nowUnix + TRUSTED_DEVICE_TTL_SECS
+        try {
+            context.getSharedPreferences(DEVICE_PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_TRUSTED_DEVICE_ID, deviceId.trim())
+                .putLong(KEY_TRUSTED_UNTIL, trustedUntil)
+                .putString(KEY_TRUSTED_UID, uid.trim())
+                .putString(KEY_TRUSTED_EMAIL, email.trim().lowercase())
+                .apply()
+        } catch (_: Throwable) {
+        }
+        return trustedUntil
     }
 
     private fun cacheFile(context: Context): File = File(context.filesDir, WATCHED_CACHE_FILE)

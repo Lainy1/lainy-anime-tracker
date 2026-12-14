@@ -30,8 +30,8 @@ use models::{
     RelatedAnime, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const APP_VERSION: &str = "v2.0.0";
-const APP_VERSION_NUM: &str = "2.0.0";
+const APP_VERSION: &str = "v2.0.1";
+const APP_VERSION_NUM: &str = "2.0.1";
 const GITHUB_OWNER: &str = "Lainy1";
 const GITHUB_REPO: &str = "lainy-anime-tracker";
 const TELEGRAM_BOT_USERNAME: &str = "lainy_pay_bot";
@@ -292,7 +292,10 @@ struct PendingAdminGrant {
 }
 
 enum TwoFaMsg {
-    DeviceChecked(Result<firebase::TwoFaCheckResult, String>),
+    DeviceChecked {
+        res: Result<firebase::TwoFaCheckResult, String>,
+        silent: bool,
+    },
     CodeSent(Result<String, String>),
     Verified(Result<String, String>),
 }
@@ -504,12 +507,13 @@ struct AniLibertyApp {
     friends_rx: Receiver<FriendsMsg>,
     last_friends_refresh: Instant,
 
-    // v1.8.1 / v2.0.0: Admin Telegram 2FA + Trusted Device (session_2fa_token kept strictly in memory)
+    // v1.8.1 / v2.0.1: Telegram 2FA + Trusted Device (local config.json + Firestore)
     device_id: String,
     device_name: String,
     admin_2fa_token: Option<String>,
     two_fa_checking_device: bool,
     show_2fa_modal: bool,
+    two_fa_trust_device: bool,
     two_fa_code_buf: String,
     two_fa_busy: bool,
     two_fa_notice: Option<(String, bool)>,
@@ -520,6 +524,8 @@ struct AniLibertyApp {
     pending_admin_grant: Option<PendingAdminGrant>,
     two_fa_tx: Sender<TwoFaMsg>,
     two_fa_rx: Receiver<TwoFaMsg>,
+    last_auth_is_signup: bool,
+    bg_token_refresh_next: Option<Instant>,
 
     // v2.0.0 Stage 3: Timecode tracking + Shikimori OAuth2 two-way sync
     last_player_ep: u32,
@@ -629,21 +635,34 @@ impl AniLibertyApp {
         let device_name = storage::device_name();
         let firebase_cfg = FirebaseConfig::load(&storage::data_dir());
         let loaded_session = firebase::load_session();
+        let mut startup_silent_2fa_check = false;
         let (session, pending_2fa_login, startup_2fa_uid, startup_2fa_email) = match loaded_session {
             Some(s) if firebase::is_admin_email(&s.email) => {
                 let uid = s.user_id.clone();
                 let email = s.email.clone();
-                (
-                    None,
-                    Some(Pending2FALogin {
-                        session: s,
-                        cloud_entries: None,
-                        cloud_updated_at: 0,
-                        from_startup: true,
-                    }),
-                    uid,
-                    email,
-                )
+                if storage::is_device_locally_trusted(
+                    &device_id,
+                    &uid,
+                    &email,
+                    firebase::now_unix(),
+                ) {
+                    // Device is already trusted locally: enter app immediately with cached profile
+                    // and silently refresh 2FA token in background (never blocking on network errors).
+                    startup_silent_2fa_check = true;
+                    (Some(s), None, uid, email)
+                } else {
+                    (
+                        None,
+                        Some(Pending2FALogin {
+                            session: s,
+                            cloud_entries: None,
+                            cloud_updated_at: 0,
+                            from_startup: true,
+                        }),
+                        uid,
+                        email,
+                    )
+                }
             }
             other => (other, None, String::new(), String::new()),
         };
@@ -799,6 +818,7 @@ impl AniLibertyApp {
             admin_2fa_token: None,
             two_fa_checking_device: need_startup_2fa,
             show_2fa_modal: false,
+            two_fa_trust_device: true,
             two_fa_code_buf: String::new(),
             two_fa_busy: false,
             two_fa_notice: None,
@@ -809,6 +829,8 @@ impl AniLibertyApp {
             pending_admin_grant: None,
             two_fa_tx,
             two_fa_rx,
+            last_auth_is_signup: false,
+            bg_token_refresh_next: None,
             last_player_ep: 0,
             last_player_pos_sec: 0,
             last_player_dur_sec: 0,
@@ -835,12 +857,15 @@ impl AniLibertyApp {
         };
 
         if need_startup_2fa {
-            app.check_2fa_device_async(&cc.egui_ctx);
+            app.check_2fa_device_async(&cc.egui_ctx, false);
         } else if app.session.is_some() && app.firebase_cfg.is_configured() {
             app.auto_sync_async(&cc.egui_ctx);
             app.refresh_profile_async(&cc.egui_ctx);
             app.refresh_friends_async(&cc.egui_ctx);
             app.sync_public_status_async(&cc.egui_ctx, None);
+            if startup_silent_2fa_check {
+                app.check_2fa_device_async(&cc.egui_ctx, true);
+            }
         }
         app.start_ongoing_check(&cc.egui_ctx);
 
@@ -1425,31 +1450,80 @@ impl AniLibertyApp {
 
         while let Ok(msg) = self.two_fa_rx.try_recv() {
             match msg {
-                TwoFaMsg::DeviceChecked(Ok(firebase::TwoFaCheckResult::Trusted(token))) => {
+                TwoFaMsg::DeviceChecked {
+                    res: Ok(firebase::TwoFaCheckResult::Trusted(token)),
+                    silent,
+                } => {
                     self.two_fa_checking_device = false;
                     self.two_fa_busy = false;
                     self.admin_2fa_token = Some(token);
-                    self.show_2fa_modal = false;
-                    self.two_fa_code_buf.clear();
-                    self.two_fa_notice = None;
-                    if let Some(pending) = self.pending_2fa_login.take() {
-                        self.complete_login_session(
-                            ctx,
-                            pending.session,
-                            pending.cloud_entries,
-                            pending.cloud_updated_at,
-                            pending.from_startup,
-                        );
+                    if !silent {
+                        self.show_2fa_modal = false;
+                        self.two_fa_code_buf.clear();
+                        self.two_fa_notice = None;
+                        if let Some(pending) = self.pending_2fa_login.take() {
+                            let uid = pending.session.user_id.clone();
+                            let email = pending.session.email.clone();
+                            let trusted_until = storage::save_trusted_device(
+                                &self.device_id,
+                                &uid,
+                                &email,
+                                firebase::now_unix(),
+                            );
+                            let sess_for_fs = pending.session.clone();
+                            self.complete_login_session(
+                                ctx,
+                                pending.session,
+                                pending.cloud_entries,
+                                pending.cloud_updated_at,
+                                pending.from_startup,
+                            );
+                            self.push_trusted_device_to_firestore_async(sess_for_fs, trusted_until);
+                        }
                     }
                 }
-                TwoFaMsg::DeviceChecked(Ok(firebase::TwoFaCheckResult::Untrusted(_))) => {
+                TwoFaMsg::DeviceChecked {
+                    res: Ok(firebase::TwoFaCheckResult::Untrusted(_)),
+                    silent,
+                } => {
+                    if silent {
+                        // Do not interrupt user or reset local trust on background check.
+                        continue;
+                    }
                     self.two_fa_checking_device = false;
                     self.show_2fa_modal = true;
                     self.send_2fa_code_async(ctx, "login");
                 }
-                TwoFaMsg::DeviceChecked(Err(_)) => {
+                TwoFaMsg::DeviceChecked { res: Err(err), silent } => {
+                    if silent {
+                        // Never reset local passed-2FA status on temporary network errors.
+                        continue;
+                    }
                     self.two_fa_checking_device = false;
+                    // If device is already locally trusted, allow offline/cached entry without re-prompting 2FA.
+                    if let Some(ref pending) = self.pending_2fa_login {
+                        if storage::is_device_locally_trusted(
+                            &self.device_id,
+                            &pending.session.user_id,
+                            &pending.session.email,
+                            firebase::now_unix(),
+                        ) {
+                            let pending = self.pending_2fa_login.take().unwrap();
+                            self.show_2fa_modal = false;
+                            self.two_fa_busy = false;
+                            self.complete_login_session(
+                                ctx,
+                                pending.session,
+                                pending.cloud_entries,
+                                pending.cloud_updated_at,
+                                pending.from_startup,
+                            );
+                            continue;
+                        }
+                    }
                     self.show_2fa_modal = true;
+                    self.two_fa_busy = false;
+                    self.two_fa_notice = Some((firebase::sanitize_error_text(&err), true));
                     self.send_2fa_code_async(ctx, "login");
                 }
                 TwoFaMsg::CodeSent(Ok(resolved_uid)) => {
@@ -1464,7 +1538,7 @@ impl AniLibertyApp {
                 }
                 TwoFaMsg::CodeSent(Err(err)) => {
                     self.two_fa_busy = false;
-                    self.two_fa_notice = Some((err, true));
+                    self.two_fa_notice = Some((firebase::sanitize_error_text(&err), true));
                 }
                 TwoFaMsg::Verified(Ok(token)) => {
                     self.two_fa_busy = false;
@@ -1473,7 +1547,21 @@ impl AniLibertyApp {
                     self.two_fa_code_buf.clear();
                     self.two_fa_notice = None;
 
+                    let trust_device = self.two_fa_trust_device;
+
                     if let Some(pending) = self.pending_2fa_login.take() {
+                        let uid = pending.session.user_id.clone();
+                        let email = pending.session.email.clone();
+                        let sess_for_fs = pending.session.clone();
+                        if trust_device {
+                            let trusted_until = storage::save_trusted_device(
+                                &self.device_id,
+                                &uid,
+                                &email,
+                                firebase::now_unix(),
+                            );
+                            self.push_trusted_device_to_firestore_async(sess_for_fs, trusted_until);
+                        }
                         self.complete_login_session(
                             ctx,
                             pending.session,
@@ -1485,6 +1573,16 @@ impl AniLibertyApp {
                             "2FA подтверждена. Добро пожаловать!".to_string(),
                             Instant::now() + Duration::from_secs(3),
                         ));
+                    } else if trust_device {
+                        if let Some(sess) = self.session.clone() {
+                            let trusted_until = storage::save_trusted_device(
+                                &self.device_id,
+                                &sess.user_id,
+                                &sess.email,
+                                firebase::now_unix(),
+                            );
+                            self.push_trusted_device_to_firestore_async(sess, trusted_until);
+                        }
                     }
 
                     if let Some(req) = self.pending_admin_grant.clone() {
@@ -1493,7 +1591,7 @@ impl AniLibertyApp {
                 }
                 TwoFaMsg::Verified(Err(err)) => {
                     self.two_fa_busy = false;
-                    self.two_fa_notice = Some((err, true));
+                    self.two_fa_notice = Some((firebase::sanitize_error_text(&err), true));
                 }
             }
         }
@@ -1609,15 +1707,31 @@ impl AniLibertyApp {
                         self.two_fa_email = session.email.clone();
                         self.two_fa_code_buf.clear();
                         self.two_fa_notice = None;
-                        self.pending_2fa_login = Some(Pending2FALogin {
-                            session,
-                            cloud_entries,
-                            cloud_updated_at,
-                            from_startup: false,
-                        });
-                        self.show_2fa_modal = false;
-                        self.two_fa_checking_device = true;
-                        self.check_2fa_device_async(ctx);
+                        if storage::is_device_locally_trusted(
+                            &self.device_id,
+                            &session.user_id,
+                            &session.email,
+                            firebase::now_unix(),
+                        ) {
+                            self.complete_login_session(
+                                ctx,
+                                session,
+                                cloud_entries,
+                                cloud_updated_at,
+                                false,
+                            );
+                            self.check_2fa_device_async(ctx, true);
+                        } else {
+                            self.pending_2fa_login = Some(Pending2FALogin {
+                                session,
+                                cloud_entries,
+                                cloud_updated_at,
+                                from_startup: false,
+                            });
+                            self.show_2fa_modal = false;
+                            self.two_fa_checking_device = true;
+                            self.check_2fa_device_async(ctx, false);
+                        }
                     } else {
                         self.complete_login_session(
                             ctx,
@@ -1630,7 +1744,7 @@ impl AniLibertyApp {
                 }
                 FirebaseMsg::AuthError(err) => {
                     self.auth_busy = false;
-                    self.auth_notice = Some((err, true));
+                    self.auth_notice = Some((firebase::sanitize_error_text(&err), true));
                 }
                 FirebaseMsg::ResetSent(msg_text) => {
                     self.auth_busy = false;
@@ -1730,8 +1844,26 @@ impl AniLibertyApp {
                 }
                 FirebaseMsg::SyncError(err) => {
                     self.cloud_busy = false;
-                    self.cloud_status = Some(format!("Офлайн ({err})"));
+                    let clean_err = firebase::sanitize_error_text(&err);
+                    self.cloud_status = Some(format!("Офлайн ({clean_err})"));
+                    // Never log out on temporary network error: retry token refresh & sync in background.
+                    if firebase::is_network_error(&clean_err) && self.session.is_some() {
+                        self.bg_token_refresh_next =
+                            Some(Instant::now() + Duration::from_secs(30));
+                    }
                 }
+            }
+        }
+
+        if let Some(next_retry) = self.bg_token_refresh_next {
+            if Instant::now() >= next_retry {
+                self.bg_token_refresh_next = None;
+                if self.session.is_some() && self.firebase_cfg.is_configured() && !self.cloud_busy {
+                    self.auto_sync_async(ctx);
+                    self.refresh_profile_async(ctx);
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(5));
             }
         }
 
@@ -2883,6 +3015,7 @@ impl AniLibertyApp {
     }
 
     fn start_auth(&mut self, ctx: &egui::Context, is_signup: bool) {
+        self.last_auth_is_signup = is_signup;
         let email = self.auth_email.trim().to_string();
         let password = self.auth_password.clone();
         if email.is_empty() || password.is_empty() {
@@ -3010,9 +3143,27 @@ impl AniLibertyApp {
         }
     }
 
-    fn check_2fa_device_async(&mut self, ctx: &egui::Context) {
-        self.two_fa_checking_device = true;
-        self.two_fa_busy = true;
+    fn push_trusted_device_to_firestore_async(
+        &self,
+        session: AuthSession,
+        trusted_until: u64,
+    ) {
+        if !self.firebase_cfg.is_configured() {
+            return;
+        }
+        let cfg = self.firebase_cfg.clone();
+        let dev_id = self.device_id.clone();
+        let dev_name = self.device_name.clone();
+        thread::spawn(move || {
+            let _ = firebase::push_trusted_device(&cfg, &session, &dev_id, &dev_name, trusted_until);
+        });
+    }
+
+    fn check_2fa_device_async(&mut self, ctx: &egui::Context, silent: bool) {
+        if !silent {
+            self.two_fa_checking_device = true;
+            self.two_fa_busy = true;
+        }
         let email = if !self.two_fa_email.is_empty() {
             self.two_fa_email.clone()
         } else if let Some(ref p) = self.pending_2fa_login {
@@ -3036,7 +3187,7 @@ impl AniLibertyApp {
         let ctx_c = ctx.clone();
         thread::spawn(move || {
             let res = firebase::check_admin_2fa_trusted(&uid, &email, &device_id);
-            let _ = tx.send(TwoFaMsg::DeviceChecked(res));
+            let _ = tx.send(TwoFaMsg::DeviceChecked { res, silent });
             ctx_c.request_repaint();
         });
     }
@@ -6290,6 +6441,7 @@ impl AniLibertyApp {
                     }
                 }
 
+                let mut retry_auth = false;
                 if let Some((msg, is_err)) = &self.auth_notice {
                     ui.add_space(8.0);
                     let color = if *is_err {
@@ -6297,7 +6449,23 @@ impl AniLibertyApp {
                     } else {
                         Color32::from_rgb(130, 225, 165)
                     };
-                    ui.label(RichText::new(msg).size(13.0).color(color));
+                    ui.label(
+                        RichText::new(firebase::sanitize_error_text(msg))
+                            .size(13.0)
+                            .color(color),
+                    );
+                    if *is_err && self.session.is_none() {
+                        ui.add_space(6.0);
+                        if ui
+                            .add_enabled(!self.auth_busy, egui::Button::new("Повторить"))
+                            .clicked()
+                        {
+                            retry_auth = true;
+                        }
+                    }
+                }
+                if retry_auth {
+                    self.start_auth(ctx, self.last_auth_is_signup);
                 }
             });
         self.show_auth_window = open;
@@ -6354,9 +6522,9 @@ impl AniLibertyApp {
                                             ui.add_space(8.0);
 
                                             let subtitle = if is_login_gate {
-                                                "Для входа в аккаунт администратора введите 6-значный код, отправленный в Telegram."
+                                                "Для входа в аккаунт введите 6-значный код, отправленный в Telegram"
                                             } else {
-                                                "Для выполнения действия администратора введите 6-значный код из Telegram."
+                                                "Для подтверждения действия введите 6-значный код, отправленный в Telegram"
                                             };
                                             ui.label(
                                                 RichText::new(subtitle)
@@ -6410,7 +6578,15 @@ impl AniLibertyApp {
                                                 do_verify = true;
                                             }
 
-                                            ui.add_space(16.0);
+                                            ui.add_space(10.0);
+                                            ui.checkbox(
+                                                &mut self.two_fa_trust_device,
+                                                RichText::new("Доверять этому устройству 30 дней")
+                                                    .size(12.5)
+                                                    .color(Color32::from_rgb(203, 213, 225)),
+                                            );
+
+                                            ui.add_space(14.0);
                                             if unified_action_button(
                                                 ui,
                                                 "Подтвердить",
@@ -6473,7 +6649,11 @@ impl AniLibertyApp {
                                                 } else {
                                                     Color32::from_rgb(120, 225, 165)
                                                 };
-                                                ui.label(RichText::new(msg).size(12.5).color(color));
+                                                ui.label(
+                                                    RichText::new(firebase::sanitize_error_text(msg))
+                                                        .size(12.5)
+                                                        .color(color),
+                                                );
                                             }
                                         });
                                     });
@@ -6499,7 +6679,7 @@ impl AniLibertyApp {
                 firebase::clear_session();
                 self.session = None;
                 self.admin_2fa_token = None;
-                self.auth_notice = Some(("Вход администратора отменён.".to_string(), true));
+                self.auth_notice = Some(("Вход отменён.".to_string(), true));
             } else {
                 self.pending_admin_grant = None;
                 self.admin_busy = false;

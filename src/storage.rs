@@ -13,9 +13,11 @@ use crate::models::{
 const WATCHED_CACHE_JSON: &str = "watched_cache.json";
 const SYNC_META_JSON: &str = "sync_meta.json";
 const DEVICE_CONFIG_JSON: &str = "device_config.json";
+const APP_CONFIG_JSON: &str = "config.json";
 const SHIKIMORI_OAUTH_JSON: &str = "shikimori_oauth.json";
 const LEGACY_TXT: &str = "watched_anime.txt";
 const LEGACY_META_JSON: &str = "watched_anime_meta.json";
+pub const TRUSTED_DEVICE_TTL_SECS: u64 = 30 * 86_400;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ShikimoriOAuthTokens {
@@ -147,6 +149,68 @@ pub fn load_or_create_device_id() -> String {
         let _ = fs::write(device_config_path(), json.as_bytes());
     }
     id
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub trusted_device_id: String,
+    #[serde(default)]
+    pub trusted_until: u64,
+    #[serde(default)]
+    pub trusted_uid: String,
+    #[serde(default)]
+    pub trusted_email: String,
+}
+
+pub fn app_config_path() -> PathBuf {
+    data_dir().join(APP_CONFIG_JSON)
+}
+
+pub fn load_app_config() -> AppConfig {
+    fs::read_to_string(app_config_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_app_config(cfg: &AppConfig) {
+    if let Ok(json) = serde_json::to_string_pretty(cfg) {
+        let _ = fs::write(app_config_path(), json.as_bytes());
+    }
+}
+
+pub fn is_device_locally_trusted(device_id: &str, uid: &str, email: &str, now_unix: u64) -> bool {
+    let cfg = load_app_config();
+    let saved_id = cfg.trusted_device_id.trim();
+    if saved_id.is_empty() || saved_id != device_id.trim() {
+        return false;
+    }
+    if cfg.trusted_until <= now_unix {
+        return false;
+    }
+    let uid_ok = cfg.trusted_uid.trim().is_empty()
+        || uid.trim().is_empty()
+        || cfg.trusted_uid.trim() == uid.trim();
+    let email_ok = cfg.trusted_email.trim().is_empty()
+        || email.trim().is_empty()
+        || cfg
+            .trusted_email
+            .trim()
+            .eq_ignore_ascii_case(email.trim());
+    uid_ok && email_ok
+}
+
+pub fn save_trusted_device(device_id: &str, uid: &str, email: &str, now_unix: u64) -> u64 {
+    let trusted_until = now_unix.saturating_add(TRUSTED_DEVICE_TTL_SECS);
+    let cfg = AppConfig {
+        trusted_device_id: device_id.trim().to_string(),
+        trusted_until,
+        trusted_uid: uid.trim().to_string(),
+        trusted_email: email.trim().to_lowercase(),
+    };
+    save_app_config(&cfg);
+    trusted_until
 }
 
 pub fn device_name() -> String {

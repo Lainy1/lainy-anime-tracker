@@ -43,7 +43,7 @@ data class SearchReleasesResult(
 )
 
 object AnimeApi {
-    private const val USER_AGENT = "LainyAnimeTracker/2.0.0"
+    private const val USER_AGENT = "LainyAnimeTracker/2.0.1"
     private const val SHIKIMORI_TIMEOUT_MS = 12_000
     private const val SEARCH_PROXY_URL = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp"
     private const val ANILIBRIA_V3_BASE_URL = "https://api.anilibria.tv"

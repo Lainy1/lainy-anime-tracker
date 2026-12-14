@@ -1,5 +1,7 @@
 ﻿use std::fs;
 use std::io::Read;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -9,8 +11,14 @@ use crate::firebase_config::FirebaseConfig;
 use crate::models::WatchedEntry;
 use crate::storage;
 
-const USER_AGENT: &str = "LainyAnimeTracker/2.0.0";
+const USER_AGENT: &str = "LainyAnimeTracker/2.0.1";
 pub const CLOUD_BACKEND_URL: &str = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp";
+const CONNECT_TLS_TIMEOUT_SECS: u64 = 15;
+const READ_TIMEOUT_SECS: u64 = 20;
+const WRITE_TIMEOUT_SECS: u64 = 15;
+const RETRY_DELAYS_MS: [u64; 3] = [700, 1500, 3000];
+pub const AUTH_NETWORK_ERROR_MSG: &str =
+    "Не удалось подключиться к серверу авторизации. Проверьте интернет и повторите попытку";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthSession {
@@ -50,12 +58,98 @@ pub fn clear_session() {
     let _ = fs::remove_file(storage::auth_session_path());
 }
 
-fn agent() -> ureq::Agent {
+struct Ipv4FallbackResolver {
+    force_ipv4_only: bool,
+}
+
+impl ureq::Resolver for Ipv4FallbackResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+        let mut addrs: Vec<SocketAddr> = netloc.to_socket_addrs()?.collect();
+        if self.force_ipv4_only {
+            let v4: Vec<SocketAddr> = addrs.iter().copied().filter(|a| a.is_ipv4()).collect();
+            if !v4.is_empty() {
+                return Ok(v4);
+            }
+        } else {
+            // Prefer IPv4 before IPv6 to avoid Windows IPv6 blackhole timeouts (os error 10060).
+            addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+        }
+        Ok(addrs)
+    }
+}
+
+fn build_agent(force_ipv4_only: bool) -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(7))
-        .timeout_read(Duration::from_secs(12))
+        .timeout_connect(Duration::from_secs(CONNECT_TLS_TIMEOUT_SECS))
+        .timeout_read(Duration::from_secs(READ_TIMEOUT_SECS))
+        .timeout_write(Duration::from_secs(WRITE_TIMEOUT_SECS))
+        .resolver(Ipv4FallbackResolver { force_ipv4_only })
         .user_agent(USER_AGENT)
         .build()
+}
+
+/// Strips URL query parameters (e.g. `?key=AIzaSy...`) and any Firebase API key tokens
+/// so sensitive keys never appear in UI error messages.
+pub fn sanitize_error_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // Detect URL query start `?` inside an http(s) URL or `key=` parameter
+        if chars[i] == '?' {
+            let tail: String = chars[i + 1..chars.len().min(i + 24)].iter().collect();
+            let tail_lower = tail.to_ascii_lowercase();
+            let lookback_start = i.saturating_sub(80);
+            let lookback: String = chars[lookback_start..i].iter().collect();
+            let in_url = lookback.contains("http://")
+                || lookback.contains("https://")
+                || lookback.contains(".googleapis.com")
+                || tail_lower.starts_with("key=")
+                || tail_lower.contains("aizasy");
+            if in_url {
+                // Skip until whitespace or closing delimiter
+                i += 1;
+                while i < chars.len()
+                    && !chars[i].is_whitespace()
+                    && !matches!(chars[i], '"' | '\'' | ')' | ']' | '>' | ',' | ';')
+                {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        // Also redact bare `AIza...` tokens if present outside a URL query
+        if i + 4 <= chars.len()
+            && chars[i] == 'A'
+            && chars[i + 1] == 'I'
+            && chars[i + 2] == 'z'
+            && chars[i + 3] == 'a'
+        {
+            out.push_str("[hidden]");
+            i += 4;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '-'))
+            {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+pub fn is_network_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("не удалось подключиться")
+        || lower.contains("нет связи с сервером")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("10060")
+        || lower.contains("dns")
+        || lower.contains("connection")
+        || lower.contains("офлайн")
 }
 
 #[derive(Deserialize)]
@@ -75,7 +169,8 @@ fn translate_firebase_error(raw: &str) -> String {
         .and_then(|e| e.message)
         .unwrap_or_else(|| raw.to_string());
 
-    let code = msg.split(':').next().unwrap_or(&msg).trim();
+    let clean_msg = sanitize_error_text(&msg);
+    let code = clean_msg.split(':').next().unwrap_or(&clean_msg).trim();
     match code {
         "EMAIL_NOT_FOUND" => "Пользователь с такой почтой не найден.".to_string(),
         "INVALID_PASSWORD" => "Неверный пароль.".to_string(),
@@ -91,20 +186,28 @@ fn translate_firebase_error(raw: &str) -> String {
             "Для безопасности сначала выйдите из аккаунта, войдите заново и повторите удаление"
                 .to_string()
         }
-        _ => format!("Ошибка Firebase: {msg}"),
+        _ => format!("Ошибка Firebase: {clean_msg}"),
     }
 }
 
-fn read_ureq_response(res: Result<ureq::Response, ureq::Error>) -> Result<(u16, String), String> {
+enum TransportAttempt {
+    Http(u16, String),
+    RetryableNetwork(String),
+}
+
+fn read_ureq_attempt(res: Result<ureq::Response, ureq::Error>) -> TransportAttempt {
     match res {
         Ok(resp) => {
             let status = resp.status();
             let mut body = String::new();
-            resp.into_reader()
+            match resp
+                .into_reader()
                 .take(2 * 1024 * 1024)
                 .read_to_string(&mut body)
-                .map_err(|e| format!("Ошибка чтения ответа: {e}"))?;
-            Ok((status, body))
+            {
+                Ok(_) => TransportAttempt::Http(status, body),
+                Err(e) => TransportAttempt::RetryableNetwork(sanitize_error_text(&e.to_string())),
+            }
         }
         Err(ureq::Error::Status(status, resp)) => {
             let mut body = String::new();
@@ -112,10 +215,33 @@ fn read_ureq_response(res: Result<ureq::Response, ureq::Error>) -> Result<(u16, 
                 .into_reader()
                 .take(1024 * 1024)
                 .read_to_string(&mut body);
-            Ok((status, body))
+            TransportAttempt::Http(status, body)
         }
-        Err(ureq::Error::Transport(t)) => Err(format!("Нет связи с сервером: {t}")),
+        Err(ureq::Error::Transport(t)) => {
+            TransportAttempt::RetryableNetwork(sanitize_error_text(&t.to_string()))
+        }
     }
+}
+
+fn execute_with_retry<F>(mut make_call: F) -> Result<(u16, String), String>
+where
+    F: FnMut(&ureq::Agent) -> Result<ureq::Response, ureq::Error>,
+{
+    let total_attempts = 1 + RETRY_DELAYS_MS.len();
+    for attempt in 0..total_attempts {
+        // Attempt 0 prefers IPv4; retries force IPv4-only to bypass IPv6 timeouts (os error 10060).
+        let force_ipv4 = attempt > 0;
+        let ag = build_agent(force_ipv4);
+        match read_ureq_attempt(make_call(&ag)) {
+            TransportAttempt::Http(status, body) => return Ok((status, body)),
+            TransportAttempt::RetryableNetwork(_) => {
+                if attempt < RETRY_DELAYS_MS.len() {
+                    thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                }
+            }
+        }
+    }
+    Err(AUTH_NETWORK_ERROR_MSG.to_string())
 }
 
 #[derive(Deserialize)]
@@ -145,12 +271,12 @@ pub fn sign_in(
         "password": password,
         "returnSecureToken": true
     });
-    let (status, body) = read_ureq_response(
-        agent()
-            .post(&url)
+    let body_str = payload.to_string();
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
             .set("Content-Type", "application/json")
-            .send_string(&payload.to_string()),
-    )?;
+            .send_string(&body_str)
+    })?;
     if status >= 400 {
         return Err(translate_firebase_error(&body));
     }
@@ -183,12 +309,12 @@ pub fn sign_up(
         "password": password,
         "returnSecureToken": true
     });
-    let (status, body) = read_ureq_response(
-        agent()
-            .post(&url)
+    let body_str = payload.to_string();
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
             .set("Content-Type", "application/json")
-            .send_string(&payload.to_string()),
-    )?;
+            .send_string(&body_str)
+    })?;
     if status >= 400 {
         return Err(translate_firebase_error(&body));
     }
@@ -216,12 +342,12 @@ pub fn send_password_reset(config: &FirebaseConfig, email: &str) -> Result<(), S
         "requestType": "PASSWORD_RESET",
         "email": email.trim()
     });
-    let (status, body) = read_ureq_response(
-        agent()
-            .post(&url)
+    let body_str = payload.to_string();
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
             .set("Content-Type", "application/json")
-            .send_string(&payload.to_string()),
-    )?;
+            .send_string(&body_str)
+    })?;
     if status >= 400 {
         return Err(translate_firebase_error(&body));
     }
@@ -244,11 +370,12 @@ pub fn refresh_session(
         "https://securetoken.googleapis.com/v1/token?key={}",
         config.api_key
     );
-    let (status, body) = read_ureq_response(
-        agent()
-            .post(&url)
-            .send_form(&[("grant_type", "refresh_token"), ("refresh_token", &session.refresh_token)]),
-    )?;
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url).send_form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &session.refresh_token),
+        ])
+    })?;
     if status >= 400 {
         return Err(translate_firebase_error(&body));
     }
@@ -321,21 +448,19 @@ pub fn fetch_cloud_watched(
     let mut active = ensure_fresh_session(config, session)?;
     let url = firestore_doc_url(config, &active.user_id);
 
-    let (mut status, mut body) = read_ureq_response(
-        agent()
-            .get(&url)
+    let (mut status, mut body) = execute_with_retry(|ag| {
+        ag.get(&url)
             .set("Authorization", &format!("Bearer {}", active.id_token))
-            .call(),
-    )?;
+            .call()
+    })?;
 
     if status == 401 {
         active = refresh_session(config, &active)?;
-        let retry = read_ureq_response(
-            agent()
-                .get(&url)
+        let retry = execute_with_retry(|ag| {
+            ag.get(&url)
                 .set("Authorization", &format!("Bearer {}", active.id_token))
-                .call(),
-        )?;
+                .call()
+        })?;
         status = retry.0;
         body = retry.1;
     }
@@ -417,23 +542,21 @@ pub fn push_cloud_watched(
     });
 
     let body_str = payload.to_string();
-    let (mut status, mut body) = read_ureq_response(
-        agent()
-            .patch(&url)
+    let (mut status, mut body) = execute_with_retry(|ag| {
+        ag.patch(&url)
             .set("Authorization", &format!("Bearer {}", active.id_token))
             .set("Content-Type", "application/json")
-            .send_string(&body_str),
-    )?;
+            .send_string(&body_str)
+    })?;
 
     if status == 401 {
         active = refresh_session(config, &active)?;
-        let retry = read_ureq_response(
-            agent()
-                .patch(&url)
+        let retry = execute_with_retry(|ag| {
+            ag.patch(&url)
                 .set("Authorization", &format!("Bearer {}", active.id_token))
                 .set("Content-Type", "application/json")
-                .send_string(&body_str),
-        )?;
+                .send_string(&body_str)
+        })?;
         status = retry.0;
         body = retry.1;
     }
@@ -489,12 +612,11 @@ pub fn check_admin_2fa_trusted(
         "device_id": device_id.trim(),
     })
     .to_string();
-    let (status, body) = read_ureq_response(
-        agent()
-            .post(&url)
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
             .set("Content-Type", "application/json")
-            .send_string(&payload),
-    )?;
+            .send_string(&payload)
+    })?;
     if status >= 400 {
         return Err(extract_cloud_error(&body, status));
     }
@@ -531,12 +653,11 @@ pub fn send_admin_2fa_code(email: &str, uid: &str, action: &str) -> Result<Strin
         "action": action,
     })
     .to_string();
-    let (status, body) = read_ureq_response(
-        agent()
-            .post(&url)
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
             .set("Content-Type", "application/json")
-            .send_string(&payload),
-    )?;
+            .send_string(&payload)
+    })?;
     if status >= 400 {
         return Err(extract_cloud_error(&body, status));
     }
@@ -571,12 +692,11 @@ pub fn verify_admin_2fa_code(
         "device_name": device_name.trim(),
     })
     .to_string();
-    let (status, body) = read_ureq_response(
-        agent()
-            .post(&url)
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
             .set("Content-Type", "application/json")
-            .send_string(&payload),
-    )?;
+            .send_string(&payload)
+    })?;
     if status >= 400 {
         return Err(extract_cloud_error(&body, status));
     }
@@ -623,13 +743,12 @@ pub fn admin_grant_via_cloud(
     }
     .to_string();
 
-    let (status, body) = read_ureq_response(
-        agent()
-            .post(&url)
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
             .set("Content-Type", "application/json")
             .set("X-2FA-Token", session_2fa_token)
-            .send_string(&payload),
-    )
+            .send_string(&payload)
+    })
     .map_err(AdminGrantError::Failed)?;
 
     if status == 401 {
@@ -824,14 +943,16 @@ fn authed_call(
     }
     let mut active = ensure_fresh_session(config, session)?;
     let do_call = |token: &str| {
-        let req = agent()
-            .request(method, url)
-            .set("Authorization", &format!("Bearer {token}"))
-            .set("Content-Type", "application/json");
-        match body {
-            Some(b) => read_ureq_response(req.send_string(b)),
-            None => read_ureq_response(req.call()),
-        }
+        execute_with_retry(|ag| {
+            let req = ag
+                .request(method, url)
+                .set("Authorization", &format!("Bearer {token}"))
+                .set("Content-Type", "application/json");
+            match body {
+                Some(b) => req.send_string(b),
+                None => req.call(),
+            }
+        })
     };
     let (mut status, mut resp) = do_call(&active.id_token)?;
     if status == 401 {
@@ -1072,13 +1193,12 @@ pub fn redeem_promo_code(
     })
     .to_string();
 
-    let (mut status, mut body) = read_ureq_response(
-        agent()
-            .post(&url)
+    let (mut status, mut body) = execute_with_retry(|ag| {
+        ag.post(&url)
             .set("Content-Type", "application/json")
             .set("Authorization", &format!("Bearer {}", active.id_token))
-            .send_string(&payload),
-    )?;
+            .send_string(&payload)
+    })?;
     if status == 401 {
         active = refresh_session(config, &active)?;
         let retry_payload = json!({
@@ -1086,13 +1206,12 @@ pub fn redeem_promo_code(
             "id_token": active.id_token,
         })
         .to_string();
-        let retry = read_ureq_response(
-            agent()
-                .post(&url)
+        let retry = execute_with_retry(|ag| {
+            ag.post(&url)
                 .set("Content-Type", "application/json")
                 .set("Authorization", &format!("Bearer {}", active.id_token))
-                .send_string(&retry_payload),
-        )?;
+                .send_string(&retry_payload)
+        })?;
         status = retry.0;
         body = retry.1;
     }
@@ -1123,13 +1242,12 @@ pub fn create_promo_code_via_cloud(
         "days": days,
     })
     .to_string();
-    let (status, body) = read_ureq_response(
-        agent()
-            .post(&url)
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
             .set("Content-Type", "application/json")
             .set("X-2FA-Token", session_2fa_token)
-            .send_string(&payload),
-    )
+            .send_string(&payload)
+    })
     .map_err(AdminGrantError::Failed)?;
     if status == 401 {
         return Err(AdminGrantError::TokenExpired(extract_cloud_error(&body, status)));
@@ -1235,12 +1353,11 @@ pub fn create_payment(
         "return_url": return_url
     })
     .to_string();
-    let (status, body) = read_ureq_response(
-        agent()
-            .post(&url)
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
             .set("Content-Type", "application/json")
-            .send_string(&payload),
-    )?;
+            .send_string(&payload)
+    })?;
     if status >= 400 {
         return Err(format!("Платёжный сервис вернул ошибку ({status}): {body}"));
     }
@@ -1931,15 +2048,83 @@ pub fn delete_account(config: &FirebaseConfig, session: &AuthSession) -> Result<
         "idToken": active.id_token
     })
     .to_string();
-    let (auth_status, auth_body) = read_ureq_response(
-        agent()
-            .post(&auth_url)
+    let (auth_status, auth_body) = execute_with_retry(|ag| {
+        ag.post(&auth_url)
             .set("Content-Type", "application/json")
-            .send_string(&payload),
-    )?;
+            .send_string(&payload)
+    })?;
     if auth_status >= 400 {
         return Err(translate_firebase_error(&auth_body));
     }
 
     Ok(())
+}
+
+/// Saves or updates a trusted 2FA device entry in `users/{uid}.trusted_devices` in Firestore.
+pub fn push_trusted_device(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    device_id: &str,
+    device_name: &str,
+    trusted_until: u64,
+) -> Result<AuthSession, String> {
+    let clean_id = device_id.trim();
+    if clean_id.is_empty() {
+        return Ok(session.clone());
+    }
+    let now = now_unix();
+    let doc_url = firestore_doc_url(config, &session.user_id);
+
+    // Preserve existing trusted devices for other platforms (e.g. PC + Android)
+    let mut devices_map = serde_json::Map::new();
+    let mut active = session.clone();
+    if let Ok((s1, st, body)) = authed_call(config, session, "GET", &doc_url, None) {
+        active = s1;
+        if st == 200 {
+            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&body) {
+                if let Some(existing) = doc
+                    .get("fields")
+                    .and_then(|f| f.get("trusted_devices"))
+                    .and_then(|v| v.get("mapValue"))
+                    .and_then(|m| m.get("fields"))
+                    .and_then(|f| f.as_object())
+                {
+                    for (k, v) in existing {
+                        devices_map.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    devices_map.insert(
+        clean_id.to_string(),
+        json!({
+            "mapValue": {
+                "fields": {
+                    "trusted_device_id": { "stringValue": clean_id },
+                    "device_name": { "stringValue": device_name.trim() },
+                    "trusted_until": { "integerValue": trusted_until.to_string() },
+                    "updated_at": { "integerValue": now.to_string() }
+                }
+            }
+        }),
+    );
+
+    let patch_url = format!("{doc_url}?updateMask.fieldPaths=trusted_devices");
+    let payload = json!({
+        "fields": {
+            "trusted_devices": {
+                "mapValue": {
+                    "fields": serde_json::Value::Object(devices_map)
+                }
+            }
+        }
+    })
+    .to_string();
+    let (active2, status, body) = authed_call(config, &active, "PATCH", &patch_url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active2)
 }
