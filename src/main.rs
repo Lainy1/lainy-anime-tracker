@@ -11483,6 +11483,11 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
 
   function buildKodikEmbedUrl(voiceObj, epNum, mirrorHost) {{
     let base = rewriteKodikMirror(voiceObj.embedUrl || '', mirrorHost || activeKodikMirror);
+    const qIdx = base.indexOf('?');
+    if (qIdx >= 0) {{
+      const keptParts = base.slice(qIdx + 1).split('&').filter(p => p && p.indexOf('episode=') !== 0);
+      base = base.slice(0, qIdx) + (keptParts.length ? '?' + keptParts.join('&') : '');
+    }}
     const sep = base.indexOf('?') === -1 ? '?' : '&';
     let url = base + sep + 'episode=' + encodeURIComponent(String(epNum));
     if (!voiceObj.isMovie && url.indexOf('season=') === -1) {{
