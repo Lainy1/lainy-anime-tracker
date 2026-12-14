@@ -20,8 +20,8 @@ android {
         applicationId = "com.lainy.animetracker"
         minSdk = 24
         targetSdk = 36
-        versionCode = 22
-        versionName = "2.0.3"
+        versionCode = 23
+        versionName = "2.0.4"
     }
 
     buildFeatures {
