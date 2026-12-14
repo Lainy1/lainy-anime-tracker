@@ -50,17 +50,11 @@ object AnimeApi {
     private const val SEARCH_PROXY_URL = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp"
     private const val ANILIBRIA_V3_BASE_URL = "https://api.anilibria.tv"
     private const val ANILIBRIA_MEDIA_BASE_URL = "https://anilibria.tv"
-    private const val KODIK_BROWSER_UA =
-        "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
-    const val KODIK_PRIMARY_HOST = "kodikplayer.com"
-    val KODIK_MIRRORS = listOf("kodikplayer.com", "kodik.biz", "kodik.cc")
-    private const val KODIK_API_SEARCH_URL = "https://kodik-api.com/search"
-    private const val KODIK_API_SEARCH_URL_FALLBACK = "https://kodikapi.com/search"
-    private const val SHIKIMORI_API_USER_AGENT = "LainyAnimeTracker"
-    private val KODIK_API_TOKENS = listOf(
-        "447d179e875efe44217f20d1ee2146be",
-        "b7cc4293ed475c4ad1fd599d114f4435"
-    )
+    const val KODIK_WIDGET_HOST = "kodik.ydns.eu"
+    const val KODIK_WIDGET_BASE_URL = "https://kodik.ydns.eu"
+
+    fun kodikWidgetUrl(numericId: Long): String =
+        "$KODIK_WIDGET_BASE_URL/?shikimoriID=$numericId&noEmbed"
     const val SHIKIMORI_TIMEOUT_MSG =
         "Не удалось подключиться к Shikimori (таймаут сети / ошибка DNS на shikimori.io и резервном прокси). Проверьте интернет или включите VPN/обход блокировок"
     const val SHIKIMORI_RATE_LIMIT_MSG =
@@ -1112,64 +1106,13 @@ object AnimeApi {
         return firstValid
     }
 
-    private fun isOutdatedKodikHost(host: String): Boolean {
-        val h = host.trim().lowercase().substringBefore(':')
-        return h == "kodik.info" || h == "www.kodik.info" ||
-            h == "kodik.online" || h == "www.kodik.online"
-    }
-
     fun normalizeKodikUrl(urlStr: String): String {
         val trimmed = urlStr.trim()
         if (trimmed.isEmpty()) return ""
-        val norm = if (trimmed.startsWith("//")) "https:$trimmed" else trimmed
-        val schemeEnd = norm.indexOf("://")
-        if (schemeEnd < 0) return norm
-        val rest = norm.substring(schemeEnd + 3)
-        val hostEnd = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }.let { if (it < 0) rest.length else it }
-        val host = rest.substring(0, hostEnd)
-        return if (isOutdatedKodikHost(host)) {
-            "https://$KODIK_PRIMARY_HOST${rest.substring(hostEnd)}"
-        } else {
-            norm
-        }
+        return if (trimmed.startsWith("//")) "https:$trimmed" else trimmed
     }
 
-    private fun originFromUrl(urlStr: String): String {
-        return try {
-            val u = URL(normalizeKodikUrl(urlStr))
-            "${u.protocol}://${u.authority}"
-        } catch (_: Exception) {
-            "https://$KODIK_PRIMARY_HOST"
-        }
-    }
-
-    private fun fetchKodikHtml(urlStr: String): Pair<String, String>? {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                requestMethod = "GET"
-                connectTimeout = 5000
-                readTimeout = 6000
-                setRequestProperty("User-Agent", KODIK_BROWSER_UA)
-                setRequestProperty("Referer", "https://shikimori.io/")
-                setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                setRequestProperty("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
-            }
-            if (conn.responseCode >= 400) return null
-            val finalUrl = conn.url?.toString() ?: urlStr
-            val html = conn.inputStream.use { s ->
-                BufferedReader(InputStreamReader(s, Charsets.UTF_8)).readText()
-            }
-            finalUrl to html
-        } catch (_: Exception) {
-            null
-        } finally {
-            conn?.disconnect()
-        }
-    }
-
-    /** Strips non-numeric prefixes/slugs from Shikimori IDs (e.g. "x1519-black-lagoon" -> "1519", "x1519" -> "1519"). */
+    /** Strips non-numeric prefixes/slugs from Shikimori IDs (e.g. "x1519-black-lagoon" -> "1519", "z1519" -> "1519"). */
     fun normalizeKodikShikimoriId(raw: String): String {
         val trimmed = raw.trim()
         val digitsStart = trimmed.indexOfFirst { it in '0'..'9' }
@@ -1568,158 +1511,6 @@ object AnimeApi {
         return kodikItemsToTranslations(group, targetSeason)
     }
 
-    /**
-     * Queries `https://kodik-api.com/search` (fallback: `https://kodikapi.com/search` on network error)
-     * with `with_material_data=true&with_episodes=true`.
-     * - Never passes `strict=true` / `full_match=true`; never filters by `blocked_countries`.
-     * - For `shikimori_id`, does NOT restrict `types` (keeps anime, anime-serial, ova, special).
-     * - For text search (`title_orig`, `title`), passes `types=anime-serial,anime`.
-     */
-    private fun queryKodikApiRaw(paramName: String, paramValue: String): List<JSONObject>? {
-        val cleanVal = paramValue.trim()
-        if (cleanVal.isEmpty()) return null
-        val encodedVal = try {
-            URLEncoder.encode(cleanVal, "UTF-8").replace("+", "%20")
-        } catch (_: Exception) {
-            return null
-        }
-        val typesParam = if (paramName == "shikimori_id") "" else "&types=anime-serial,anime"
-
-        for (token in KODIK_API_TOKENS) {
-            tokenLoop@ for (baseUrl in listOf(KODIK_API_SEARCH_URL, KODIK_API_SEARCH_URL_FALLBACK)) {
-                val urlStr = "$baseUrl?token=$token&$paramName=$encodedVal$typesParam&with_material_data=true&with_episodes=true"
-                var conn: HttpURLConnection? = null
-                try {
-                    conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                        instanceFollowRedirects = true
-                        requestMethod = "GET"
-                        connectTimeout = 6000
-                        readTimeout = 8000
-                        setRequestProperty("User-Agent", USER_AGENT)
-                        setRequestProperty("Accept", "application/json")
-                        setRequestProperty("Referer", "https://shikimori.io/")
-                    }
-                    val code = conn.responseCode
-                    // Bad/blocked token: try next token
-                    if (code == 401 || code == 403) break@tokenLoop
-                    // Other HTTP error: try fallback host
-                    if (code >= 400) continue@tokenLoop
-                    val body = conn.inputStream.use { s ->
-                        BufferedReader(InputStreamReader(s, Charsets.UTF_8)).readText()
-                    }
-                    val root = JSONObject(body)
-                    val results = root.optJSONArray("results") ?: return null
-                    if (results.length() == 0) return null
-
-                    val items = ArrayList<JSONObject>(results.length())
-                    for (i in 0 until results.length()) {
-                        results.optJSONObject(i)?.let { items.add(it) }
-                    }
-                    return items.takeIf { it.isNotEmpty() }
-                } catch (_: Exception) {
-                    // Network / parse error: try fallback host
-                } finally {
-                    conn?.disconnect()
-                }
-            }
-        }
-        return null
-    }
-
-    private fun httpGetTextWithUa(urlStr: String, userAgent: String): String? {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                requestMethod = "GET"
-                connectTimeout = 8000
-                readTimeout = 10000
-                setRequestProperty("User-Agent", userAgent)
-                setRequestProperty("Accept", "application/json")
-            }
-            if (conn.responseCode >= 400) return null
-            conn.inputStream.use { s ->
-                BufferedReader(InputStreamReader(s, Charsets.UTF_8)).readText()
-            }
-        } catch (_: Exception) {
-            null
-        } finally {
-            conn?.disconnect()
-        }
-    }
-
-    /** Full Shikimori card `GET https://shikimori.io/api/animes/<id>` (User-Agent: LainyAnimeTracker, proxy fallback). */
-    private fun fetchShikimoriDetailJson(shikimoriId: Long): JSONObject? {
-        val direct = httpGetTextWithUa("https://shikimori.io/api/animes/$shikimoriId", SHIKIMORI_API_USER_AGENT)
-        val body = direct
-            ?: (getShikimoriJson("/api/animes/$shikimoriId") as? ApiResult.Ok)?.value?.first
-        if (body.isNullOrBlank()) return null
-        return try {
-            JSONObject(body)
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    /**
-     * Finds the direct tv-prequel of a Shikimori anime via `/api/animes/<id>/related`
-     * (`relation == "Prequel"` / `"Предыстория"` / `"Предыдущий сезон"` with `kind == "tv"`).
-     */
-    private fun fetchShikimoriTvPrequelId(shikimoriId: Long): Long? {
-        val body = httpGetTextWithUa("https://shikimori.io/api/animes/$shikimoriId/related", SHIKIMORI_API_USER_AGENT)
-            ?: (getShikimoriJson("/api/animes/$shikimoriId/related") as? ApiResult.Ok)?.value?.first
-        if (body.isNullOrBlank()) return null
-        return try {
-            val arr = JSONArray(body)
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i) ?: continue
-                val relation = item.optString("relation", "").trim().lowercase()
-                val relationRu = item.optString("relation_russian", "").trim().lowercase()
-                val isPrequel = relation == "prequel" ||
-                    relationRu == "предыстория" ||
-                    relationRu == "предыдущий сезон" ||
-                    relationRu == "приквел"
-                if (!isPrequel) continue
-                val anime = item.optJSONObject("anime") ?: continue
-                if (anime.optString("kind", "").trim().lowercase() != "tv") continue
-                val id = anime.optLong("id", 0L)
-                if (id > 0L && id != shikimoriId) return id
-            }
-            null
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    /**
-     * Walks the prequel chain up to the root 1st season.
-     * Returns `(rootShikimoriId, seasonNumber)` where `seasonNumber = 1 + number_of_prequels`.
-     */
-    private fun resolveShikimoriRootSeason(shikimoriId: Long): Pair<Long, Int> {
-        var current = shikimoriId
-        var depth = 0
-        val visited = HashSet<Long>()
-        visited.add(current)
-        while (depth < 20) {
-            val prev = fetchShikimoriTvPrequelId(current) ?: break
-            if (!visited.add(prev)) break
-            current = prev
-            depth++
-        }
-        return current to (1 + depth)
-    }
-
-    private fun kodikJsonArrayStrings(arr: JSONArray?): List<String> {
-        if (arr == null) return emptyList()
-        val out = ArrayList<String>(arr.length())
-        for (i in 0 until arr.length()) {
-            if (arr.isNull(i)) continue
-            val s = arr.optString(i, "").trim()
-            if (s.isNotEmpty()) out.add(s)
-        }
-        return out
-    }
-
     fun fetchKodikCatalog(
         shikimoriId: Long,
         titleOrig: String? = null,
@@ -1727,17 +1518,10 @@ object AnimeApi {
         year: Int? = null
     ): ApiResult<KodikCatalog> = fetchKodikCatalogWithTitles(shikimoriId.toString(), titleOrig, titleRu, year)
 
-    private fun pushUniqueKodikVariant(list: MutableList<String>, seen: MutableSet<String>, raw: String?) {
-        if (raw.isNullOrBlank()) return
-        val cleaned = cleanRussianTitleForKodik(raw)
-        if (cleaned.isEmpty()) return
-        if (seen.add(cleaned.lowercase())) {
-            list.add(cleaned)
-        }
-    }
-
-    private fun hasCyrillic(s: String): Boolean = s.any { it in '\u0400'..'\u04FF' }
-
+    /**
+     * Returns the working Kodik widget catalog (`https://kodik.ydns.eu/?shikimoriID=<numericId>&noEmbed`)
+     * for all seasons (1st, 2nd, 3rd, 4th+), stripping any non-numeric prefix (`x`, `z`, etc.).
+     */
     fun fetchKodikCatalogWithTitles(
         shikimoriIdRaw: String,
         titleOrig: String? = null,
@@ -1746,246 +1530,17 @@ object AnimeApi {
     ): ApiResult<KodikCatalog> {
         val cleanId = normalizeKodikShikimoriId(shikimoriIdRaw)
         val numericId = cleanId.toLongOrNull() ?: 0L
-        val cleanOrig = titleOrig?.trim().orEmpty()
-        val cleanRu = titleRu?.trim().orEmpty()
-
-        if (numericId <= 0L && cleanOrig.isEmpty() && cleanRu.isEmpty()) {
-            return ApiResult.Err("Отсутствует Shikimori ID и название для поиска Kodik")
-        }
-
-        var targetSeason = cleanOrig.takeIf { it.isNotEmpty() }?.let { extractTargetSeason(it) }
-            ?: cleanRu.takeIf { it.isNotEmpty() }?.let { extractTargetSeason(it) }
-        var effectiveYear = year
-
-        val defaultBrowserUrl = if (numericId > 0L) {
-            "https://$KODIK_PRIMARY_HOST/find-player?shikimoriID=$numericId"
-        } else {
-            "https://$KODIK_PRIMARY_HOST/"
-        }
-
-        fun makeCatalog(translations: List<KodikTranslation>): KodikCatalog = KodikCatalog(
-            browserUrl = translations.firstOrNull()?.embedUrl ?: defaultBrowserUrl,
-            translations = translations
-        )
-
-        // 4-stage cascading Kodik API search (with_material_data=true&with_episodes=true, no strict/full_match/year):
-        // Stage 1: Clean numeric shikimori_id (without `types` restriction)
-        if (numericId > 0L) {
-            queryKodikApiRaw("shikimori_id", cleanId)?.let { items ->
-                selectBestKodikTranslations(items, cleanId, targetSeason, effectiveYear, pickBestRelease = false)?.let {
-                    return ApiResult.Ok(makeCatalog(it))
-                }
-            }
-        }
-
-        // Collect all title variants from caller + Shikimori detail (`russian`, `name`, `english[]`, `synonyms[]`)
-        val origVariants = ArrayList<String>()
-        val origSeen = HashSet<String>()
-        val ruVariants = ArrayList<String>()
-        val ruSeen = HashSet<String>()
-
-        pushUniqueKodikVariant(origVariants, origSeen, cleanOrig)
-        pushUniqueKodikVariant(ruVariants, ruSeen, cleanRu)
-
-        var franchiseName = ""
-        if (numericId > 0L) {
-            val obj = fetchShikimoriDetailJson(numericId)
-            if (obj != null) {
-                if (effectiveYear == null) {
-                    val aired = obj.optString("aired_on", "").trim()
-                    if (aired.length >= 4) {
-                        effectiveYear = aired.substring(0, 4).toIntOrNull()
-                    }
-                }
-                franchiseName = obj.optString("franchise", "").replace('_', ' ').trim()
-                kodikJsonArrayStrings(obj.optJSONArray("english")).forEach {
-                    pushUniqueKodikVariant(origVariants, origSeen, it)
-                }
-                pushUniqueKodikVariant(origVariants, origSeen, obj.optString("name", ""))
-                kodikJsonArrayStrings(obj.optJSONArray("japanese")).forEach {
-                    pushUniqueKodikVariant(origVariants, origSeen, it)
-                }
-                pushUniqueKodikVariant(ruVariants, ruSeen, obj.optString("russian", ""))
-                kodikJsonArrayStrings(obj.optJSONArray("synonyms")).forEach { syn ->
-                    if (hasCyrillic(syn)) {
-                        pushUniqueKodikVariant(ruVariants, ruSeen, syn)
-                    } else {
-                        pushUniqueKodikVariant(origVariants, origSeen, syn)
-                        pushUniqueKodikVariant(ruVariants, ruSeen, syn)
-                    }
-                }
-            }
-        }
-
-        if (targetSeason == null) {
-            targetSeason = origVariants.firstNotNullOfOrNull { extractTargetSeason(it) }
-                ?: ruVariants.firstNotNullOfOrNull { extractTargetSeason(it) }
-        }
-
-        // Step 2: Iterate all original / English title variants (`title_orig=<variant>`)
-        for (orig in origVariants) {
-            queryKodikApiRaw("title_orig", orig)?.let { items ->
-                selectBestKodikTranslations(items, cleanId, targetSeason, effectiveYear, pickBestRelease = true)?.let {
-                    return ApiResult.Ok(makeCatalog(it))
-                }
-            }
-        }
-
-        // Step 2b: Iterate all Russian titles & synonyms (`title=<variant>`)
-        for (ru in ruVariants) {
-            queryKodikApiRaw("title", ru)?.let { items ->
-                selectBestKodikTranslations(items, cleanId, targetSeason, effectiveYear, pickBestRelease = true)?.let {
-                    return ApiResult.Ok(makeCatalog(it))
-                }
-            }
-        }
-
-        // Step 3: Shikimori prequel chain (`/api/animes/<id>/related`) up to the root 1st season.
-        // seasonNumber = 1 + number_of_prequels; Kodik stores later seasons inside the root's `seasons` map.
-        var rootId = numericId
-        var chainSeason: Int? = null
-        if (numericId > 0L) {
-            val (root, seasonNumber) = resolveShikimoriRootSeason(numericId)
-            rootId = root
-            if (root != numericId && seasonNumber > 1) {
-                chainSeason = seasonNumber
-                targetSeason = seasonNumber
-                queryKodikApiRaw("shikimori_id", root.toString())?.let { items ->
-                    val withSeason = items.filter {
-                        normalizeKodikUrl(it.optString("link", "")).isNotEmpty() &&
-                            kodikItemHasSeason(it, seasonNumber)
-                    }
-                    kodikItemsToTranslations(withSeason, seasonNumber)?.let {
-                        return ApiResult.Ok(makeCatalog(it))
-                    }
-                }
-            }
-        }
-
-        // Step 4: Base franchise title of the root 1st season (or Shikimori `franchise`) without `strict`.
-        // Best match by: material_data.shikimori_id -> season (last_season / ТВ-N / Season N / `seasons` key) -> year.
-        val baseOrigVariants = ArrayList<String>()
-        val baseOrigSeen = HashSet<String>()
-        val baseRuVariants = ArrayList<String>()
-        val baseRuSeen = HashSet<String>()
-
-        if (rootId > 0L && rootId != numericId) {
-            val rootObj = fetchShikimoriDetailJson(rootId)
-            if (rootObj != null) {
-                kodikJsonArrayStrings(rootObj.optJSONArray("english")).forEach {
-                    pushUniqueKodikVariant(baseOrigVariants, baseOrigSeen, it)
-                }
-                pushUniqueKodikVariant(baseOrigVariants, baseOrigSeen, rootObj.optString("name", ""))
-                pushUniqueKodikVariant(baseRuVariants, baseRuSeen, rootObj.optString("russian", ""))
-            }
-        }
-        if (franchiseName.isNotEmpty()) {
-            pushUniqueKodikVariant(baseOrigVariants, baseOrigSeen, franchiseName)
-        }
-        for (orig in origVariants) {
-            val base = buildBaseFranchiseTitle(orig)
-            if (base.isNotEmpty()) pushUniqueKodikVariant(baseOrigVariants, baseOrigSeen, base)
-        }
-        for (ru in ruVariants) {
-            val base = buildBaseFranchiseTitle(ru)
-            if (base.isNotEmpty()) pushUniqueKodikVariant(baseRuVariants, baseRuSeen, base)
-        }
-
-        val step4Season = chainSeason ?: targetSeason
-        for (baseOrig in baseOrigVariants) {
-            queryKodikApiRaw("title_orig", baseOrig)?.let { items ->
-                selectBestKodikTranslations(items, cleanId, step4Season, effectiveYear, pickBestRelease = true)?.let {
-                    return ApiResult.Ok(makeCatalog(it))
-                }
-            }
-        }
-        for (baseRu in baseRuVariants) {
-            queryKodikApiRaw("title", baseRu)?.let { items ->
-                selectBestKodikTranslations(items, cleanId, step4Season, effectiveYear, pickBestRelease = true)?.let {
-                    return ApiResult.Ok(makeCatalog(it))
-                }
-            }
-        }
-
         if (numericId <= 0L) {
-            return ApiResult.Err("Плеер Kodik не найден")
+            return ApiResult.Err("Отсутствует Shikimori ID для запуска плеера Kodik")
         }
-
-        // 4) Fallback: direct HTML probe via Kodik `find-player` mirrors
-        val candidates = listOf(
-            "https://kodikplayer.com/find-player?shikimoriID=$numericId",
-            "https://kodik.biz/find-player?shikimoriID=$numericId",
-            "https://kodik.cc/find-player?shikimoriID=$numericId",
-            "https://kodikplayer.com/find-player?shikimori_id=$numericId",
-            "https://kodik.biz/find-player?shikimori_id=$numericId",
-            "https://kodik.cc/find-player?shikimori_id=$numericId"
-        )
-        var fallbackCatalog: KodikCatalog? = null
-        for (urlStr in candidates) {
-            val (finalUrl, html) = fetchKodikHtml(urlStr) ?: continue
-            if (isKodikBlockedHtml(html)) continue
-
-            val origin = originFromUrl(finalUrl)
-            val (translations, _) = parseKodikTranslationsHtml(html, origin)
-            if (translations.isNotEmpty()) {
-                return ApiResult.Ok(KodikCatalog(browserUrl = normalizeKodikUrl(urlStr), translations = translations))
-            }
-
-            val innerSrc = extractFirstIframeSrc(html)
-            if (innerSrc != null) {
-                val safeInnerSrc = normalizeKodikUrl(innerSrc)
-                val inner = fetchKodikHtml(safeInnerSrc)
-                if (inner != null) {
-                    val (innerFinalUrl, innerHtml) = inner
-                    if (!isKodikBlockedHtml(innerHtml)) {
-                        val (parsedInner, _) = parseKodikTranslationsHtml(innerHtml, originFromUrl(innerFinalUrl))
-                        if (parsedInner.isNotEmpty()) {
-                            return ApiResult.Ok(KodikCatalog(browserUrl = normalizeKodikUrl(urlStr), translations = parsedInner))
-                        }
-                        val safeEmbed = normalizeKodikUrl(innerFinalUrl)
-                        val uLow = safeEmbed.lowercase()
-                        val isMediaUrl = uLow.contains("/serial/") || uLow.contains("/video/") ||
-                            uLow.contains("/seria/") || uLow.contains("/uv/")
-                        if (fallbackCatalog == null && isMediaUrl && hasKodikPlayerContent(innerHtml)) {
-                            fallbackCatalog = KodikCatalog(
-                                browserUrl = normalizeKodikUrl(urlStr),
-                                translations = listOf(
-                                    KodikTranslation(
-                                        title = "Kodik (Все озвучки)",
-                                        embedUrl = safeEmbed,
-                                        isFallbackFindPlayer = true
-                                    )
-                                )
-                            )
-                        }
-                    }
-                }
-                continue
-            }
-
-            val safeFinal = normalizeKodikUrl(finalUrl)
-            val finalLow = safeFinal.lowercase()
-            val redirectedMedia = finalLow.contains("/serial/") || finalLow.contains("/video/")
-            if (fallbackCatalog == null && redirectedMedia && hasKodikPlayerContent(html)) {
-                fallbackCatalog = KodikCatalog(
-                    browserUrl = normalizeKodikUrl(urlStr),
-                    translations = listOf(
-                        KodikTranslation(
-                            title = "Kodik (Все озвучки)",
-                            embedUrl = safeFinal,
-                            isFallbackFindPlayer = true
-                        )
-                    )
-                )
-            }
-        }
+        val widgetUrl = kodikWidgetUrl(numericId)
         return ApiResult.Ok(
-            fallbackCatalog ?: KodikCatalog(
-                browserUrl = "https://$KODIK_PRIMARY_HOST/find-player?shikimoriID=$numericId",
+            KodikCatalog(
+                browserUrl = widgetUrl,
                 translations = listOf(
                     KodikTranslation(
                         title = "Kodik (Все озвучки)",
-                        embedUrl = "https://$KODIK_PRIMARY_HOST/find-player?shikimoriID=$numericId",
+                        embedUrl = widgetUrl,
                         isFallbackFindPlayer = true
                     )
                 )

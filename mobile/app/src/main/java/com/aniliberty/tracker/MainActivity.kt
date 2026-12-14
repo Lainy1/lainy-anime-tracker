@@ -1723,6 +1723,15 @@ class MainActivity : Activity() {
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             addJavascriptInterface(PlayerJsBridge(), "LainyPlayer")
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                    // Allow kodik.ydns.eu and its child player domains / redirects inside WebView
+                    return !(scheme == "http" || scheme == "https" || scheme == "about")
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     if (url != null && url != "about:blank" && currentDetail != null) {
@@ -2500,7 +2509,7 @@ class MainActivity : Activity() {
 
     private fun updateBrowserButtonVisibility() {
         val fallback = currentBrowserUrl ?: currentDetail?.effectiveShikimoriId()?.let {
-            kodikCatalog?.browserUrl ?: "https://kodikplayer.com/find-player?shikimoriID=$it"
+            kodikCatalog?.browserUrl ?: AnimeApi.kodikWidgetUrl(it)
         }
         playerOpenBrowserBtn.visibility = if (!fallback.isNullOrBlank()) View.VISIBLE else View.GONE
     }
@@ -2558,7 +2567,7 @@ class MainActivity : Activity() {
             else -> "Shikimori ID не найден"
         }
         val browserUrl = kodikCatalog?.browserUrl
-            ?: shId?.let { "https://kodikplayer.com/find-player?shikimoriID=$it" }
+            ?: shId?.let { AnimeApi.kodikWidgetUrl(it) }
 
         val watchedEpsArr = JSONArray()
         currentDetail?.let { rel ->
@@ -2598,7 +2607,7 @@ class MainActivity : Activity() {
         if (currentDetail == null) return
         if (currentBrowserUrl == null) {
             currentBrowserUrl = kodikCatalog?.browserUrl
-                ?: currentDetail?.effectiveShikimoriId()?.let { "https://kodikplayer.com/find-player?shikimoriID=$it" }
+                ?: currentDetail?.effectiveShikimoriId()?.let { AnimeApi.kodikWidgetUrl(it) }
         }
         updateBrowserButtonVisibility()
 
@@ -2755,15 +2764,13 @@ class MainActivity : Activity() {
     </select>
     <button id="autoSkipOpBtn" class="auto-op-btn" type="button">Авто OP</button>
     <button id="autoNextEpBtn" class="auto-op-btn" type="button">Автопереход: ВКЛ</button>
-    <select id="mirrorSelect" title="Зеркало Kodik">
-      <option value="kodikplayer.com">Зеркало: kodikplayer.com</option>
-      <option value="kodik.biz">Зеркало: kodik.biz</option>
-      <option value="kodik.cc">Зеркало: kodik.cc</option>
+    <select id="mirrorSelect" title="Источник Kodik" style="display:none;">
+      <option value="kodik.ydns.eu">Kodik: kodik.ydns.eu</option>
     </select>
   </div>
   <div id="stage">
     <video id="hlsVideo" controls playsinline></video>
-    <iframe id="kodikFrame" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="origin"></iframe>
+    <iframe id="kodikFrame" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="no-referrer-when-downgrade"></iframe>
     <button id="skipSegmentBtn" type="button">Пропустить опенинг ⏭</button>
     <div id="nextEpOverlay">
       <span id="nextEpLabel">Следующая серия через 5...</span>
@@ -2852,42 +2859,17 @@ class MainActivity : Activity() {
     const savedAutoNext = localStorage.getItem('lainy_auto_next_ep');
     if (savedAutoNext === '0') autoNextEp = false;
   } catch (_) {}
-  const KODIK_MIRRORS = ['kodikplayer.com', 'kodik.biz', 'kodik.cc'];
+  const KODIK_MIRRORS = ['kodik.ydns.eu'];
   let activeKodikMirror = KODIK_MIRRORS[0];
-  try {
-    const savedMirror = localStorage.getItem('lainy_kodik_mirror');
-    if (savedMirror && KODIK_MIRRORS.indexOf(savedMirror) !== -1) {
-      activeKodikMirror = savedMirror;
-    }
-  } catch (_) {}
   if (mirrorSelect) {
     mirrorSelect.value = activeKodikMirror;
   }
 
-  function rewriteKodikMirror(rawUrl, mirrorHost) {
-    const target = (mirrorHost && KODIK_MIRRORS.indexOf(mirrorHost) !== -1) ? mirrorHost : activeKodikMirror;
+  function rewriteKodikMirror(rawUrl, _mirrorHost) {
     let s = (rawUrl || '').trim();
     if (!s) return '';
     if (s.indexOf('//') === 0) s = 'https:' + s;
-    try {
-      const u = new URL(s);
-      const h = (u.hostname || '').toLowerCase();
-      if (
-        h === 'kodik.info' || h === 'www.kodik.info' ||
-        h === 'kodik.online' || h === 'www.kodik.online' ||
-        h === 'kodikplayer.com' || h === 'www.kodikplayer.com' ||
-        h === 'kodik.biz' || h === 'www.kodik.biz' ||
-        h === 'kodik.cc' || h === 'www.kodik.cc' ||
-        h === 'aniqit.com' || h === 'www.aniqit.com'
-      ) {
-        u.protocol = 'https:';
-        u.hostname = target;
-        return u.toString();
-      }
-      return s;
-    } catch (_) {
-      return s.replace(/https?:\/\/(www\.)?(kodik\.info|kodik\.online|kodikplayer\.com|kodik\.biz|kodik\.cc|aniqit\.com)/i, 'https://' + target);
-    }
+    return s;
   }
   if (mirrorSelect) {
     mirrorSelect.addEventListener('change', () => {
@@ -3159,9 +3141,8 @@ class MainActivity : Activity() {
   function buildVoices(st) {
     const list = [];
     const shId = Number(st.shikimoriId) > 0 ? Number(st.shikimoriId) : 0;
-    const fallbackFindUrl = shId > 0 ? ('https://' + activeKodikMirror + '/find-player?shikimoriID=' + shId) : '';
-    const nextMirror = KODIK_MIRRORS[(KODIK_MIRRORS.indexOf(activeKodikMirror) + 1) % KODIK_MIRRORS.length];
-    const mirrorFindUrl = shId > 0 ? ('https://' + nextMirror + '/find-player?shikimoriID=' + shId) : '';
+    const fallbackFindUrl = shId > 0 ? ('https://kodik.ydns.eu/?shikimoriID=' + shId + '&noEmbed') : '';
+    const mirrorFindUrl = fallbackFindUrl;
     const alEps = Array.isArray(st.alEpisodes) ? st.alEpisodes : [];
     const hasAl = alEps.length > 0;
     const kodikList = Array.isArray(st.kodikTranslations) ? st.kodikTranslations : [];
@@ -3177,7 +3158,7 @@ class MainActivity : Activity() {
         kind: 'kodik',
         label: lbl,
         embedUrl: normUrl,
-        fallbackEmbedUrl: tr.isFallbackFindPlayer ? mirrorFindUrl : rewriteKodikMirror(tr.embedUrl, nextMirror),
+        fallbackEmbedUrl: fallbackFindUrl || normUrl,
         episodesCount: Number(tr.episodesCount) || 0,
         isMovie: !!tr.isMovie,
         isFallback: !!tr.isFallbackFindPlayer
@@ -3392,6 +3373,9 @@ class MainActivity : Activity() {
 
   function buildKodikEmbedUrl(voiceObj, epNum, mirrorHost) {
     let base = rewriteKodikMirror(voiceObj.embedUrl || '', mirrorHost || activeKodikMirror);
+    if (base.toLowerCase().indexOf('kodik.ydns.eu') !== -1) {
+      return base;
+    }
     const qIdx = base.indexOf('?');
     if (qIdx >= 0) {
       const keptParts = base.slice(qIdx + 1).split('&').filter(p => p && p.indexOf('episode=') !== 0);
@@ -3408,17 +3392,14 @@ class MainActivity : Activity() {
     if (adGate(() => playKodik(voiceObj, forceReload))) return;
     stopHlsVideo();
     qualitySelect.style.display = 'none';
-    if (mirrorSelect) mirrorSelect.style.display = 'inline-block';
-    const startIdx = Math.max(0, KODIK_MIRRORS.indexOf(activeKodikMirror));
-    const mirrorOrder = KODIK_MIRRORS.slice(startIdx).concat(KODIK_MIRRORS.slice(0, startIdx));
-    let mirrorPos = 0;
-    const embedUrl = buildKodikEmbedUrl(voiceObj, currentEpisode, mirrorOrder[0]);
+    if (mirrorSelect) mirrorSelect.style.display = 'none';
+    const embedUrl = buildKodikEmbedUrl(voiceObj, currentEpisode, activeKodikMirror);
     try { window.LainyPlayer?.onBrowserUrl(embedUrl); } catch (_) {}
     if (!forceReload && activeKodikSrc === embedUrl && kodikFrame.style.display === 'block') return;
     activeKodikSrc = embedUrl;
     const seq = ++kodikLoadSeq;
     kodikFrame.style.display = 'block';
-    showStatus('Подключение к плееру Kodik (' + mirrorOrder[0] + ')...', false);
+    showStatus('Подключение к плееру Kodik (kodik.ydns.eu)...', false);
 
     kodikFrame.onload = () => {
       if (seq === kodikLoadSeq && activeKind === 'kodik') {
@@ -3427,20 +3408,7 @@ class MainActivity : Activity() {
     };
     kodikFrame.onerror = () => {
       if (seq !== kodikLoadSeq || activeKind !== 'kodik') return;
-      if (mirrorPos + 1 < mirrorOrder.length) {
-        mirrorPos++;
-        const nextHost = mirrorOrder[mirrorPos];
-        activeKodikMirror = nextHost;
-        if (mirrorSelect) mirrorSelect.value = nextHost;
-        try { localStorage.setItem('lainy_kodik_mirror', nextHost); } catch (_) {}
-        const mirrorUrl = buildKodikEmbedUrl(voiceObj, currentEpisode, nextHost);
-        activeKodikSrc = mirrorUrl;
-        try { window.LainyPlayer?.onBrowserUrl(mirrorUrl); } catch (_) {}
-        showStatus('Переключение на зеркало Kodik (' + nextHost + ')...', false);
-        kodikFrame.src = mirrorUrl;
-        return;
-      }
-      showStatus('Не удалось загрузить плеер Kodik. Попробуйте сменить зеркало в верхней панели или повторите позже.', true);
+      showStatus('Не удалось загрузить плеер Kodik. Нажмите «Повторить» или откройте в браузере.', true);
     };
     kodikFrame.src = embedUrl;
   }
