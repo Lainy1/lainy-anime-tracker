@@ -43,8 +43,8 @@ data class SearchReleasesResult(
 )
 
 object AnimeApi {
-    private const val USER_AGENT = "LainyAnimeTracker/1.8.1"
-    private const val SHIKIMORI_TIMEOUT_MS = 20_000
+    private const val USER_AGENT = "LainyAnimeTracker/1.9.0"
+    private const val SHIKIMORI_TIMEOUT_MS = 12_000
     private const val SEARCH_PROXY_URL = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp"
     private const val ANILIBRIA_V3_BASE_URL = "https://api.anilibria.tv"
     private const val ANILIBRIA_MEDIA_BASE_URL = "https://anilibria.tv"
@@ -53,7 +53,7 @@ object AnimeApi {
     const val KODIK_PRIMARY_HOST = "kodikplayer.com"
     val KODIK_MIRRORS = listOf("kodikplayer.com", "kodik.biz", "kodik.cc")
     const val SHIKIMORI_TIMEOUT_MSG =
-        "Не удалось подключиться к Shikimori (таймаут сети / ошибка DNS на shikimori.one и shikimori.me). Проверьте интернет или включите VPN/обход блокировок"
+        "Не удалось подключиться к Shikimori (таймаут сети / ошибка DNS на shikimori.io и резервном прокси). Проверьте интернет или включите VPN/обход блокировок"
     const val SHIKIMORI_RATE_LIMIT_MSG =
         "Shikimori вернул HTTP 429 Too Many Requests (превышен лимит запросов). Подождите пару секунд и повторите поиск"
     private val searchPool = Executors.newFixedThreadPool(4)
@@ -106,11 +106,36 @@ object AnimeApi {
         }
     }
 
+    private fun buildShikimoriProxyUrl(pathAndQuery: String): String {
+        val normalized = pathAndQuery.trim()
+        val qIdx = normalized.indexOf('?')
+        val rawPath = if (qIdx >= 0) normalized.substring(0, qIdx) else normalized
+        val rawQuery = if (qIdx >= 0) normalized.substring(qIdx + 1) else ""
+        val trimmedPath = rawPath.trimStart('/')
+        val cleanPath = (if (trimmedPath.startsWith("api/", ignoreCase = true)) {
+            trimmedPath.substring(4)
+        } else {
+            trimmedPath
+        }).trimStart('/')
+        return if (rawQuery.isNotEmpty()) {
+            "$SEARCH_PROXY_URL?route=api/shikimori-proxy&path=$cleanPath&$rawQuery"
+        } else {
+            "$SEARCH_PROXY_URL?route=api/shikimori-proxy&path=$cleanPath"
+        }
+    }
+
+    private fun shouldFallbackToShikimoriProxy(err: String): Boolean =
+        err.contains("HTTP 403") ||
+            err.contains("HTTP 429") ||
+            err.contains("HTTP 5") ||
+            isConnectionOrTimeoutError(err)
+
     /**
      * Единая функция HTTP-запросов к API Shikimori (поиск, детали, импорт, связи, календарь):
-     * - User-Agent: LainyAnimeTracker/1.7.13
-     * - Таймаут подключения и чтения: 20 секунд
-     * - Автоматический каскад зеркал: shikimori.one -> shikimori.me
+     * - Домен: https://shikimori.io
+     * - User-Agent: LainyAnimeTracker/1.9.0, Accept: application/json (без Origin и Referer)
+     * - Таймаут подключения и чтения: 12 секунд
+     * - Автоматический фолбэк на резервный прокси Яндекс Облака при 403, 429, 5xx или таймауте/сетевой ошибке
      */
     fun getShikimoriJson(pathAndQuery: String): ApiResult<Pair<String, String>> {
         val normalizedPath = if (pathAndQuery.startsWith("/")) pathAndQuery else "/$pathAndQuery"
@@ -120,25 +145,28 @@ object AnimeApi {
             return ApiResult.Ok(primaryRes.value to SHIKIMORI_BASE_URL)
         }
         val firstErr = (primaryRes as ApiResult.Err).message
-        if (firstErr.contains("HTTP 404") || firstErr.contains("HTTP 403") || firstErr.contains("HTTP 422")) {
+        if (!shouldFallbackToShikimoriProxy(firstErr)) {
             return primaryRes
         }
-        val fallbackUrl = "$SHIKIMORI_FALLBACK_URL$normalizedPath"
-        val fallbackRes = getJsonText(fallbackUrl, require200 = true, timeoutMs = SHIKIMORI_TIMEOUT_MS)
-        if (fallbackRes is ApiResult.Ok) {
-            return ApiResult.Ok(fallbackRes.value to SHIKIMORI_FALLBACK_URL)
+        val proxyUrl = buildShikimoriProxyUrl(normalizedPath)
+        val proxyRes = getJsonText(proxyUrl, require200 = true, timeoutMs = SHIKIMORI_TIMEOUT_MS)
+        if (proxyRes is ApiResult.Ok) {
+            return ApiResult.Ok(proxyRes.value to SHIKIMORI_BASE_URL)
         }
-        val secondErr = (fallbackRes as ApiResult.Err).message
+        val secondErr = (proxyRes as ApiResult.Err).message
         return when {
-            firstErr.contains("HTTP 429") || secondErr.contains("HTTP 429") ->
+            secondErr.contains("HTTP 429") ||
+                (firstErr.contains("HTTP 429") && !secondErr.startsWith("HTTP ")) ->
                 ApiResult.Err(SHIKIMORI_RATE_LIMIT_MSG)
             isConnectionOrTimeoutError(firstErr) &&
                 (isConnectionOrTimeoutError(secondErr) || !secondErr.startsWith("HTTP ")) ->
                 ApiResult.Err(SHIKIMORI_TIMEOUT_MSG)
+            secondErr.startsWith("HTTP ") ->
+                ApiResult.Err("Ошибка Shikimori: $secondErr")
             firstErr.startsWith("HTTP ") ->
                 ApiResult.Err("Ошибка Shikimori: $firstErr")
             else ->
-                ApiResult.Err("Ошибка Shikimori: $secondErr")
+                ApiResult.Err(SHIKIMORI_TIMEOUT_MSG)
         }
     }
 
@@ -312,24 +340,14 @@ object AnimeApi {
     }
 
     private fun searchShikimori(encodedQuery: String): ApiResult<List<AnimeRelease>> {
-        val directRes = getShikimoriJson("/api/animes?search=$encodedQuery&limit=20")
-        if (directRes is ApiResult.Ok) {
-            val (body, activeBase) = directRes.value
-            return parseShikimoriSearchJson(body, activeBase)
-        }
-        val directErr = (directRes as ApiResult.Err).message
-        val shouldProxy = directErr == SHIKIMORI_TIMEOUT_MSG ||
-            isConnectionOrTimeoutError(directErr) ||
-            directErr.contains("HTTP 5")
-        if (shouldProxy) {
-            val proxyUrl = "$SEARCH_PROXY_URL?route=api/search-proxy&source=shikimori&q=$encodedQuery"
-            val proxyRes = getJsonText(proxyUrl)
-            if (proxyRes is ApiResult.Ok) {
-                val parsed = parseShikimoriSearchJson(proxyRes.value, SHIKIMORI_BASE_URL)
-                if (parsed is ApiResult.Ok) return parsed
+        val res = getShikimoriJson("/api/animes?search=$encodedQuery&limit=20")
+        return when (res) {
+            is ApiResult.Ok -> {
+                val (body, activeBase) = res.value
+                parseShikimoriSearchJson(body, activeBase)
             }
+            is ApiResult.Err -> res
         }
-        return directRes
     }
 
     fun mergeAndRankResults(
@@ -1114,7 +1132,7 @@ object AnimeApi {
                 connectTimeout = 5000
                 readTimeout = 6000
                 setRequestProperty("User-Agent", KODIK_BROWSER_UA)
-                setRequestProperty("Referer", "https://shikimori.one/")
+                setRequestProperty("Referer", "https://shikimori.io/")
                 setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 setRequestProperty("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
             }
@@ -1282,14 +1300,19 @@ object AnimeApi {
         }
 
         val lower = trimmed.lowercase()
-        for (host in listOf("shikimori.one/animes/", "shikimori.me/animes/", "shikimori.io/animes/")) {
-            val pos = lower.indexOf(host)
-            if (pos >= 0) {
-                val after = trimmed.substring(pos + host.length)
-                val withoutPrefix = after.dropWhile { it !in '0'..'9' }
-                val digits = withoutPrefix.takeWhile { it in '0'..'9' }
-                val id = digits.toLongOrNull()
-                if (id != null && id > 0L) return DirectLookup.ShikimoriId(id)
+        val shPos = lower.indexOf("shikimori.")
+        if (shPos >= 0) {
+            val afterHost = lower.substring(shPos + "shikimori.".length)
+            val animesPos = afterHost.indexOf("/animes/")
+            if (animesPos > 0) {
+                val tld = afterHost.substring(0, animesPos)
+                if (tld.all { it.isLetterOrDigit() }) {
+                    val after = trimmed.substring(shPos + "shikimori.".length + animesPos + "/animes/".length)
+                    val withoutPrefix = after.dropWhile { it !in '0'..'9' }
+                    val digits = withoutPrefix.takeWhile { it in '0'..'9' }
+                    val id = digits.toLongOrNull()
+                    if (id != null && id > 0L) return DirectLookup.ShikimoriId(id)
+                }
             }
         }
 

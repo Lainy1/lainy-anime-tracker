@@ -7,19 +7,19 @@
     <img src="https://img.shields.io/badge/Windows-Rust%20%2F%20eframe-38BDF8?style=for-the-badge&logo=windows" alt="Windows" />
     <img src="https://img.shields.io/badge/Android-Kotlin-A855F7?style=for-the-badge&logo=android" alt="Android" />
     <img src="https://img.shields.io/badge/Sync-Firebase%20Firestore-EC4899?style=for-the-badge&logo=firebase" alt="Firebase" />
-    <img src="https://img.shields.io/badge/Release-v1.8.1-38BDF8?style=for-the-badge" alt="Version v1.8.1" />
+    <img src="https://img.shields.io/badge/Release-v1.9.0-38BDF8?style=for-the-badge" alt="Version v1.9.0" />
   </p>
 
   <p>
     <a href="https://lainy1.github.io/lainy-anime-tracker/"><strong>🌐 Скачать с сайта (GitHub Pages)</strong></a> •
-    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v1.8.1"><strong>📦 Релиз v1.8.1</strong></a> •
+    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v1.9.0"><strong>📦 Релиз v1.9.0</strong></a> •
     <a href="https://lainy1.github.io/lainy-anime-tracker/miniapp/"><strong>✨ Telegram Mini App (Premium)</strong></a>
   </p>
 </div>
 
 ---
 
-## ✦ Возможности (v1.8.1)
+## ✦ Возможности (v1.9.0)
 
 - **Система друзей и статус «Что смотрит друг» (Windows и Android):** поиск друзей по нику или Email, заявки в друзья, индикатор активности, отображение текущего аниме и серии друга в реальном времени и просмотр вкладки «Смотрю» друга с быстрым добавлением в «В планах».
 
@@ -28,9 +28,18 @@
 - **Приоритетный плеер Kodik + AniLiberty (1080p HLS):** все озвучки и субтитры **Kodik** загружаются первыми по `shikimori_id` с рабочими зеркалами (`kodikplayer.com`, `kodik.biz`, `kodik.cc`), автопереписыванием старых ссылок `kodik.info` / `kodik.online` и встроенным переключателем **«Зеркало»** в панели плеера; **AniLiberty (1080p HLS)** включается вручную или если у тайтла отсутствует `shikimori_id`. Поддерживаются запоминание озвучки, **Skip OP/ED**, автопереход серий, горячие клавиши (`Space`, `←`/`→`, `F`, `Esc`, `M`, `N`), **«Поверх всех окон»** (Windows) / **Picture-in-Picture** (Android) и официальные трейлеры.
 - **Отметка серий из других источников:** быстрая отметка просмотренных эпизодов в карточке аниме, если вы смотрели серии на ТВ или другом сайте, с мгновенной синхронизацией статуса.
 - **Обновлённый календарь онгоингов (`📅 Календарь`):** расписание выхода серий по дням недели (Пн–Вс) с исправленными обложками, ровной сеткой карточек, закреплением ваших тайтлов из «Смотрю» и уведомлениями о новых эпизодах.
-- **Умное восстановление обложек и офлайн-кэш:** параллельная загрузка постеров, проверка HTTP 200 / `image/*`, каскадный фолбэк (`shikimori.one` → `shikimori.me` → `preview`/`x96` → постер AniLiberty → градиентная заглушка) и автоочистка битого кэша `covers_cache/`.
-- **Импорт со Shikimori, хронология франшиз и JSON-бэкап:** импорт списка со Shikimori по нику с фолбэком `shikimori.one` → `shikimori.me`, нечёткое сравнение названий, ручная привязка по ссылке, лента связанных релизов (приквелы, сиквелы, фильмы, OVA), сортировка, фильтры по жанрам, «Случайный тайтл» и экспорт/импорт `.json` / `.txt`.
+- **Умное восстановление обложек и офлайн-кэш:** параллельная загрузка постеров с `https://shikimori.io`, проверка HTTP 200 / `image/*`, каскадный фолбэк (`original` → `preview`/`x96` → постер AniLiberty → градиентная заглушка) и автоочистка битого кэша `covers_cache/`.
+- **Импорт со Shikimori, хронология франшиз и JSON-бэкап:** импорт списка со `https://shikimori.io` по нику с резервным прокси Яндекс Облака (`?route=api/shikimori-proxy`), нечёткое сравнение названий, ручная привязка по ссылке, лента связанных релизов (приквелы, сиквелы, фильмы, OVA), сортировка, фильтры по жанрам, «Случайный тайтл» и экспорт/импорт `.json` / `.txt`.
 - **Автосинхронизация в реальном времени (ПК ↔ Android):** фоновый двусторонний обмен с Cloud Firestore каждые 5 минут и при локальных правках.
+
+---
+
+## 🆕 Что нового в v1.9.0
+
+- **Исправление ошибки `403 Forbidden` при работе со Shikimori (Windows и Android):** все ссылки, API-эндпоинты и относительные пути постеров (`/system/animes/...`) переведены на актуальный домен `https://shikimori.io`.
+- **Чистые заголовки и таймаут 12 секунд:** во всех запросах к API Shikimori принудительно передаются `User-Agent: LainyAnimeTracker/1.9.0` и `Accept: application/json`, удалены `Origin` и `Referer` для обхода WAF/CSRF-блокировок, таймаут установлен на `12 секунд`.
+- **Автоматический резервный прокси (`?route=api/shikimori-proxy`):** при получении `403`, `429`, `5xx` или сетевого таймаута клиенты на Windows и Android автоматически повторяют запрос через прокси Яндекс Облака.
+- **Обновлены сборки Windows (`.exe`) и Android (`.apk`):** актуальная версия `v1.9.0`.
 
 ---
 

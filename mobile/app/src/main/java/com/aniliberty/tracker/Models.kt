@@ -4,10 +4,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 const val BASE_URL = "https://aniliberty.top"
-const val SHIKIMORI_BASE_URL = "https://shikimori.one"
-const val SHIKIMORI_FALLBACK_URL = "https://shikimori.me"
+const val SHIKIMORI_BASE_URL = "https://shikimori.io"
 
-const val APP_USER_AGENT = "LainyAnimeTracker/1.8.1"
+const val APP_USER_AGENT = "LainyAnimeTracker/1.9.0"
 const val PAYMENT_API_URL = "https://lainy-pay.example.workers.dev"
 const val PAYMENT_RETURN_URL = "https://lainy1.github.io/lainy-anime-tracker/paid.html"
 const val PLAYER_VAST_TAG_URL = "https://lainy1.github.io/lainy-anime-tracker/vast.xml"
@@ -301,8 +300,21 @@ fun normalizeShikimoriUrlWithBase(path: String, base: String = SHIKIMORI_BASE_UR
     val trimmed = path.trim()
     val baseClean = base.trimEnd('/')
     return when {
-        trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
-        trimmed.startsWith("//") -> "https:$trimmed"
+        trimmed.startsWith("http://") || trimmed.startsWith("https://") -> {
+            val lower = trimmed.lowercase()
+            val schemeEnd = lower.indexOf("://")
+            if (schemeEnd >= 0) {
+                val afterScheme = lower.substring(schemeEnd + 3)
+                val hostEnd = afterScheme.indexOf('/').let { if (it >= 0) it else afterScheme.length }
+                val host = afterScheme.substring(0, hostEnd)
+                if (host.startsWith("shikimori.") && host != "shikimori.io") {
+                    val rest = trimmed.substring(schemeEnd + 3 + hostEnd)
+                    return "$SHIKIMORI_BASE_URL$rest"
+                }
+            }
+            trimmed
+        }
+        trimmed.startsWith("//") -> normalizeShikimoriUrlWithBase("https:$trimmed", base)
         trimmed.startsWith("/") -> "$baseClean$trimmed"
         else -> "$baseClean/$trimmed"
     }

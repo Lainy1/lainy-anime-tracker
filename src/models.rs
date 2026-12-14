@@ -1,8 +1,7 @@
 ﻿use serde::{Deserialize, Deserializer, Serialize};
 
 pub const BASE_URL: &str = "https://aniliberty.top";
-pub const SHIKIMORI_BASE_URL: &str = "https://shikimori.one";
-pub const SHIKIMORI_FALLBACK_URL: &str = "https://shikimori.me";
+pub const SHIKIMORI_BASE_URL: &str = "https://shikimori.io";
 
 pub const STATUS_WATCHING: &str = "watching";
 pub const STATUS_PLANNED: &str = "planned";
@@ -525,9 +524,19 @@ pub fn is_missing_poster_url(url: &str) -> bool {
 pub fn normalize_shikimori_url_with_base(path: &str, base: &str) -> String {
     let trimmed = path.trim();
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let lower = trimmed.to_lowercase();
+        if let Some(scheme_end) = lower.find("://") {
+            let after_scheme = &lower[scheme_end + 3..];
+            let host_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+            let host = &after_scheme[..host_end];
+            if host.starts_with("shikimori.") && host != "shikimori.io" {
+                let rest = &trimmed[scheme_end + 3 + host_end..];
+                return format!("{SHIKIMORI_BASE_URL}{rest}");
+            }
+        }
         trimmed.to_string()
     } else if trimmed.starts_with("//") {
-        format!("https:{trimmed}")
+        normalize_shikimori_url_with_base(&format!("https:{trimmed}"), base)
     } else {
         let base_clean = base.trim_end_matches('/');
         if trimmed.starts_with('/') {
