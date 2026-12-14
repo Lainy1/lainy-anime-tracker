@@ -12,8 +12,154 @@ use crate::models::{
 
 const WATCHED_CACHE_JSON: &str = "watched_cache.json";
 const SYNC_META_JSON: &str = "sync_meta.json";
+const DEVICE_CONFIG_JSON: &str = "device_config.json";
+const SHIKIMORI_OAUTH_JSON: &str = "shikimori_oauth.json";
 const LEGACY_TXT: &str = "watched_anime.txt";
 const LEGACY_META_JSON: &str = "watched_anime_meta.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShikimoriOAuthTokens {
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default)]
+    pub redirect_uri: String,
+    #[serde(default)]
+    pub shikimori_access_token: String,
+    #[serde(default)]
+    pub shikimori_refresh_token: String,
+    #[serde(default)]
+    pub expires_at_unix: u64,
+    #[serde(default)]
+    pub user_id: u64,
+    #[serde(default)]
+    pub nickname: String,
+}
+
+impl ShikimoriOAuthTokens {
+    pub fn is_connected(&self) -> bool {
+        !self.shikimori_access_token.trim().is_empty()
+            && !self.shikimori_refresh_token.trim().is_empty()
+            && self.user_id > 0
+    }
+
+    pub fn effective_redirect_uri(&self) -> &str {
+        let s = self.redirect_uri.trim();
+        if s.is_empty() {
+            "urn:ietf:wg:oauth:2.0:oob"
+        } else {
+            s
+        }
+    }
+}
+
+fn shikimori_oauth_path() -> PathBuf {
+    data_dir().join(SHIKIMORI_OAUTH_JSON)
+}
+
+pub fn load_shikimori_oauth() -> ShikimoriOAuthTokens {
+    fs::read_to_string(shikimori_oauth_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ShikimoriOAuthTokens>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_shikimori_oauth(tokens: &ShikimoriOAuthTokens) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(tokens)
+        .map_err(|e| format!("Ошибка сериализации Shikimori OAuth: {e}"))?;
+    fs::write(shikimori_oauth_path(), json.as_bytes())
+        .map_err(|e| format!("Не удалось сохранить токены Shikimori: {e}"))
+}
+
+pub fn clear_shikimori_oauth() {
+    let mut cfg = load_shikimori_oauth();
+    cfg.shikimori_access_token.clear();
+    cfg.shikimori_refresh_token.clear();
+    cfg.expires_at_unix = 0;
+    cfg.user_id = 0;
+    cfg.nickname.clear();
+    let _ = save_shikimori_oauth(&cfg);
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct DeviceConfig {
+    #[serde(default)]
+    device_id: String,
+}
+
+fn device_config_path() -> PathBuf {
+    data_dir().join(DEVICE_CONFIG_JSON)
+}
+
+fn generate_uuid_v4() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u128(nanos);
+    h1.write_u64(pid);
+    let hi = h1.finish();
+
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(hi.rotate_left(17));
+    h2.write_u128(nanos.wrapping_mul(6364136223846793005));
+    let lo = h2.finish();
+
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&hi.to_be_bytes());
+    bytes[8..].copy_from_slice(&lo.to_be_bytes());
+
+    // Set UUID v4 version and RFC 4122 variant bits
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+pub fn load_or_create_device_id() -> String {
+    if let Ok(raw) = fs::read_to_string(device_config_path()) {
+        if let Ok(cfg) = serde_json::from_str::<DeviceConfig>(&raw) {
+            let clean = cfg.device_id.trim();
+            if clean.len() >= 8 {
+                return clean.to_string();
+            }
+        }
+    }
+    let id = generate_uuid_v4();
+    let cfg = DeviceConfig {
+        device_id: id.clone(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+        let _ = fs::write(device_config_path(), json.as_bytes());
+    }
+    id
+}
+
+pub fn device_name() -> String {
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default();
+    let host = host.trim();
+    if host.is_empty() {
+        "Windows PC".to_string()
+    } else {
+        format!("Windows PC ({host})")
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyncMeta {
@@ -503,11 +649,40 @@ fn merge_watched_entry(target: &mut WatchedEntry, dup: WatchedEntry) {
     if target.status == STATUS_WATCHED && dup.status != STATUS_WATCHED {
         target.status = dup.status;
     }
-    if dup.current_episode > target.current_episode {
+    let target_pos = target.effective_position_sec();
+    let dup_pos = if dup.last_position_sec > 0 {
+        dup.last_position_sec
+    } else {
+        dup.timestamp_sec
+    };
+    if dup.last_watched_at > target.last_watched_at {
+        target.last_watched_at = dup.last_watched_at;
+        if dup.current_episode > 0 {
+            target.current_episode = dup.current_episode;
+            target.timestamp_sec = dup_pos;
+            target.last_position_sec = dup_pos;
+            if dup.duration_sec > 0 {
+                target.duration_sec = dup.duration_sec;
+            }
+        }
+    } else if dup.current_episode > target.current_episode {
         target.current_episode = dup.current_episode;
-        target.timestamp_sec = dup.timestamp_sec;
-    } else if dup.current_episode == target.current_episode && dup.timestamp_sec > target.timestamp_sec {
-        target.timestamp_sec = dup.timestamp_sec;
+        target.timestamp_sec = dup_pos;
+        target.last_position_sec = dup_pos;
+        if dup.duration_sec > 0 {
+            target.duration_sec = dup.duration_sec;
+        }
+    } else if dup.current_episode == target.current_episode && dup_pos > target_pos {
+        target.timestamp_sec = dup_pos;
+        target.last_position_sec = dup_pos;
+        if dup.duration_sec > 0 {
+            target.duration_sec = dup.duration_sec;
+        }
+    } else if target.duration_sec == 0 && dup.duration_sec > 0 {
+        target.duration_sec = dup.duration_sec;
+    }
+    if target.last_position_sec == 0 && target.timestamp_sec > 0 {
+        target.last_position_sec = target.timestamp_sec;
     }
     if target.rating.is_none() && dup.rating.is_some() {
         target.rating = dup.rating;

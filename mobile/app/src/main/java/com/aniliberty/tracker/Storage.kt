@@ -1,6 +1,7 @@
 package com.aniliberty.tracker
 
 import android.content.Context
+import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -8,12 +9,96 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.UUID
+
+data class ShikimoriOAuthTokens(
+    val clientId: String = "",
+    val clientSecret: String = "",
+    val redirectUri: String = "urn:ietf:wg:oauth:2.0:oob",
+    val accessToken: String = "",
+    val refreshToken: String = "",
+    val expiresAtUnix: Long = 0L,
+    val userId: Long = 0L,
+    val nickname: String = ""
+) {
+    fun isConnected(): Boolean =
+        accessToken.isNotBlank() && refreshToken.isNotBlank() && userId > 0L
+
+    fun effectiveRedirectUri(): String =
+        redirectUri.trim().ifEmpty { "urn:ietf:wg:oauth:2.0:oob" }
+}
 
 object Storage {
     private const val WATCHED_CACHE_FILE = "watched_cache.json"
     private const val SYNC_PREFS = "aniliberty_sync"
+    private const val DEVICE_PREFS = "aniliberty_device"
+    private const val SHIKIMORI_OAUTH_PREFS = "aniliberty_shikimori_oauth"
+    private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_LOCAL_UPDATED_AT = "local_updated_at"
     private const val KEY_LAST_SYNCED_AT = "last_synced_at"
+
+    fun loadShikimoriOAuth(context: Context): ShikimoriOAuthTokens {
+        val prefs = context.getSharedPreferences(SHIKIMORI_OAUTH_PREFS, Context.MODE_PRIVATE)
+        return ShikimoriOAuthTokens(
+            clientId = prefs.getString("client_id", "") ?: "",
+            clientSecret = prefs.getString("client_secret", "") ?: "",
+            redirectUri = prefs.getString("redirect_uri", "urn:ietf:wg:oauth:2.0:oob") ?: "urn:ietf:wg:oauth:2.0:oob",
+            accessToken = prefs.getString("shikimori_access_token", "") ?: "",
+            refreshToken = prefs.getString("shikimori_refresh_token", "") ?: "",
+            expiresAtUnix = prefs.getLong("expires_at_unix", 0L),
+            userId = prefs.getLong("user_id", 0L),
+            nickname = prefs.getString("nickname", "") ?: ""
+        )
+    }
+
+    fun saveShikimoriOAuth(context: Context, tokens: ShikimoriOAuthTokens) {
+        context.getSharedPreferences(SHIKIMORI_OAUTH_PREFS, Context.MODE_PRIVATE).edit()
+            .putString("client_id", tokens.clientId.trim())
+            .putString("client_secret", tokens.clientSecret.trim())
+            .putString("redirect_uri", tokens.effectiveRedirectUri())
+            .putString("shikimori_access_token", tokens.accessToken.trim())
+            .putString("shikimori_refresh_token", tokens.refreshToken.trim())
+            .putLong("expires_at_unix", tokens.expiresAtUnix)
+            .putLong("user_id", tokens.userId)
+            .putString("nickname", tokens.nickname.trim())
+            .apply()
+    }
+
+    fun clearShikimoriOAuth(context: Context) {
+        val existing = loadShikimoriOAuth(context)
+        saveShikimoriOAuth(
+            context,
+            existing.copy(
+                accessToken = "",
+                refreshToken = "",
+                expiresAtUnix = 0L,
+                userId = 0L,
+                nickname = ""
+            )
+        )
+    }
+
+    fun getOrCreateDeviceId(context: Context): String {
+        val prefs = context.getSharedPreferences(DEVICE_PREFS, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_DEVICE_ID, null)?.trim()
+        if (!existing.isNullOrEmpty() && existing.length >= 8) {
+            return existing
+        }
+        val created = UUID.randomUUID().toString()
+        prefs.edit().putString(KEY_DEVICE_ID, created).apply()
+        return created
+    }
+
+    fun getDeviceName(): String {
+        val manufacturer = (Build.MANUFACTURER ?: "").trim()
+        val model = (Build.MODEL ?: "").trim()
+        val label = when {
+            manufacturer.isEmpty() && model.isEmpty() -> "Android"
+            model.lowercase().startsWith(manufacturer.lowercase()) -> "Android ($model)"
+            else -> "Android ($manufacturer $model)"
+        }
+        return label.replace(Regex("\\s+"), " ").trim()
+    }
 
     private fun cacheFile(context: Context): File = File(context.filesDir, WATCHED_CACHE_FILE)
 
@@ -76,11 +161,19 @@ object Storage {
         val nextThumb = target.thumbUrl?.takeIf { it.isNotBlank() } ?: dup.thumbUrl?.takeIf { it.isNotBlank() }
         val nextGenres = if (target.genres.isNotEmpty()) target.genres else dup.genres
         val nextStatus = if (target.status == STATUS_WATCHED && dup.status != STATUS_WATCHED) dup.status else target.status
-        val (nextEp, nextSec) = when {
-            dup.currentEpisode > target.currentEpisode -> dup.currentEpisode to dup.timestampSec
-            dup.currentEpisode == target.currentEpisode && dup.timestampSec > target.timestampSec -> target.currentEpisode to dup.timestampSec
-            else -> target.currentEpisode to target.timestampSec
+        val targetPos = target.effectivePositionSec()
+        val dupPos = dup.effectivePositionSec()
+        val (nextEp, nextSec, nextDur) = when {
+            dup.lastWatchedAt > target.lastWatchedAt && dup.currentEpisode > 0 ->
+                Triple(dup.currentEpisode, dupPos, if (dup.durationSec > 0) dup.durationSec else target.durationSec)
+            dup.currentEpisode > target.currentEpisode ->
+                Triple(dup.currentEpisode, dupPos, if (dup.durationSec > 0) dup.durationSec else target.durationSec)
+            dup.currentEpisode == target.currentEpisode && dupPos > targetPos ->
+                Triple(target.currentEpisode, dupPos, if (dup.durationSec > 0) dup.durationSec else target.durationSec)
+            else ->
+                Triple(target.currentEpisode, targetPos, if (target.durationSec > 0) target.durationSec else dup.durationSec)
         }
+        val nextLastWatchedAt = maxOf(target.lastWatchedAt, dup.lastWatchedAt)
         val nextRating = if (target.rating in 1..10) target.rating else dup.rating
         val nextNote = target.note.takeIf { it.isNotBlank() } ?: dup.note
         val nextDub = target.preferredDub.takeIf { it.isNotBlank() } ?: dup.preferredDub
@@ -100,6 +193,9 @@ object Storage {
             status = nextStatus,
             currentEpisode = nextEp,
             timestampSec = nextSec,
+            lastPositionSec = nextSec,
+            durationSec = nextDur,
+            lastWatchedAt = nextLastWatchedAt,
             rating = nextRating,
             note = nextNote,
             preferredDub = nextDub,

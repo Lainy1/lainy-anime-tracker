@@ -38,6 +38,16 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.yandex.mobile.ads.common.AdError
+import com.yandex.mobile.ads.common.AdRequestConfiguration
+import com.yandex.mobile.ads.common.AdRequestError
+import com.yandex.mobile.ads.common.ImpressionData
+import com.yandex.mobile.ads.common.MobileAds
+import com.yandex.mobile.ads.rewarded.Reward
+import com.yandex.mobile.ads.rewarded.RewardedAd
+import com.yandex.mobile.ads.rewarded.RewardedAdEventListener
+import com.yandex.mobile.ads.rewarded.RewardedAdLoadListener
+import com.yandex.mobile.ads.rewarded.RewardedAdLoader
 import org.json.JSONArray
 import org.json.JSONObject
 import android.window.OnBackInvokedCallback
@@ -67,8 +77,12 @@ class MainActivity : Activity() {
     private var watched: MutableList<WatchedEntry> = mutableListOf()
     private val openFolders = HashSet<String>()
     private var session: AuthSession? = null
-    // v1.8.1: Admin Telegram 2FA session token kept strictly in memory
+    // v1.8.1 / v2.0.0: Admin Telegram 2FA + Trusted Device (session_2fa_token kept strictly in memory)
     private var admin2faToken: String? = null
+    private var twoFaOverlay: View? = null
+    private lateinit var deviceId: String
+
+    private enum class UnifiedButtonStyle { PRIMARY, SECONDARY, DANGER }
 
     private enum class HomeTab { All, Watching, Planned, Watched, Dropped, Stats, Calendar }
     private enum class SortOrder(val label: String) {
@@ -81,6 +95,7 @@ class MainActivity : Activity() {
     private var activeSort = SortOrder.DateAddedDesc
     private var selectedGenre: String? = null
     private var lastRandomTitle: String? = null
+    private var rouletteShortOnly = false
 
     private var calendarLoading = false
     private var calendarFetched = false
@@ -127,6 +142,7 @@ class MainActivity : Activity() {
     private lateinit var sortBtn: TextView
     private lateinit var genreBtn: TextView
     private lateinit var randomBtn: TextView
+    private lateinit var rouletteFilterBtn: TextView
     private lateinit var emptyStateView: LinearLayout
     private lateinit var emptyTitleTv: TextView
     private lateinit var watchedListView: ListView
@@ -156,6 +172,22 @@ class MainActivity : Activity() {
     private lateinit var playerOpenBrowserBtn: TextView
     private var defaultPlayerHeightPx = 0
     private var isPlayerPlaying = false
+    private var lastPlayerEp = 0
+    private var lastPlayerPosSec = 0
+    private var lastPlayerDurSec = 0
+    private var rewardedAdLoader: RewardedAdLoader? = null
+    private var activeRewardedAd: RewardedAd? = null
+    private var adRequestToken: Long = 0L
+    private var adLoadTimeoutRunnable: Runnable? = null
+
+    // Compact "Continue Watching" card references (v2.0.0 Stage 3)
+    private lateinit var continueCard: LinearLayout
+    private lateinit var continuePosterIv: ImageView
+    private lateinit var continueTitleTv: TextView
+    private lateinit var continueMetaTv: TextView
+    private lateinit var continueProgTrack: FrameLayout
+    private lateinit var continueProgFill: View
+    private lateinit var continueBtn: TextView
     private var isInPipMode = false
 
     private var currentDetailToken = 0L
@@ -191,8 +223,8 @@ class MainActivity : Activity() {
         private const val REQ_EXPORT_JSON = 1003
         private const val REQ_IMPORT_JSON = 1004
         private const val REQ_PICK_AVATAR = 1005
-        private const val APP_VERSION = "v1.9.0"
-        private const val APP_VERSION_NUM = "1.9.0"
+        private const val APP_VERSION = "v2.0.0"
+        private const val APP_VERSION_NUM = "2.0.0"
         private const val GITHUB_OWNER = "Lainy1"
         private const val GITHUB_REPO = "lainy-anime-tracker"
         private const val PLAYER_VAST_TAG_URL = "https://lainy1.github.io/lainy-anime-tracker/vast.xml"
@@ -208,6 +240,12 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        try {
+            MobileAds.initialize(this) {}
+        } catch (_: Exception) {
+        }
+
+        deviceId = Storage.getOrCreateDeviceId(this)
         watched = Storage.loadWatched(this)
         val loadedSession = FirebaseClient.loadSession(this)
         val needStartup2FA = loadedSession != null && FirebaseClient.isAdminEmail(loadedSession.email)
@@ -222,12 +260,10 @@ class MainActivity : Activity() {
 
         if (needStartup2FA && loadedSession != null) {
             homeView.visibility = View.INVISIBLE
-            showAdmin2FADialog(
+            checkTrustedDeviceOrShow2FA(
                 uid = loadedSession.userId,
                 email = loadedSession.email,
-                action = "login",
-                isLoginGate = true,
-                onVerified = {
+                onVerified = { trustedAuto ->
                     session = loadedSession
                     homeView.visibility = View.VISIBLE
                     updateCloudHeader()
@@ -235,7 +271,9 @@ class MainActivity : Activity() {
                     profileScreen.refresh(manual = false)
                     friendsScreen.refreshSilentBackground()
                     pushPublicStatusAsync(null)
-                    showToast("2FA подтверждена. Добро пожаловать!")
+                    if (!trustedAuto) {
+                        showToast("2FA подтверждена. Добро пожаловать!")
+                    }
                 },
                 onCancelled = {
                     FirebaseClient.clearSession(this)
@@ -341,6 +379,7 @@ class MainActivity : Activity() {
 
     private fun handleBackPress() {
         when {
+            twoFaOverlay != null -> return
             customVideoView != null -> hideCustomVideoView()
             ::friendsScreen.isInitialized && friendsScreen.isShown -> friendsScreen.close()
             ::profileScreen.isInitialized && profileScreen.isShown -> profileScreen.close()
@@ -576,6 +615,78 @@ class MainActivity : Activity() {
         }
         homeView.addView(cloudStatusText)
 
+        // Compact "Continue Watching" card right under the header
+        continueCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.parseColor("#121829"), 12, Color.parseColor("#00C3E1"))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        val cwTopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        continuePosterIv = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = roundedBg(Color.parseColor("#1C243A"), 6)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(62)).apply { marginEnd = dp(10) }
+        }
+        val cwInfoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        continueMetaTv = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.parseColor("#22D3EE"))
+            setTypeface(null, Typeface.BOLD)
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        continueTitleTv = TextView(this).apply {
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F0F6FF"))
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        continueProgTrack = FrameLayout(this).apply {
+            background = roundedBg(Color.parseColor("#1E293B"), 4)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(4)
+            ).apply { topMargin = dp(5) }
+        }
+        continueProgFill = View(this).apply {
+            background = roundedBg(Color.parseColor("#00E5FF"), 4)
+            layoutParams = FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        continueProgTrack.addView(continueProgFill)
+        cwInfoCol.addView(continueMetaTv)
+        cwInfoCol.addView(continueTitleTv)
+        cwInfoCol.addView(continueProgTrack)
+        cwTopRow.addView(continuePosterIv)
+        cwTopRow.addView(cwInfoCol)
+        continueCard.addView(cwTopRow)
+
+        continueBtn = TextView(this).apply {
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0B0F19"))
+            gravity = Gravity.CENTER
+            background = roundedBg(Color.parseColor("#00E5FF"), 8)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        continueCard.addView(continueBtn)
+        homeView.addView(continueCard)
+
         // Search Bar (pill-shaped desktop style)
         val searchBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -697,6 +808,12 @@ class MainActivity : Activity() {
         genreBtn = makeChipButton("Жанр: Все жанры ▾", "#161B2A", "#DCE6FA") {
             showGenreDialog()
         }
+        rouletteFilterBtn = makeChipButton("Фильтр: Все", "#161B2A", "#DCE6FA") {
+            rouletteShortOnly = !rouletteShortOnly
+            refreshWatchedUi()
+        }.apply {
+            visibility = View.GONE
+        }
         randomBtn = makeChipButton("🎲 Случайный тайтл", "#2C1642", "#F5CDFF") {
             pickRandomPlanned()
         }.apply {
@@ -705,6 +822,7 @@ class MainActivity : Activity() {
         }
         filterRow.addView(sortBtn, marginEndParams(dp(6)))
         filterRow.addView(genreBtn, marginEndParams(dp(6)))
+        filterRow.addView(rouletteFilterBtn, marginEndParams(dp(6)))
         filterRow.addView(randomBtn)
         filterBar.addView(filterRow)
         homeView.addView(filterBar)
@@ -808,6 +926,7 @@ class MainActivity : Activity() {
                 userProfile = pr
                 ProfileStore.save(this, pr)
                 updateCloudHeader()
+                refreshWatchedUi()
                 if (wasPrem != pr.isActive() && currentDetail != null) {
                     pushSourcesToWebView()
                 }
@@ -818,6 +937,9 @@ class MainActivity : Activity() {
             onAccount = {
                 profileScreen.close()
                 showAuthDialog()
+            },
+            onLogout = {
+                performLogout()
             },
             pickAvatar = {
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -853,6 +975,16 @@ class MainActivity : Activity() {
             setSession = { s ->
                 session = s
                 FirebaseClient.saveSession(this, s)
+            },
+            getMyWatched = { watched.toList() },
+            onOpenAnime = { rel, epOpt ->
+                friendsScreen.close()
+                openDetail(rel)
+                if (epOpt != null && epOpt > 0) {
+                    pendingResumeEpisode = epOpt
+                    pendingResumeSec = 0
+                    pushSourcesToWebView()
+                }
             },
             onAddPlanned = { item -> addFriendAnimeToPlanned(item) },
             onPendingCountChanged = { cnt ->
@@ -965,9 +1097,12 @@ class MainActivity : Activity() {
     private fun pushPublicStatusAsync(explicitCurrent: CurrentWatchingInfo?) {
         val s = session ?: return
         val pr = userProfile
+        // Stealth mode: do not update public current_watching on player open / episode switch
+        if (pr.hideWatchingStatus && explicitCurrent != null) return
         val snap = watched.toList()
+        val effectiveCurrent = if (pr.hideWatchingStatus) null else explicitCurrent
         bgPool.execute {
-            val res = FirebaseClient.pushPublicStatus(s, pr, snap, explicitCurrent)
+            val res = FirebaseClient.pushPublicStatus(s, pr, snap, effectiveCurrent)
             if (res is ApiResult.Ok) {
                 mainHandler.post {
                     session = res.value
@@ -1256,16 +1391,22 @@ class MainActivity : Activity() {
 
     private inner class PlayerJsBridge {
         @JavascriptInterface
-        fun onProgress(episode: Int, sec: Int) {
+        fun onProgress(episode: Int, sec: Int, duration: Int, immediate: Boolean) {
             mainHandler.post {
-                handlePlayerProgress(episode, sec, ended = false)
+                lastPlayerEp = episode
+                lastPlayerPosSec = sec.coerceAtLeast(0)
+                if (duration > 0) lastPlayerDurSec = duration
+                handlePlayerProgress(episode, sec, duration, ended = false, immediatePush = immediate)
             }
         }
 
         @JavascriptInterface
-        fun onEnded(episode: Int, sec: Int) {
+        fun onEnded(episode: Int, sec: Int, duration: Int) {
             mainHandler.post {
-                handlePlayerProgress(episode, sec, ended = true)
+                lastPlayerEp = episode
+                lastPlayerPosSec = 0
+                if (duration > 0) lastPlayerDurSec = duration
+                handlePlayerProgress(episode, sec, duration, ended = true, immediatePush = true)
             }
         }
 
@@ -1273,7 +1414,10 @@ class MainActivity : Activity() {
         fun onEpisodeChange(episode: Int, voice: String?) {
             mainHandler.post {
                 if (episode > 0) {
-                    handlePlayerProgress(episode, 0, ended = false)
+                    lastPlayerEp = episode
+                    lastPlayerPosSec = 0
+                    lastPlayerDurSec = 0
+                    handlePlayerProgress(episode, 0, 0, ended = false, immediatePush = false)
                 }
             }
         }
@@ -1289,7 +1433,7 @@ class MainActivity : Activity() {
                     savePreferredDub(voice)
                 }
                 if (episode > 0) {
-                    handlePlayerProgress(episode, sec.coerceAtLeast(0), ended = false)
+                    handlePlayerProgress(episode, sec.coerceAtLeast(0), lastPlayerDurSec, ended = false, immediatePush = false)
                 }
             }
         }
@@ -1329,6 +1473,122 @@ class MainActivity : Activity() {
                 openProfileOrAuth()
             }
         }
+
+        @JavascriptInterface
+        fun requestEpisodeAd(episode: Int) {
+            mainHandler.post {
+                startYandexEpisodeAd(episode)
+            }
+        }
+    }
+
+    private fun cancelPendingEpisodeAd() {
+        adRequestToken++
+        adLoadTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        adLoadTimeoutRunnable = null
+        try {
+            rewardedAdLoader?.setAdLoadListener(null)
+        } catch (_: Exception) {
+        }
+        try {
+            activeRewardedAd?.setAdEventListener(null)
+        } catch (_: Exception) {
+        }
+        activeRewardedAd = null
+    }
+
+    private fun notifyWebViewAdComplete() {
+        if (::detailWebView.isInitialized) {
+            detailWebView.evaluateJavascript("window.__lainyAdComplete && window.__lainyAdComplete();", null)
+        }
+    }
+
+    private fun notifyWebViewAdFallback(seconds: Int = 5) {
+        if (::detailWebView.isInitialized) {
+            detailWebView.evaluateJavascript(
+                "window.__lainyAdFallbackTimer && window.__lainyAdFallbackTimer($seconds);",
+                null
+            )
+        }
+    }
+
+    private fun startYandexEpisodeAd(@Suppress("UNUSED_PARAMETER") episode: Int) {
+        if (userProfile.isActive()) {
+            notifyWebViewAdComplete()
+            return
+        }
+        cancelPendingEpisodeAd()
+        val token = adRequestToken
+
+        val timeoutTask = Runnable {
+            if (token != adRequestToken) return@Runnable
+            adLoadTimeoutRunnable = null
+            try {
+                rewardedAdLoader?.setAdLoadListener(null)
+            } catch (_: Exception) {
+            }
+            notifyWebViewAdFallback(5)
+        }
+        adLoadTimeoutRunnable = timeoutTask
+        mainHandler.postDelayed(timeoutTask, 5000L)
+
+        fun attemptLoad(adUnitId: String, isRetry: Boolean) {
+            if (token != adRequestToken) return
+            try {
+                val loader = rewardedAdLoader ?: RewardedAdLoader(this).also { rewardedAdLoader = it }
+                loader.setAdLoadListener(object : RewardedAdLoadListener {
+                    override fun onAdLoaded(rewarded: RewardedAd) {
+                        if (token != adRequestToken) return
+                        adLoadTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                        adLoadTimeoutRunnable = null
+                        activeRewardedAd = rewarded
+                        rewarded.setAdEventListener(object : RewardedAdEventListener {
+                            override fun onAdShown() {}
+                            override fun onAdFailedToShow(adError: AdError) {
+                                if (token != adRequestToken) return
+                                activeRewardedAd = null
+                                notifyWebViewAdFallback(5)
+                            }
+                            override fun onAdDismissed() {
+                                if (token != adRequestToken) return
+                                activeRewardedAd = null
+                                notifyWebViewAdComplete()
+                            }
+                            override fun onAdClicked() {}
+                            override fun onAdImpression(impressionData: ImpressionData?) {}
+                            override fun onRewarded(reward: Reward) {}
+                        })
+                        if (!isFinishing && !isDestroyed) {
+                            rewarded.show(this@MainActivity)
+                        } else {
+                            notifyWebViewAdComplete()
+                        }
+                    }
+
+                    override fun onAdFailedToLoad(error: AdRequestError) {
+                        if (token != adRequestToken) return
+                        if (!isRetry) {
+                            attemptLoad(YANDEX_DEMO_AD_UNIT_ID, isRetry = true)
+                        } else {
+                            adLoadTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                            adLoadTimeoutRunnable = null
+                            notifyWebViewAdFallback(5)
+                        }
+                    }
+                })
+                loader.loadAd(AdRequestConfiguration.Builder(adUnitId).build())
+            } catch (_: Exception) {
+                if (!isRetry) {
+                    attemptLoad(YANDEX_DEMO_AD_UNIT_ID, isRetry = true)
+                } else {
+                    adLoadTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                    adLoadTimeoutRunnable = null
+                    notifyWebViewAdFallback(5)
+                }
+            }
+        }
+
+        attemptLoad(YANDEX_REWARDED_AD_UNIT_ID, isRetry = false)
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility", "AddJavascriptInterface")
@@ -1558,16 +1818,25 @@ class MainActivity : Activity() {
 
         pendingResumeEpisode = null
         pendingResumeSec = 0
+        lastPlayerEp = 0
+        lastPlayerPosSec = 0
+        lastPlayerDurSec = 0
         if (existingIdx >= 0) {
             val existing = watched[existingIdx]
-            if (existing.hasNewEpisode) {
-                watched[existingIdx] = existing.copy(hasNewEpisode = false)
-                persistAndSync()
-                refreshWatchedUi()
-            }
+            val nowTs = nowUnix()
+            val pos = existing.effectivePositionSec()
+            watched[existingIdx] = existing.copy(
+                hasNewEpisode = false,
+                lastWatchedAt = nowTs
+            )
+            persistAndSync()
+            refreshWatchedUi()
             if (existing.currentEpisode > 0) {
                 pendingResumeEpisode = existing.currentEpisode
-                pendingResumeSec = existing.timestampSec
+                pendingResumeSec = pos
+                lastPlayerEp = existing.currentEpisode
+                lastPlayerPosSec = pos
+                lastPlayerDurSec = existing.durationSec
             }
             suppressNoteWatcher = true
             detailNoteInput.setText(existing.note)
@@ -2286,11 +2555,12 @@ class MainActivity : Activity() {
     background: #143648; color: #00E5FF; border-color: #00E5FF; font-weight: 700;
   }
   #skipSegmentBtn {
-    position: absolute; right: 10px; bottom: 48px; z-index: 22; display: none;
-    height: 32px; padding: 0 12px; border-radius: 8px;
-    background: rgba(14, 24, 42, 0.92); color: #00E5FF;
-    border: 1.5px solid #00E5FF; font-weight: 700; font-size: 12px;
-    box-shadow: 0 0 14px rgba(0, 229, 255, 0.35);
+    position: absolute; right: 12px; bottom: 50px; z-index: 22; display: none;
+    height: 34px; padding: 0 14px; border-radius: 10px;
+    background: rgba(14, 24, 42, 0.72); color: #F0FAFF;
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    border: 1.5px solid rgba(56, 189, 248, 0.85); font-weight: 700; font-size: 12.5px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45), 0 0 12px rgba(56, 189, 248, 0.32);
   }
   #nextEpOverlay {
     position: absolute; right: 10px; bottom: 48px; z-index: 23; display: none;
@@ -2356,6 +2626,7 @@ class MainActivity : Activity() {
       <option value="480">480p</option>
     </select>
     <button id="autoSkipOpBtn" class="auto-op-btn" type="button">Авто OP</button>
+    <button id="autoNextEpBtn" class="auto-op-btn" type="button">Автопереход: ВКЛ</button>
     <select id="mirrorSelect" title="Зеркало Kodik">
       <option value="kodikplayer.com">Зеркало: kodikplayer.com</option>
       <option value="kodik.biz">Зеркало: kodik.biz</option>
@@ -2382,13 +2653,13 @@ class MainActivity : Activity() {
       <iframe id="trailerFrame" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin"></iframe>
     </div>
     <div id="adOverlay">
-      <video id="adVideo" playsinline webkit-playsinline></video>
-      <div id="adPromo">
-        <div id="adPromoText">Реклама недоступна.<br/>Premium отключает рекламу перед сериями.</div>
-        <button id="adPromoBtn" type="button">Убрать рекламу — от 135 ₽/мес</button>
+      <div id="adPromo" style="display:flex;">
+        <div id="adPromoText">Подготовка плеера...</div>
       </div>
-      <span id="adBadge">Реклама</span>
-      <button id="adSkipBtn" type="button" disabled>Пропустить через 15 с...</button>
+      <div id="adFooterBar" style="position:absolute;left:0;right:0;bottom:0;z-index:43;height:40px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 10px;background:#0e131f;border-top:1px solid #1e2a44;">
+        <span id="adTimerText" style="font-size:11.5px;color:#b8d4f5;font-weight:600;">Загрузка рекламы Яндекс...</span>
+        <button id="adPromoBtn" type="button" style="height:26px;padding:0 10px;border-radius:7px;font-size:11px;">Убрать рекламу с Premium</button>
+      </div>
     </div>
     <div id="noticeBanner">
       <span id="noticeText"></span>
@@ -2410,6 +2681,7 @@ class MainActivity : Activity() {
   const nextEpBtn = document.getElementById('nextEpBtn');
   const qualitySelect = document.getElementById('qualitySelect');
   const autoSkipOpBtn = document.getElementById('autoSkipOpBtn');
+  const autoNextEpBtn = document.getElementById('autoNextEpBtn');
   const mirrorSelect = document.getElementById('mirrorSelect');
   const video = document.getElementById('hlsVideo');
   const kodikFrame = document.getElementById('kodikFrame');
@@ -2447,6 +2719,11 @@ class MainActivity : Activity() {
   let activeKodikSrc = '';
   let autoSkipOp = false;
   try { autoSkipOp = localStorage.getItem('lainy_auto_skip_op') === '1'; } catch (_) {}
+  let autoNextEp = true;
+  try {
+    const savedAutoNext = localStorage.getItem('lainy_auto_next_ep');
+    if (savedAutoNext === '0') autoNextEp = false;
+  } catch (_) {}
   const KODIK_MIRRORS = ['kodikplayer.com', 'kodik.biz', 'kodik.cc'];
   let activeKodikMirror = KODIK_MIRRORS[0];
   try {
@@ -2499,115 +2776,131 @@ class MainActivity : Activity() {
   }
   let autoSkippedOpEp = -1;
   let currentSkipTargetSec = null;
+  const aniSkipCache = Object.create(null);
+
+  function fetchAniSkipTimes(malId, epNum) {
+    const mid = Number(malId);
+    const ep = Number(epNum);
+    if (!Number.isFinite(mid) || mid <= 0 || !Number.isFinite(ep) || ep <= 0) return;
+    const key = mid + ':' + ep;
+    if (aniSkipCache[key] !== undefined) return;
+    aniSkipCache[key] = null;
+    const url = 'https://api.aniskip.com/v2/skip-times/' + mid + '/' + ep + '?types=op&types=ed&episodeLength=0';
+    fetch(url, { method: 'GET' })
+      .then(resp => {
+        if (!resp.ok) return null;
+        return resp.json();
+      })
+      .then(data => {
+        if (!data || !data.found || !Array.isArray(data.results)) return;
+        const parsed = { opStart: null, opEnd: null, edStart: null, edEnd: null };
+        for (const item of data.results) {
+          const iv = item && item.interval;
+          if (!iv) continue;
+          const st = Number(iv.startTime);
+          const en = Number(iv.endTime);
+          if (!Number.isFinite(st) || !Number.isFinite(en) || en <= st + 2) continue;
+          if (item.skipType === 'op' && parsed.opStart === null) {
+            parsed.opStart = st;
+            parsed.opEnd = en;
+          } else if (item.skipType === 'ed' && parsed.edStart === null) {
+            parsed.edStart = st;
+            parsed.edEnd = en;
+          }
+        }
+        if (parsed.opStart !== null || parsed.edStart !== null) {
+          aniSkipCache[key] = parsed;
+        }
+      })
+      .catch(() => {});
+  }
+
+  function getSkipIntervalsForEpisode(epNum) {
+    const epObj = pickAlEpisodeObject(epNum);
+    const mid = Number(state.shikimoriId);
+    const cached = (Number.isFinite(mid) && mid > 0) ? aniSkipCache[mid + ':' + epNum] : null;
+    const opStart = (cached && cached.opStart != null) ? cached.opStart : (epObj ? epObj.openingStart : null);
+    const opEnd = (cached && cached.opEnd != null) ? cached.opEnd : (epObj ? epObj.openingStop : null);
+    const edStart = (cached && cached.edStart != null) ? cached.edStart : (epObj ? epObj.endingStart : null);
+    const edEnd = (cached && cached.edEnd != null) ? cached.edEnd : (epObj ? epObj.endingStop : null);
+    return { opStart, opEnd, edStart, edEnd };
+  }
   let nextEpTimer = null;
   let nextEpCountdown = 0;
   let nextEpCancelledForEp = -1;
   let trailerWatchUrl = '';
 
-  // ---------- Pre-roll VAST ad (episode start only; never for premium/special) ----------
+  // ---------- Yandex Mobile Ads Rewarded Pre-roll (episode start only; skipped for premium/special) ----------
   const adOverlay = document.getElementById('adOverlay');
-  const adVideo = document.getElementById('adVideo');
-  const adSkipBtn = document.getElementById('adSkipBtn');
-  const adPromo = document.getElementById('adPromo');
+  const adPromoText = document.getElementById('adPromoText');
+  const adTimerText = document.getElementById('adTimerText');
   const adPromoBtn = document.getElementById('adPromoBtn');
   let adDoneEp = -1;
   let adActive = false;
   let adPending = null;
   let adFinishFn = null;
+  let adFallbackInterval = null;
 
-  function firePixel(u) {
-    if (!u) return;
-    try { const im = new Image(); im.src = u; } catch (_) {}
-  }
-  function parseVast(txt) {
-    const doc = new DOMParser().parseFromString(txt, 'application/xml');
-    const tx = (n) => ((n && n.textContent) || '').trim();
-    const out = { media: '', impr: [], click: '', track: [], wrapper: '' };
-    doc.querySelectorAll('Impression').forEach((n) => { const u = tx(n); if (u) out.impr.push(u); });
-    const files = Array.from(doc.querySelectorAll('MediaFile')).map((n) => ({
-      u: tx(n), t: (n.getAttribute('type') || ''), w: Number(n.getAttribute('width')) || 0
-    })).filter((f) => f.u && (f.t.indexOf('mp4') !== -1 || /\.mp4(\?|${'$'})/i.test(f.u)));
-    files.sort((a, b) => Math.abs(a.w - 720) - Math.abs(b.w - 720));
-    if (files.length) out.media = files[0].u;
-    out.click = tx(doc.querySelector('ClickThrough'));
-    doc.querySelectorAll('ClickTracking').forEach((n) => { const u = tx(n); if (u) out.track.push(u); });
-    out.wrapper = tx(doc.querySelector('VASTAdTagURI'));
-    return out;
-  }
-  async function loadVast(url) {
-    const acc = { media: '', impr: [], click: '', track: [] };
-    let cur = url;
-    for (let depth = 0; depth < 3 && cur; depth++) {
-      const r = await fetch(cur, { cache: 'no-store' });
-      if (!r.ok) throw new Error('vast http ' + r.status);
-      const v = parseVast(await r.text());
-      acc.impr = acc.impr.concat(v.impr);
-      acc.track = acc.track.concat(v.track);
-      if (v.click) acc.click = v.click;
-      if (v.media) { acc.media = v.media; return acc; }
-      cur = v.wrapper;
+  function clearAdFallbackTimer() {
+    if (adFallbackInterval) {
+      clearInterval(adFallbackInterval);
+      adFallbackInterval = null;
     }
-    throw new Error('vast: no mp4 media');
   }
+
+  function finishAdAndResume() {
+    clearAdFallbackTimer();
+    adOverlay.style.display = 'none';
+    adActive = false;
+    adFinishFn = null;
+    const next = adPending;
+    adPending = null;
+    if (next) next();
+  }
+
+  window.__lainyAdComplete = function() {
+    finishAdAndResume();
+  };
+
+  window.__lainyAdFallbackTimer = function(sec) {
+    if (!adActive) return;
+    clearAdFallbackTimer();
+    let left = Math.max(1, Math.min(5, Number(sec) || 5));
+    const renderTick = () => {
+      if (adPromoText) adPromoText.textContent = 'Подготовка плеера: ' + left + ' с...';
+      if (adTimerText) adTimerText.textContent = 'Запуск серии через ' + left + ' с...';
+    };
+    renderTick();
+    adFallbackInterval = setInterval(() => {
+      left -= 1;
+      if (left <= 0) {
+        finishAdAndResume();
+      } else {
+        renderTick();
+      }
+    }, 1000);
+  };
 
   function runPreroll() {
+    if (state.premium) return;
     adActive = true;
+    clearAdFallbackTimer();
     adOverlay.style.display = 'flex';
-    adPromo.style.display = 'none';
-    adVideo.style.display = 'block';
-    let finished = false;
-    let skipLeft = 15;
-    let impSent = false;
-    let promoTimer = null;
-    function setSkip() {
-      if (skipLeft > 0) {
-        adSkipBtn.disabled = true;
-        adSkipBtn.textContent = 'Пропустить через ' + skipLeft + ' с...';
+    if (adPromoText) adPromoText.textContent = 'Подготовка серии...';
+    if (adTimerText) adTimerText.textContent = 'Загрузка рекламы Яндекс...';
+    adFinishFn = finishAdAndResume;
+    if (adPromoBtn) {
+      adPromoBtn.onclick = () => { try { window.LainyPlayer?.openProfile(); } catch (_) {} };
+    }
+    try {
+      if (window.LainyPlayer && typeof window.LainyPlayer.requestEpisodeAd === 'function') {
+        window.LainyPlayer.requestEpisodeAd(currentEpisode);
       } else {
-        adSkipBtn.disabled = false;
-        adSkipBtn.textContent = 'Пропустить рекламу';
+        window.__lainyAdFallbackTimer(5);
       }
+    } catch (_) {
+      window.__lainyAdFallbackTimer(5);
     }
-    setSkip();
-    const skipTimer = setInterval(() => { if (skipLeft > 0) { skipLeft--; setSkip(); } }, 1000);
-    function finish() {
-      if (finished) return;
-      finished = true;
-      clearInterval(skipTimer);
-      if (promoTimer) clearTimeout(promoTimer);
-      try { adVideo.pause(); adVideo.removeAttribute('src'); adVideo.load(); } catch (_) {}
-      adOverlay.style.display = 'none';
-      adPromo.style.display = 'none';
-      adActive = false;
-      adFinishFn = null;
-      const next = adPending;
-      adPending = null;
-      if (next) next();
-    }
-    adFinishFn = finish;
-    adSkipBtn.onclick = () => { if (skipLeft <= 0) finish(); };
-    function promo() {
-      if (finished || adPromo.style.display === 'flex') return;
-      try { adVideo.pause(); } catch (_) {}
-      adVideo.style.display = 'none';
-      adPromo.style.display = 'flex';
-      if (!promoTimer) promoTimer = setTimeout(finish, 15000);
-    }
-    adPromoBtn.onclick = () => { try { window.LainyPlayer?.openProfile(); } catch (_) {} };
-    loadVast(state.vastUrl || '').then((v) => {
-      if (finished) return;
-      adVideo.onplaying = () => { if (!impSent) { impSent = true; v.impr.forEach(firePixel); } };
-      adVideo.onended = finish;
-      adVideo.onerror = promo;
-      adVideo.onclick = () => {
-        if (!v.click) return;
-        v.track.forEach(firePixel);
-        try { window.LainyPlayer?.openExternalUrl(v.click); } catch (_) {}
-      };
-      adVideo.src = v.media;
-      adVideo.play().catch(() => {});
-      setTimeout(() => { if (!finished && !impSent && adPromo.style.display !== 'flex') promo(); }, 8000);
-    }).catch(() => promo());
   }
 
   /** Returns true when an ad is (or just started) blocking playback; fn is replayed after the ad. */
@@ -2634,6 +2927,20 @@ class MainActivity : Activity() {
     try { localStorage.setItem('lainy_auto_skip_op', autoSkipOp ? '1' : '0'); } catch (_) {}
     syncAutoSkipBtn();
   });
+  function syncAutoNextBtn() {
+    if (!autoNextEpBtn) return;
+    autoNextEpBtn.classList.toggle('active', autoNextEp);
+    autoNextEpBtn.textContent = autoNextEp ? 'Автопереход: ВКЛ' : 'Автопереход: ВЫКЛ';
+  }
+  syncAutoNextBtn();
+  if (autoNextEpBtn) {
+    autoNextEpBtn.addEventListener('click', () => {
+      autoNextEp = !autoNextEp;
+      try { localStorage.setItem('lainy_auto_next_ep', autoNextEp ? '1' : '0'); } catch (_) {}
+      syncAutoNextBtn();
+      if (!autoNextEp) cancelAutoNextCountdown(false);
+    });
+  }
 
   function hideSkipSegmentBtn() {
     currentSkipTargetSec = null;
@@ -2648,6 +2955,7 @@ class MainActivity : Activity() {
   }
 
   function startAutoNextCountdown(startFromSec) {
+    if (!autoNextEp) return;
     const maxEp = computeMaxEpisodes();
     if (currentEpisode >= maxEp || nextEpCancelledForEp === currentEpisode) return;
     if (nextEpTimer) return;
@@ -2905,6 +3213,7 @@ class MainActivity : Activity() {
 
   function playAniLiberty(resumeTimeOverride, shouldAutoPlay) {
     if (adGate(() => playAniLiberty(resumeTimeOverride, shouldAutoPlay))) return;
+    fetchAniSkipTimes(state.shikimoriId, currentEpisode);
     stopKodikFrame();
     if (mirrorSelect) mirrorSelect.style.display = 'none';
     qualitySelect.style.display = 'inline-block';
@@ -3161,6 +3470,16 @@ class MainActivity : Activity() {
     else if (v && v.kind === 'al') { activeStreamKey = ''; playAniLiberty(0, true); }
   });
 
+  window.__lainyFlushProgress = function() {
+    if (activeKind === 'al') {
+      const t = Math.max(0, Math.floor(Number(video.currentTime) || 0));
+      const d = Math.max(0, Math.floor(Number(video.duration) || 0));
+      try { window.LainyPlayer?.onProgress(currentEpisode, t, d, true); } catch (_) {}
+    }
+  };
+  window.addEventListener('pagehide', () => window.__lainyFlushProgress());
+  window.addEventListener('beforeunload', () => window.__lainyFlushProgress());
+
   video.addEventListener('play', () => {
     try { window.LainyPlayer?.onPlaybackState(true); } catch (_) {}
   });
@@ -3172,31 +3491,38 @@ class MainActivity : Activity() {
     const now = Date.now();
     const t = Number(video.currentTime) || 0;
     const dur = Number(video.duration) || 0;
-    if (now - lastProgressMs >= 10000) {
+    if (now - lastProgressMs >= 15000) {
       lastProgressMs = now;
-      try { window.LainyPlayer?.onProgress(currentEpisode, Math.max(0, Math.floor(t))); } catch (_) {}
+      try {
+        window.LainyPlayer?.onProgress(
+          currentEpisode,
+          Math.max(0, Math.floor(t)),
+          Math.max(0, Math.floor(dur)),
+          false
+        );
+      } catch (_) {}
     }
 
-    const epObj = pickAlEpisodeObject(currentEpisode);
+    const skipIv = getSkipIntervalsForEpisode(currentEpisode);
     let shownSkip = false;
-    if (epObj && epObj.openingStart != null && epObj.openingStop != null && epObj.openingStop > epObj.openingStart + 2) {
-      if (t >= epObj.openingStart && t < epObj.openingStop - 1) {
+    if (skipIv.opStart != null && skipIv.opEnd != null && skipIv.opEnd > skipIv.opStart + 2) {
+      if (t >= skipIv.opStart && t < skipIv.opEnd - 0.5) {
         if (autoSkipOp && autoSkippedOpEp !== currentEpisode) {
           autoSkippedOpEp = currentEpisode;
-          try { video.currentTime = epObj.openingStop; } catch (_) {}
+          try { video.currentTime = skipIv.opEnd; } catch (_) {}
           showNotice('Опенинг пропущен');
           hideSkipSegmentBtn();
         } else {
-          currentSkipTargetSec = epObj.openingStop;
+          currentSkipTargetSec = skipIv.opEnd;
           skipSegmentBtn.textContent = 'Пропустить опенинг ⏭';
           skipSegmentBtn.style.display = 'inline-block';
           shownSkip = true;
         }
       }
     }
-    if (!shownSkip && epObj && epObj.endingStart != null && epObj.endingStop != null && epObj.endingStop > epObj.endingStart + 2) {
-      if (t >= epObj.endingStart && t < epObj.endingStop - 1) {
-        currentSkipTargetSec = epObj.endingStop;
+    if (!shownSkip && skipIv.edStart != null && skipIv.edEnd != null && skipIv.edEnd > skipIv.edStart + 2) {
+      if (t >= skipIv.edStart && t < skipIv.edEnd - 0.5) {
+        currentSkipTargetSec = skipIv.edEnd;
         skipSegmentBtn.textContent = 'Пропустить эндинг ⏭';
         skipSegmentBtn.style.display = 'inline-block';
         shownSkip = true;
@@ -3206,7 +3532,7 @@ class MainActivity : Activity() {
       hideSkipSegmentBtn();
     }
 
-    if (dur > 15 && !video.paused && !video.ended && currentEpisode < computeMaxEpisodes() && nextEpCancelledForEp !== currentEpisode) {
+    if (autoNextEp && dur > 15 && !video.paused && !video.ended && currentEpisode < computeMaxEpisodes() && nextEpCancelledForEp !== currentEpisode) {
       const rem = dur - t;
       if (rem > 0.1 && rem <= 5.2) {
         nextEpOverlay.style.display = 'flex';
@@ -3214,20 +3540,30 @@ class MainActivity : Activity() {
       } else if (!nextEpTimer) {
         nextEpOverlay.style.display = 'none';
       }
+    } else if (!autoNextEp && !nextEpTimer) {
+      nextEpOverlay.style.display = 'none';
     }
   });
   video.addEventListener('pause', () => {
     try { window.LainyPlayer?.onPlaybackState(false); } catch (_) {}
     if (activeKind === 'al' && !video.ended) {
-      try { window.LainyPlayer?.onProgress(currentEpisode, Math.max(0, Math.floor(video.currentTime || 0))); } catch (_) {}
+      try {
+        window.LainyPlayer?.onProgress(
+          currentEpisode,
+          Math.max(0, Math.floor(video.currentTime || 0)),
+          Math.max(0, Math.floor(video.duration || 0)),
+          true
+        );
+      } catch (_) {}
     }
   });
   video.addEventListener('ended', () => {
     hideSkipSegmentBtn();
     try { window.LainyPlayer?.onPlaybackState(false); } catch (_) {}
     if (activeKind === 'al') {
-      try { window.LainyPlayer?.onEnded(currentEpisode, Math.max(0, Math.floor(video.duration || video.currentTime || 0))); } catch (_) {}
-      if (currentEpisode < computeMaxEpisodes() && nextEpCancelledForEp !== currentEpisode) {
+      const d = Math.max(0, Math.floor(video.duration || video.currentTime || 0));
+      try { window.LainyPlayer?.onEnded(currentEpisode, d, d); } catch (_) {}
+      if (autoNextEp && currentEpisode < computeMaxEpisodes() && nextEpCancelledForEp !== currentEpisode) {
         if (nextEpOverlay.style.display === 'flex' && !nextEpTimer) {
           nextEpOverlay.style.display = 'none';
           switchEpisode(currentEpisode + 1);
@@ -3311,26 +3647,30 @@ class MainActivity : Activity() {
       try { window.LainyPlayer?.onPlaybackState(true); } catch (_) {}
     } else if (msg.key === 'kodik_player_pause') {
       try { window.LainyPlayer?.onPlaybackState(false); } catch (_) {}
+      const sec = Math.max(0, Math.floor(Number(msg.value) || 0));
+      try { window.LainyPlayer?.onProgress(currentEpisode, sec, 0, true); } catch (_) {}
     } else if (msg.key === 'kodik_player_current_episode') {
       const epVal = (msg.value && typeof msg.value === 'object') ? msg.value.episode : msg.value;
       const epNum = Number(epVal);
       if (Number.isFinite(epNum) && epNum > 0 && epNum !== currentEpisode) {
         currentEpisode = epNum;
         renderEpisodeSelect();
-        try { window.LainyPlayer?.onProgress(currentEpisode, 0); } catch (_) {}
+        try { window.LainyPlayer?.onProgress(currentEpisode, 0, 0, false); } catch (_) {}
       }
     } else if (msg.key === 'kodik_player_time_update') {
       try { window.LainyPlayer?.onPlaybackState(true); } catch (_) {}
       const sec = Math.max(0, Math.floor(Number(msg.value) || 0));
       const now = Date.now();
-      if (now - lastKodikReportMs >= 10000) {
+      if (now - lastKodikReportMs >= 15000) {
         lastKodikReportMs = now;
-        try { window.LainyPlayer?.onProgress(currentEpisode, sec); } catch (_) {}
+        try { window.LainyPlayer?.onProgress(currentEpisode, sec, 0, false); } catch (_) {}
       }
     } else if (msg.key === 'kodik_player_video_ended') {
       try { window.LainyPlayer?.onPlaybackState(false); } catch (_) {}
-      try { window.LainyPlayer?.onEnded(currentEpisode, 0); } catch (_) {}
-      startAutoNextCountdown(5);
+      try { window.LainyPlayer?.onEnded(currentEpisode, 0, 0); } catch (_) {}
+      if (autoNextEp) {
+        startAutoNextCountdown(5);
+      }
     }
   });
 
@@ -3340,7 +3680,13 @@ class MainActivity : Activity() {
 </html>"""
     }
 
-    private fun handlePlayerProgress(episode: Int, sec: Int, ended: Boolean) {
+    private fun handlePlayerProgress(
+        episode: Int,
+        sec: Int,
+        durationSec: Int = 0,
+        ended: Boolean,
+        immediatePush: Boolean = false
+    ) {
         val release = currentDetail ?: return
         if (episode <= 0) return
         var idx = findWatchedIndex(release)
@@ -3349,10 +3695,12 @@ class MainActivity : Activity() {
             idx = watched.size - 1
         }
         val prev = watched[idx]
+        val nowTs = nowUnix()
         val epHint = alEpisodes.size
         val nextTotal = maxOf(prev.effectiveTotalEpisodes(), epHint)
         var nextStatus = if (normalizeStatus(prev.status) == STATUS_PLANNED) STATUS_WATCHING else normalizeStatus(prev.status)
         var nextSec = if (ended) 0 else sec.coerceAtLeast(0)
+        val nextDur = if (durationSec > 0) durationSec else prev.durationSec
         val completedSeason = ended && nextTotal > 0 && episode >= nextTotal
         if (completedSeason) {
             nextStatus = STATUS_WATCHED
@@ -3364,20 +3712,31 @@ class MainActivity : Activity() {
         } else {
             prev.watchedEpisodes
         }
-        watched[idx] = prev.copy(
+        val updatedEntry = prev.copy(
             status = nextStatus,
             currentEpisode = episode,
             timestampSec = nextSec,
+            lastPositionSec = nextSec,
+            durationSec = nextDur,
+            lastWatchedAt = nowTs,
             totalEpisodes = nextTotal,
             episodesTotal = nextTotal.takeIf { it > 0 } ?: prev.episodesTotal,
             hasNewEpisode = false,
             watchedEpisodes = nextWatchedEps
         )
-        persistAndSync()
+        watched[idx] = updatedEntry
+        recordWatchStreakToday()
+        persistAndSync(immediate = immediatePush || ended)
         refreshWatchedUi()
         updateDetailControls()
         if (nextWatchedEps != prev.watchedEpisodes) {
             pushSourcesToWebView()
+        }
+        if (ended) {
+            val shId = updatedEntry.shikimoriId ?: release.effectiveShikimoriId() ?: 0L
+            if (shId > 0L) {
+                syncShikimoriRateAsync(shId, nextStatus, episode, updatedEntry.rating)
+            }
         }
     }
 
@@ -3593,14 +3952,22 @@ class MainActivity : Activity() {
                 setPadding(dp(10), dp(7), dp(10), dp(7))
                 setOnClickListener {
                     val idx = findWatchedIndex(release)
-                    if (idx >= 0) {
-                        watched[idx] = watched[idx].copy(status = stKey, hasNewEpisode = false)
+                    val updatedEntry = if (idx >= 0) {
+                        watched[idx].copy(status = stKey, hasNewEpisode = false).also {
+                            watched[idx] = it
+                        }
                     } else {
-                        watched.add((currentDetail ?: release).toWatchedEntry(stKey))
+                        (currentDetail ?: release).toWatchedEntry(stKey).also {
+                            watched.add(it)
+                        }
                     }
                     persistAndSync()
                     refreshWatchedUi()
                     updateDetailControls()
+                    val shId = updatedEntry.shikimoriId ?: release.effectiveShikimoriId() ?: 0L
+                    if (shId > 0L) {
+                        syncShikimoriRateAsync(shId, stKey, updatedEntry.currentEpisode, updatedEntry.rating)
+                    }
                 }
             }
             detailStatusRow.addView(tv, marginEndParams(dp(6)))
@@ -3698,8 +4065,16 @@ class MainActivity : Activity() {
     }
 
     private fun closeDetail() {
+        cancelPendingEpisodeAd()
         flushPendingDetailNote()
         detailNoteInput.clearFocus()
+        detailWebView.evaluateJavascript("window.__lainyFlushProgress && window.__lainyFlushProgress();", null)
+        if (lastPlayerEp > 0 && currentDetail != null) {
+            handlePlayerProgress(lastPlayerEp, lastPlayerPosSec, lastPlayerDurSec, ended = false, immediatePush = true)
+        }
+        lastPlayerEp = 0
+        lastPlayerPosSec = 0
+        lastPlayerDurSec = 0
         currentDetailToken++
         isPlayerPlaying = false
         if (customVideoView != null) {
@@ -3792,7 +4167,81 @@ class MainActivity : Activity() {
     private fun groupedEntriesForTab(tab: HomeTab): List<WatchedGroup> =
         groupedEntriesForTabFiltered(tab, null, false)
 
+    private fun findContinueWatchingEntry(): WatchedEntry? {
+        var best: WatchedEntry? = null
+        for (e in watched) {
+            val st = normalizeStatus(e.status)
+            if (st == STATUS_DROPPED) continue
+            val hasActivity = e.lastWatchedAt > 0L ||
+                (st == STATUS_WATCHING && (e.currentEpisode > 0 || e.effectivePositionSec() > 0))
+            if (!hasActivity) continue
+            val cur = best
+            if (cur == null ||
+                e.lastWatchedAt > cur.lastWatchedAt ||
+                (e.lastWatchedAt == cur.lastWatchedAt && st == STATUS_WATCHING && normalizeStatus(cur.status) != STATUS_WATCHING)
+            ) {
+                best = e
+            }
+        }
+        return best
+    }
+
+    private fun updateContinueWatchingCard() {
+        if (!::continueCard.isInitialized) return
+        val entry = findContinueWatchingEntry()
+        if (entry == null) {
+            continueCard.visibility = View.GONE
+            return
+        }
+        continueCard.visibility = View.VISIBLE
+        val ep = entry.currentEpisode.coerceAtLeast(1)
+        val pos = entry.effectivePositionSec()
+        val dur = entry.durationSec
+        val mm = pos / 60
+        val ss = pos % 60
+        val tot = entry.effectiveTotalEpisodes()
+        val timeStr = String.format(Locale.US, "%02d:%02d", mm, ss)
+        val metaParts = ArrayList<String>()
+        metaParts.add("▶ Продолжить просмотр")
+        metaParts.add(if (tot > 0) "Серия $ep / $tot" else "Серия $ep")
+        if (dur > 0) {
+            val dStr = String.format(Locale.US, "%02d:%02d", dur / 60, dur % 60)
+            metaParts.add("($timeStr / $dStr)")
+        }
+        continueMetaTv.text = metaParts.joinToString(" • ")
+        continueTitleTv.text = entry.title
+        continueBtn.text = "Продолжить с $ep серии ($timeStr)"
+
+        ImageLoader.loadInto(
+            context = this,
+            url = entry.thumbUrl ?: entry.posterUrl,
+            imageView = continuePosterIv,
+            maxWidthPx = 160,
+            shikimoriId = entry.shikimoriId,
+            isThumb = true,
+            title = entry.title
+        )
+
+        val frac = when {
+            dur > 0 -> (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+            tot > 0 -> (ep.toFloat() / tot.toFloat()).coerceIn(0f, 1f)
+            else -> 0f
+        }
+        continueProgTrack.post {
+            val w = continueProgTrack.width
+            if (w > 0) {
+                val lp = continueProgFill.layoutParams
+                lp.width = (w * frac).toInt()
+                continueProgFill.layoutParams = lp
+            }
+        }
+        val openAction = View.OnClickListener { openDetail(entry.toAnimeRelease()) }
+        continueCard.setOnClickListener(openAction)
+        continueBtn.setOnClickListener(openAction)
+    }
+
     private fun refreshWatchedUi() {
+        updateContinueWatchingCard()
         val allCount = groupedEntriesForTab(HomeTab.All).size
         val watchingCount = groupedEntriesForTab(HomeTab.Watching).size
         val plannedCount = groupedEntriesForTab(HomeTab.Planned).size
@@ -3834,7 +4283,20 @@ class MainActivity : Activity() {
         sortBtn.text = "Сорт: ${activeSort.label} ▾"
         genreBtn.text = "Жанр: ${selectedGenre ?: "Все жанры"} ▾"
         val plannedRawCount = watched.count { normalizeStatus(it.status) == STATUS_PLANNED }
-        randomBtn.visibility = if (activeTab == HomeTab.Planned && plannedRawCount >= 2) View.VISIBLE else View.GONE
+        val showRouletteControls = activeTab == HomeTab.Planned && plannedRawCount >= 1
+        rouletteFilterBtn.visibility = if (showRouletteControls) View.VISIBLE else View.GONE
+        randomBtn.visibility = if (showRouletteControls) View.VISIBLE else View.GONE
+        if (showRouletteControls) {
+            val pal = currentAccentPalette()
+            rouletteFilterBtn.text = if (rouletteShortOnly) "Фильтр: ≤13 серий" else "Фильтр: Все"
+            rouletteFilterBtn.background = roundedBg(
+                Color.parseColor("#161B2A"),
+                7,
+                if (rouletteShortOnly) pal.primary else Color.parseColor("#303A54")
+            )
+            rouletteFilterBtn.setTextColor(if (rouletteShortOnly) pal.textAccent else Color.parseColor("#DCE6FA"))
+            randomBtn.background = roundedBg(Color.parseColor("#2C1642"), 7, pal.secondary)
+        }
 
         val groups = activeGroups
 
@@ -3882,25 +4344,26 @@ class MainActivity : Activity() {
             HomeTab.Stats to "📊 Статистика",
             HomeTab.Calendar to "📅 Календарь"
         )
+        val pal = currentAccentPalette()
         for ((tab, label) in tabs) {
             val active = activeTab == tab
             val isAccentTab = tab == HomeTab.Stats || tab == HomeTab.Calendar
-            val bg = if (active) {
-                if (isAccentTab) "#26153D" else "#10283B"
-            } else "#141A2B"
-            val stroke = if (active) {
-                if (isAccentTab) "#9B51E0" else "#22D3EE"
-            } else "#263252"
-            val fg = if (active) {
-                if (isAccentTab) "#F3DCFF" else "#A5F3FC"
-            } else "#9EB0CE"
+            val bgColor = if (active) {
+                if (isAccentTab) Color.parseColor("#26153D") else pal.softBg
+            } else Color.parseColor("#141A2B")
+            val strokeColor = if (active) {
+                if (isAccentTab) pal.secondary else pal.primary
+            } else Color.parseColor("#263252")
+            val fgColor = if (active) {
+                if (isAccentTab) Color.parseColor("#F3DCFF") else pal.textAccent
+            } else Color.parseColor("#9EB0CE")
 
             val tv = TextView(this).apply {
                 text = label
                 textSize = 12f
                 setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
-                setTextColor(Color.parseColor(fg))
-                background = roundedBg(Color.parseColor(bg), 999, Color.parseColor(stroke))
+                setTextColor(fgColor)
+                background = roundedBg(bgColor, 999, strokeColor)
                 setPadding(dp(12), dp(6), dp(12), dp(6))
                 setOnClickListener {
                     if (activeTab != tab) {
@@ -3945,13 +4408,293 @@ class MainActivity : Activity() {
     }
 
     private fun pickRandomPlanned() {
-        val planned = watched.filter { normalizeStatus(it.status) == STATUS_PLANNED }
-        if (planned.size < 2) return
-        val candidates = planned.filter { it.title != lastRandomTitle }.ifEmpty { planned }
-        val chosen = candidates[(Math.random() * candidates.size).toInt().coerceIn(0, candidates.lastIndex)]
-        lastRandomTitle = chosen.title
-        showToast("🎲 Случайный выбор: ${chosen.title}")
-        openDetail(chosen.toAnimeRelease())
+        val pal = currentAccentPalette()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = roundedBg(Color.parseColor("#121829"), 14, pal.primary)
+        }
+
+        val titleTv = TextView(this).apply {
+            text = "🎲 Рулетка «Запланировано»"
+            textSize = 17f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F0F6FF"))
+        }
+        root.addView(titleTv)
+
+        val filterRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        val allFilterBtn = TextView(this).apply {
+            text = "Все"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+        val shortFilterBtn = TextView(this).apply {
+            text = "Короткие до 13 серий"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+        filterRow.addView(allFilterBtn, marginEndParams(dp(8)))
+        filterRow.addView(shortFilterBtn)
+        root.addView(filterRow)
+
+        val statusTv = TextView(this).apply {
+            text = "🎰 Крутим рулетку..."
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(pal.primary)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12); bottomMargin = dp(8) }
+        }
+        root.addView(statusTv)
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(Color.parseColor("#161E33"), 12, pal.primary)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        val posterIv = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = roundedBg(Color.parseColor("#1D2640"), 8)
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(dp(72), dp(102)).apply { marginEnd = dp(12) }
+        }
+        val infoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val animeTitleTv = TextView(this).apply {
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F5F8FF"))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val animeMetaTv = TextView(this).apply {
+            textSize = 12f
+            setTextColor(pal.primary)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(5) }
+        }
+        val animeGenresTv = TextView(this).apply {
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+        }
+        infoCol.addView(animeTitleTv)
+        infoCol.addView(animeMetaTv)
+        infoCol.addView(animeGenresTv)
+        card.addView(posterIv)
+        card.addView(infoCol)
+        root.addView(card)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(14) }
+        }
+        val watchNowBtn = TextView(this).apply {
+            text = "▶ Смотреть сейчас"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0B0F19"))
+            gravity = Gravity.CENTER
+            background = roundedBg(pal.primary, 10)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            isEnabled = false
+            alpha = 0.5f
+        }
+        val spinAgainBtn = TextView(this).apply {
+            text = "🎲 Крутить ещё"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#E8F0FF"))
+            gravity = Gravity.CENTER
+            background = roundedBg(Color.parseColor("#1D2640"), 10, pal.secondary)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        btnRow.addView(
+            watchNowBtn,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f).apply { marginEnd = dp(8) }
+        )
+        btnRow.addView(
+            spinAgainBtn,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        root.addView(btnRow)
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(root)
+            .create()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+
+        var activeSpinToken = 0
+        var winnerEntry: WatchedEntry? = null
+        val pendingRunnables = ArrayList<Runnable>()
+
+        fun cancelPendingSpins() {
+            activeSpinToken++
+            for (r in pendingRunnables) mainHandler.removeCallbacks(r)
+            pendingRunnables.clear()
+        }
+
+        fun updateFilterPills() {
+            allFilterBtn.background = roundedBg(
+                if (!rouletteShortOnly) pal.softBg else Color.parseColor("#161E33"),
+                8,
+                if (!rouletteShortOnly) pal.primary else Color.parseColor("#2A3550")
+            )
+            allFilterBtn.setTextColor(if (!rouletteShortOnly) Color.WHITE else Color.parseColor("#9EB0CE"))
+            shortFilterBtn.background = roundedBg(
+                if (rouletteShortOnly) pal.softBg else Color.parseColor("#161E33"),
+                8,
+                if (rouletteShortOnly) pal.secondary else Color.parseColor("#2A3550")
+            )
+            shortFilterBtn.setTextColor(if (rouletteShortOnly) Color.WHITE else Color.parseColor("#9EB0CE"))
+        }
+
+        fun bindCard(entry: WatchedEntry, isWinner: Boolean) {
+            animeTitleTv.text = entry.title
+            val meta = ArrayList<String>()
+            entry.year?.let { meta.add(it.toString()) }
+            val ep = entry.effectiveTotalEpisodes()
+            if (ep > 0) meta.add("$ep эп.")
+            entry.releaseType?.takeIf { it.isNotBlank() }?.let { meta.add(it) }
+            animeMetaTv.text = meta.joinToString("  •  ")
+            animeGenresTv.text = entry.genres.take(4).joinToString(", ")
+            val pUrl = entry.thumbUrl ?: entry.posterUrl
+            posterIv.setImageDrawable(null)
+            if (!pUrl.isNullOrBlank()) {
+                ImageLoader.loadInto(
+                    context = this,
+                    url = pUrl,
+                    imageView = posterIv,
+                    maxWidthPx = 220,
+                    shikimoriId = entry.shikimoriId,
+                    isThumb = true,
+                    title = entry.title
+                )
+            }
+            card.background = roundedBg(
+                if (isWinner) Color.parseColor("#1B2142") else Color.parseColor("#161E33"),
+                12,
+                if (isWinner) pal.secondary else pal.primary
+            )
+            card.animate().cancel()
+            card.scaleX = if (isWinner) 0.96f else 0.985f
+            card.scaleY = if (isWinner) 0.96f else 0.985f
+            card.animate().scaleX(1f).scaleY(1f).setDuration(if (isWinner) 220L else 85L).start()
+        }
+
+        fun startSpin() {
+            cancelPendingSpins()
+            updateFilterPills()
+            val candidates = watched.filter { normalizeStatus(it.status) == STATUS_PLANNED }.filter {
+                if (!rouletteShortOnly) true else {
+                    val ep = it.effectiveTotalEpisodes()
+                    ep in 1..13
+                }
+            }
+            if (candidates.isEmpty()) {
+                winnerEntry = null
+                statusTv.text = if (rouletteShortOnly) {
+                    "Нет коротких тайтлов (≤13 серий) в «Запланировано»"
+                } else {
+                    "Список «Запланировано» пуст"
+                }
+                statusTv.setTextColor(Color.parseColor("#F59E0B"))
+                animeTitleTv.text = "—"
+                animeMetaTv.text = ""
+                animeGenresTv.text = ""
+                posterIv.setImageDrawable(null)
+                watchNowBtn.isEnabled = false
+                watchNowBtn.alpha = 0.45f
+                return
+            }
+
+            val pool = candidates.filter { it.title != lastRandomTitle }.ifEmpty { candidates }
+            val chosen = pool[(Math.random() * pool.size).toInt().coerceIn(0, pool.lastIndex)]
+            val targetIdx = candidates.indexOfFirst { it.title == chosen.title }.coerceAtLeast(0)
+            lastRandomTitle = chosen.title
+            winnerEntry = null
+            watchNowBtn.isEnabled = false
+            watchNowBtn.alpha = 0.5f
+            statusTv.text = "🎰 Крутим рулетку..."
+            statusTv.setTextColor(pal.primary)
+
+            val spinToken = activeSpinToken
+            val totalSteps = 16
+            var delayMs = 0L
+            for (step in 0..totalSteps) {
+                val frac = step.toFloat() / totalSteps.toFloat()
+                val stepDelay = (55L + (frac * frac * 175f).toLong())
+                val isLast = step == totalSteps
+                val showIdx = if (isLast) targetIdx else (targetIdx + (totalSteps - step)) % candidates.size
+                val r = Runnable {
+                    if (spinToken != activeSpinToken || !dialog.isShowing) return@Runnable
+                    val item = candidates[showIdx]
+                    bindCard(item, isLast)
+                    if (isLast) {
+                        winnerEntry = item
+                        statusTv.text = "✨ Выпало аниме!"
+                        statusTv.setTextColor(pal.secondary)
+                        watchNowBtn.isEnabled = true
+                        watchNowBtn.alpha = 1f
+                    }
+                }
+                pendingRunnables.add(r)
+                mainHandler.postDelayed(r, delayMs)
+                delayMs += stepDelay
+            }
+        }
+
+        allFilterBtn.setOnClickListener {
+            if (rouletteShortOnly) {
+                rouletteShortOnly = false
+                refreshWatchedUi()
+                startSpin()
+            }
+        }
+        shortFilterBtn.setOnClickListener {
+            if (!rouletteShortOnly) {
+                rouletteShortOnly = true
+                refreshWatchedUi()
+                startSpin()
+            }
+        }
+        spinAgainBtn.setOnClickListener { startSpin() }
+        watchNowBtn.setOnClickListener {
+            val w = winnerEntry ?: return@setOnClickListener
+            cancelPendingSpins()
+            dialog.dismiss()
+            openDetail(w.toAnimeRelease())
+        }
+        dialog.setOnDismissListener { cancelPendingSpins() }
+        dialog.show()
+        startSpin()
     }
 
     private fun showShikimoriImportDialog() {
@@ -4393,7 +5136,7 @@ class MainActivity : Activity() {
         statsView.addView(container)
     }
 
-    private fun persistAndSync() {
+    private fun persistAndSync(immediate: Boolean = false) {
         Storage.saveWatched(this, watched)
         val now = nowUnix()
         localUpdatedAt = maxOf(now, localUpdatedAt + 1L)
@@ -4409,7 +5152,33 @@ class MainActivity : Activity() {
             }
         }
         dirtyPushRunnable = r
-        mainHandler.postDelayed(r, 4000L)
+        mainHandler.postDelayed(r, if (immediate) 0L else 4000L)
+    }
+
+    private fun syncShikimoriRateAsync(
+        shikimoriAnimeId: Long,
+        status: String,
+        episodes: Int,
+        score: Int = 0
+    ) {
+        if (shikimoriAnimeId <= 0L) return
+        val tokens = Storage.loadShikimoriOAuth(this)
+        if (!tokens.isConnected()) return
+        bgPool.execute {
+            try {
+                val updated = AnimeApi.syncShikimoriUserRate(
+                    tokens = tokens,
+                    shikimoriAnimeId = shikimoriAnimeId,
+                    status = status,
+                    episodes = episodes,
+                    score = score
+                )
+                if (updated.accessToken != tokens.accessToken || updated.expiresAtUnix != tokens.expiresAtUnix) {
+                    Storage.saveShikimoriOAuth(this, updated)
+                }
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun pushCloudSnapshotAsync() {
@@ -4640,19 +5409,42 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun currentAccentPalette(): AccentPalette =
+        accentPaletteFor(userProfile.effectiveAccentTheme())
+
+    private fun recordWatchStreakToday() {
+        val (nextProfile, changed) = userProfile.withRecordedWatchToday()
+        if (!changed) return
+        userProfile = nextProfile
+        ProfileStore.save(this, nextProfile)
+        updateCloudHeader()
+        val s = session ?: return
+        bgPool.execute {
+            when (val r = FirebaseClient.pushWatchStreak(s, nextProfile.watchStreakDays, nextProfile.lastWatchDate)) {
+                is ApiResult.Ok -> mainHandler.post {
+                    session = r.value
+                    FirebaseClient.saveSession(this, r.value)
+                }
+                is ApiResult.Err -> {}
+            }
+        }
+    }
+
     private fun updateCloudHeader() {
         val s = session
+        val pal = currentAccentPalette()
         if (s != null) {
             val nick = userProfile.nickname.trim().ifEmpty { s.email }
             val badge = when (userProfile.effectiveTier()) {
                 "premium", "special" -> " 👑"
                 else -> ""
             }
-            cloudBtn.text = "👤 $nick$badge"
+            val streakPart = if (userProfile.watchStreakDays > 0) " 🔥${userProfile.watchStreakDays}" else ""
+            cloudBtn.text = "👤 $nick$badge$streakPart"
             cloudBtn.background = roundedBg(
                 Color.parseColor("#141A2B"),
                 999,
-                Color.parseColor("#9B51E0")
+                pal.secondary
             )
             cloudBtn.setTextColor(Color.parseColor("#F0F6FF"))
             syncNowBtn.visibility = View.VISIBLE
@@ -4663,7 +5455,7 @@ class MainActivity : Activity() {
                 friendsBtn.setTextColor(Color.parseColor("#4ADE80"))
             } else {
                 friendsBtn.text = "👥 Друзья"
-                friendsBtn.background = roundedBg(Color.parseColor("#141A2B"), 999, Color.parseColor("#22D3EE"))
+                friendsBtn.background = roundedBg(Color.parseColor("#141A2B"), 999, pal.primary)
                 friendsBtn.setTextColor(Color.parseColor("#D7E8FF"))
             }
 
@@ -4755,19 +5547,8 @@ class MainActivity : Activity() {
                 .setPositiveButton("Синхронизировать") { _, _ ->
                     runAutoSyncCycle(silent = false)
                 }
-                .setNegativeButton("Выйти") { _, _ ->
-                    FirebaseClient.clearSession(this)
-                    Storage.clearWatchedCache(this)
-                    Storage.clearSyncMeta(this)
-                    session = null
-                    admin2faToken = null
-                    isDirty = false
-                    localUpdatedAt = 0L
-                    watched.clear()
-                    openFolders.clear()
-                    refreshWatchedUi()
-                    updateCloudHeader()
-                    showToast("Вы вышли из аккаунта")
+                .setNegativeButton("Выйти из аккаунта") { _, _ ->
+                    performLogout()
                 }
                 .setNeutralButton("Закрыть", null)
                 .create()
@@ -4886,14 +5667,15 @@ class MainActivity : Activity() {
                                 if (FirebaseClient.isAdminEmail(finalSession.email)) {
                                     dialog.dismiss()
                                     homeView.visibility = View.INVISIBLE
-                                    showAdmin2FADialog(
+                                    checkTrustedDeviceOrShow2FA(
                                         uid = finalSession.userId,
                                         email = finalSession.email,
-                                        action = "login",
-                                        isLoginGate = true,
-                                        onVerified = {
+                                        onVerified = { trustedAuto ->
                                             finalizeAuthSession()
-                                            showToast("2FA подтверждена. Вход выполнен успешно")
+                                            showToast(
+                                                if (trustedAuto) "Вход выполнен успешно"
+                                                else "2FA подтверждена. Вход выполнен успешно"
+                                            )
                                         },
                                         onCancelled = {
                                             FirebaseClient.clearSession(this)
@@ -4958,6 +5740,150 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
+    private fun performLogout() {
+        FirebaseClient.clearSession(this)
+        Storage.clearWatchedCache(this)
+        Storage.clearSyncMeta(this)
+        ProfileStore.clear(this)
+        session = null
+        admin2faToken = null
+        userProfile = UserProfile()
+        isDirty = false
+        localUpdatedAt = 0L
+        watched.clear()
+        openFolders.clear()
+        dismissTwoFaOverlay()
+        if (::profileScreen.isInitialized && profileScreen.isShown) {
+            profileScreen.close()
+        }
+        if (::friendsScreen.isInitialized && friendsScreen.isShown) {
+            friendsScreen.close()
+        }
+        homeView.visibility = View.VISIBLE
+        refreshWatchedUi()
+        updateCloudHeader()
+        showToast("Вы вышли из аккаунта")
+    }
+
+    private fun makeUnifiedActionButton(
+        label: String,
+        style: UnifiedButtonStyle,
+        onClick: () -> Unit
+    ): TextView {
+        val (fillHex, strokeHex, textHex) = when (style) {
+            UnifiedButtonStyle.PRIMARY -> Triple("#7C3AED", "#8B5CF6", "#FFFFFF")
+            UnifiedButtonStyle.SECONDARY -> Triple("#1E2233", "#2A2D3D", "#CBD5E1")
+            UnifiedButtonStyle.DANGER -> Triple("#2B161E", "#6E2838", "#F87171")
+        }
+        return TextView(this).apply {
+            text = label
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(textHex))
+            gravity = Gravity.CENTER
+            background = roundedBg(Color.parseColor(fillHex), 12, Color.parseColor(strokeHex))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun dismissTwoFaOverlay() {
+        val overlay = twoFaOverlay ?: return
+        twoFaOverlay = null
+        (overlay.parent as? ViewGroup)?.removeView(overlay)
+    }
+
+    private fun setTwoFaOverlay(view: View) {
+        dismissTwoFaOverlay()
+        twoFaOverlay = view
+        rootContainer.addView(
+            view,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+    }
+
+    private fun checkTrustedDeviceOrShow2FA(
+        uid: String,
+        email: String,
+        onVerified: (trustedAuto: Boolean) -> Unit,
+        onCancelled: () -> Unit
+    ) {
+        val backdrop = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0D0E14"))
+            isClickable = true
+            isFocusable = true
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = roundedBg(Color.parseColor("#161822"), 20, Color.parseColor("#2A2D3D"))
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+        }
+        val spinner = ProgressBar(this)
+        val statusLabel = TextView(this).apply {
+            text = "Проверка доверенного устройства..."
+            textSize = 14f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(14), 0, 0)
+        }
+        card.addView(spinner)
+        card.addView(statusLabel)
+        backdrop.addView(
+            card,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        )
+        setTwoFaOverlay(backdrop)
+
+        bgPool.execute {
+            val checkRes = FirebaseClient.checkAdmin2FATrusted(uid, email, deviceId)
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                when (checkRes) {
+                    is ApiResult.Ok -> {
+                        when (val data = checkRes.value) {
+                            is FirebaseClient.TwoFaCheckResult.Trusted -> {
+                                admin2faToken = data.token
+                                dismissTwoFaOverlay()
+                                onVerified(true)
+                            }
+                            is FirebaseClient.TwoFaCheckResult.Untrusted -> {
+                                showAdmin2FADialog(
+                                    uid = uid,
+                                    email = email,
+                                    action = "login",
+                                    isLoginGate = true,
+                                    onVerified = { onVerified(false) },
+                                    onCancelled = onCancelled
+                                )
+                            }
+                        }
+                    }
+                    is ApiResult.Err -> {
+                        showAdmin2FADialog(
+                            uid = uid,
+                            email = email,
+                            action = "login",
+                            isLoginGate = true,
+                            onVerified = { onVerified(false) },
+                            onCancelled = onCancelled
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private fun showAdmin2FADialog(
         uid: String,
         email: String,
@@ -4967,10 +5893,26 @@ class MainActivity : Activity() {
         onCancelled: () -> Unit
     ) {
         var resolvedUid = uid
-        val layout = LinearLayout(this).apply {
+
+        // Fullscreen #0D0E14 backdrop with a single centered #161822 card (20dp radius, 1dp #2A2D3D border)
+        val backdrop = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0D0E14"))
+            isClickable = true
+            isFocusable = true
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+        }
+
+        val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(14), dp(18), dp(10))
-            background = roundedBg(Color.parseColor("#10131E"), 12, Color.parseColor("#A855F7"))
+            background = roundedBg(Color.parseColor("#161822"), 20, Color.parseColor("#2A2D3D"))
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+        }
+
+        val titleText = TextView(this).apply {
+            text = "🔐 Подтверждение входа (2FA)"
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F0F4FA"))
         }
 
         val subtitle = TextView(this).apply {
@@ -4979,113 +5921,147 @@ class MainActivity : Activity() {
             } else {
                 "Для выполнения действия администратора введите 6-значный код из Telegram."
             }
-            textSize = 13f
+            textSize = 13.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, dp(8), 0, dp(14))
+        }
+
+        val codeLabel = TextView(this).apply {
+            text = "Код из Telegram (6 цифр)"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(0, 0, 0, dp(10))
+            setPadding(0, 0, 0, dp(6))
         }
 
         val codeEdit = EditText(this).apply {
-            hint = "6-значный код из Telegram"
-            setHintTextColor(Color.parseColor("#7886A0"))
-            setTextColor(Color.parseColor("#F0F6FF"))
-            textSize = 18f
+            hint = "123456"
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.parseColor("#F0F4FA"))
+            textSize = 20f
+            typeface = Typeface.MONOSPACE
             gravity = Gravity.CENTER
             isSingleLine = true
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            inputType = InputType.TYPE_CLASS_NUMBER
             filters = arrayOf(android.text.InputFilter.LengthFilter(6))
-            background = roundedBg(Color.parseColor("#0B0F19"), 10, Color.parseColor("#38BDF8"))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBg(Color.parseColor("#0D0E14"), 12, Color.parseColor("#2A2D3D"))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
         }
 
         val noticeText = TextView(this).apply {
             textSize = 12.5f
-            setPadding(0, dp(10), 0, 0)
-            setTextColor(Color.parseColor("#A0B9E6"))
+            setPadding(0, dp(12), 0, 0)
+            setTextColor(Color.parseColor("#94A3B8"))
             text = "Отправка 2FA-кода в Telegram..."
         }
 
-        layout.addView(subtitle)
-        layout.addView(codeEdit)
-        layout.addView(noticeText)
+        lateinit var btnConfirm: TextView
+        lateinit var btnResend: TextView
+        lateinit var btnCancel: TextView
 
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("🔐 Подтверждение входа (2FA)")
-            .setView(layout)
-            .setCancelable(false)
-            .setPositiveButton("Подтвердить", null)
-            .setNeutralButton("Отправить код повторно", null)
-            .setNegativeButton(if (isLoginGate) "Выйти" else "Отмена") { d, _ ->
-                d.dismiss()
-                onCancelled()
-            }
-            .create()
+        fun setButtonsEnabled(enabled: Boolean) {
+            btnConfirm.isEnabled = enabled
+            btnResend.isEnabled = enabled
+            btnCancel.isEnabled = enabled
+            val alphaVal = if (enabled) 1f else 0.55f
+            btnConfirm.alpha = alphaVal
+            btnResend.alpha = alphaVal
+            btnCancel.alpha = alphaVal
+        }
 
-        dialog.setOnShowListener {
-            val btnConfirm = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-            val btnResend = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
-
-            fun sendCode() {
-                btnConfirm.isEnabled = false
-                btnResend.isEnabled = false
-                noticeText.setTextColor(Color.parseColor("#A0B9E6"))
-                noticeText.text = "Отправка 2FA-кода в Telegram..."
-                bgPool.execute {
-                    val res = FirebaseClient.sendAdmin2FACode(email, resolvedUid, action)
-                    mainHandler.post {
-                        btnConfirm.isEnabled = true
-                        btnResend.isEnabled = true
-                        when (res) {
-                            is ApiResult.Ok -> {
-                                if (res.value.isNotBlank()) resolvedUid = res.value
-                                noticeText.setTextColor(Color.parseColor("#78E1A5"))
-                                noticeText.text = "6-значный код отправлен в Telegram (действует 3 минуты)."
-                            }
-                            is ApiResult.Err -> {
-                                noticeText.setTextColor(Color.parseColor("#E17878"))
-                                noticeText.text = res.message
-                            }
+        fun sendCode() {
+            setButtonsEnabled(false)
+            noticeText.setTextColor(Color.parseColor("#94A3B8"))
+            noticeText.text = "Отправка 2FA-кода в Telegram..."
+            bgPool.execute {
+                val res = FirebaseClient.sendAdmin2FACode(email, resolvedUid, action)
+                mainHandler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    setButtonsEnabled(true)
+                    when (res) {
+                        is ApiResult.Ok -> {
+                            if (res.value.isNotBlank()) resolvedUid = res.value
+                            noticeText.setTextColor(Color.parseColor("#78E1A5"))
+                            noticeText.text = "6-значный код отправлен в Telegram (действует 3 минуты)."
+                        }
+                        is ApiResult.Err -> {
+                            noticeText.setTextColor(Color.parseColor("#F87171"))
+                            noticeText.text = res.message
                         }
                     }
                 }
             }
+        }
 
-            btnResend.setOnClickListener { sendCode() }
-
-            btnConfirm.setOnClickListener {
-                val code = codeEdit.text.toString().trim()
-                if (code.length != 6 || !code.all { it.isDigit() }) {
-                    noticeText.setTextColor(Color.parseColor("#E17878"))
-                    noticeText.text = "Введите 6-значный цифровой код из Telegram."
-                    return@setOnClickListener
-                }
-                btnConfirm.isEnabled = false
-                btnResend.isEnabled = false
-                noticeText.setTextColor(Color.parseColor("#A0B9E6"))
-                noticeText.text = "Проверка кода..."
-                bgPool.execute {
-                    val res = FirebaseClient.verifyAdmin2FACode(resolvedUid, email, code)
-                    mainHandler.post {
-                        btnConfirm.isEnabled = true
-                        btnResend.isEnabled = true
-                        when (res) {
-                            is ApiResult.Ok -> {
-                                admin2faToken = res.value
-                                dialog.dismiss()
-                                onVerified(res.value)
-                            }
-                            is ApiResult.Err -> {
-                                noticeText.setTextColor(Color.parseColor("#E17878"))
-                                noticeText.text = res.message
-                            }
+        btnConfirm = makeUnifiedActionButton("Подтвердить", UnifiedButtonStyle.PRIMARY) {
+            val code = codeEdit.text.toString().trim()
+            if (code.length != 6 || !code.all { it.isDigit() }) {
+                noticeText.setTextColor(Color.parseColor("#F87171"))
+                noticeText.text = "Введите 6-значный цифровой код из Telegram."
+                return@makeUnifiedActionButton
+            }
+            setButtonsEnabled(false)
+            noticeText.setTextColor(Color.parseColor("#94A3B8"))
+            noticeText.text = "Проверка кода..."
+            val devName = Storage.getDeviceName()
+            bgPool.execute {
+                val res = FirebaseClient.verifyAdmin2FACode(resolvedUid, email, code, deviceId, devName)
+                mainHandler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    setButtonsEnabled(true)
+                    when (res) {
+                        is ApiResult.Ok -> {
+                            admin2faToken = res.value
+                            dismissTwoFaOverlay()
+                            onVerified(res.value)
+                        }
+                        is ApiResult.Err -> {
+                            noticeText.setTextColor(Color.parseColor("#F87171"))
+                            noticeText.text = res.message
                         }
                     }
                 }
             }
+        }
 
+        btnResend = makeUnifiedActionButton("Отправить код повторно", UnifiedButtonStyle.SECONDARY) {
             sendCode()
         }
 
-        dialog.show()
+        btnCancel = makeUnifiedActionButton(
+            if (isLoginGate) "Выйти из аккаунта" else "Отмена",
+            UnifiedButtonStyle.DANGER
+        ) {
+            dismissTwoFaOverlay()
+            onCancelled()
+        }
+
+        fun fullWidthLp(topDp: Int) = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(topDp) }
+
+        card.addView(titleText, fullWidthLp(0))
+        card.addView(subtitle, fullWidthLp(0))
+        card.addView(codeLabel, fullWidthLp(0))
+        card.addView(codeEdit, fullWidthLp(0))
+        card.addView(btnConfirm, fullWidthLp(16))
+        card.addView(btnResend, fullWidthLp(8))
+        card.addView(btnCancel, fullWidthLp(8))
+        card.addView(noticeText, fullWidthLp(4))
+
+        val maxCardWidth = minOf(resources.displayMetrics.widthPixels - dp(40), dp(420))
+        backdrop.addView(
+            card,
+            FrameLayout.LayoutParams(
+                maxCardWidth,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        )
+
+        setTwoFaOverlay(backdrop)
+        sendCode()
     }
 
     private fun makeChipButton(label: String, bgHex: String, fgHex: String, onClick: () -> Unit): TextView {
@@ -5228,13 +6204,18 @@ class MainActivity : Activity() {
         private fun incrementEpisode(origIdx: Int) {
             if (origIdx !in watched.indices) return
             val cur = watched[origIdx]
+            val nowTs = nowUnix()
             val tot = cur.effectiveTotalEpisodes()
             val nextEp = if (tot > 0) (cur.currentEpisode + 1).coerceAtMost(tot) else cur.currentEpisode + 1
             val nextWatchedEps = (cur.watchedEpisodes + nextEp).distinct().sorted()
             val finished = tot > 0 && nextEp >= tot
+            val nextStatus = if (finished) STATUS_WATCHED else STATUS_WATCHING
             val updated = cur.copy(
                 currentEpisode = nextEp,
-                status = if (finished) STATUS_WATCHED else STATUS_WATCHING,
+                timestampSec = 0,
+                lastPositionSec = 0,
+                lastWatchedAt = nowTs,
+                status = nextStatus,
                 hasNewEpisode = false,
                 watchedEpisodes = nextWatchedEps
             )
@@ -5247,12 +6228,16 @@ class MainActivity : Activity() {
                     episode = nextEp,
                     episodesTotal = tot,
                     posterUrl = updated.posterUrl ?: updated.thumbUrl ?: "",
-                    updatedAt = nowUnix(),
+                    updatedAt = nowTs,
                     shikimoriId = updated.shikimoriId ?: 0L,
                     animeId = updated.id,
                     source = updated.source.jsonValue
                 )
             )
+            val shId = updated.shikimoriId ?: 0L
+            if (shId > 0L) {
+                syncShikimoriRateAsync(shId, nextStatus, nextEp, updated.rating)
+            }
             if (finished) {
                 showToast("Сезон завершён! Перенесено в «Просмотрено»")
             }

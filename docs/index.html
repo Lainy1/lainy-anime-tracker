@@ -37,24 +37,24 @@
         <div class="hero-logo-wrap">
           <img src="assets/icon.png" alt="Логотип Lainy Anime Tracker" class="hero-logo" width="128" height="128" />
         </div>
-        <div class="version-badge" id="version-badge">✦ Актуальная версия: v1.9.0</div>
+        <div class="version-badge" id="version-badge">✦ Актуальная версия: v2.0.0</div>
         <h1>Lainy Anime Tracker</h1>
         <p class="hero-subtitle">
           Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с неоновым дизайном, системой друзей, личным профилем, встроенным онлайн-плеером и автосинхронизацией прогресса
         </p>
 
         <div class="download-actions">
-          <a id="btn-win" class="btn btn-primary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v1.9.0" target="_blank" rel="noopener">
+          <a id="btn-win" class="btn btn-primary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.0" target="_blank" rel="noopener">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path d="M3 5.5L10.5 4.4V11.5H3V5.5ZM11.5 4.2L21 2.8V11.5H11.5V4.2ZM3 12.5H10.5V19.6L3 18.5V12.5ZM11.5 12.5H21V21.2L11.5 19.8V12.5Z"/>
             </svg>
             <span class="btn-text">
               <strong>Скачать для Windows (.exe)</strong>
-              <small id="win-size">Windows 10 / 11 • ~5.9 МБ</small>
+              <small id="win-size">Windows 10 / 11 • v2.0.0</small>
             </span>
           </a>
 
-          <a id="btn-android" class="btn btn-secondary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v1.9.0" target="_blank" rel="noopener">
+          <a id="btn-android" class="btn btn-secondary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.0" target="_blank" rel="noopener">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path d="M17.6 9.48L19.44 6.3C19.54 6.12 19.48 5.89 19.3 5.79C19.12 5.69 18.89 5.75 18.79 5.93L16.92 9.16C15.46 8.5 13.79 8.12 12 8.12C10.21 8.12 8.54 8.5 7.08 9.16L5.21 5.93C5.11 5.75 4.88 5.69 4.7 5.79C4.52 5.89 4.46 6.12 4.56 6.3L6.4 9.48C3.3 11.16 1.19 14.3 1 18H23C22.81 14.3 20.7 11.16 17.6 9.48ZM7.5 15C6.81 15 6.25 14.44 6.25 13.75C6.25 13.06 6.81 12.5 7.5 12.5C8.19 12.5 8.75 13.06 8.75 13.75C8.75 14.44 8.19 15 7.5 15ZM16.5 15C15.81 15 15.25 14.44 15.25 13.75C15.25 13.06 15.81 12.5 16.5 12.5C17.19 12.5 17.75 13.06 17.75 13.75C17.75 14.44 17.19 15 16.5 15Z"/>
             </svg>
@@ -112,17 +112,18 @@
 
     <section id="changelog" class="section">
       <div class="container">
-        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v1.9.0</h2>
+        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v2.0.0</h2>
         <div class="card changelog-card">
           <div class="changelog-head">
-            <span class="changelog-tag">v1.9.0</span>
-            <span class="changelog-sub">Хотфикс ошибки 403 Forbidden со Shikimori: переход на shikimori.io, чистые заголовки и резервный прокси</span>
+            <span class="changelog-tag">v2.0.0</span>
+            <span class="changelog-sub">Мажорное обновление: AniSkip, «Рулетка», стрик, косметика Premium, Shikimori OAuth2, таймкоды, промокоды и РСЯ</span>
           </div>
           <ul class="changelog-list">
-            <li><strong>Переход на актуальный домен <code>https://shikimori.io</code> (Windows и Android):</strong> все запросы к API, относительные пути постеров <code>/system/animes/...</code> и ссылки переведены на <code>https://shikimori.io</code> с автомиграцией сохранённых URL.</li>
-            <li><strong>Чистые заголовки и таймаут 12 секунд:</strong> во всех запросах к Shikimori принудительно передаются <code>User-Agent: LainyAnimeTracker/1.9.0</code> и <code>Accept: application/json</code> без <code>Origin</code>/<code>Referer</code>, что устраняет блокировку WAF <code>403 Forbidden</code>.</li>
-            <li><strong>Автоматический резервный прокси Яндекс Облака:</strong> при получении <code>403</code>, <code>429</code>, <code>5xx</code> или сетевом таймауте оба клиента автоматически повторяют запрос через <code>?route=api/shikimori-proxy</code>.</li>
-            <li><strong>Обновлены сборки Windows (<code>.exe</code>) и Android (<code>.apk</code>):</strong> актуальная версия <code>v1.9.0</code>.</li>
+            <li><strong>Кнопка «Пропустить опенинг / эндинг» (AniSkip):</strong> фоновая загрузка таймингов OP/ED по <code>mal_id</code> и полупрозрачная кнопка пропуска поверх плеера.</li>
+            <li><strong>«Рулетка» в разделе «Запланировано»:</strong> плавная анимация перебора тайтлов с фильтром «Все / Короткие до 13 серий» и мгновенным запуском просмотра.</li>
+            <li><strong>Ударный режим (стрик) и бонусы Premium:</strong> счётчик ежедневного стрика <code>🔥</code> в профиле, 4 акцентные темы интерфейса, анимированные градиентные рамки аватара (видны и друзьям) и полное отключение рекламы Яндекса для Premium.</li>
+            <li><strong>Синхронизация таймкодов, Shikimori OAuth2, промокоды и Telegram-уведомления:</strong> автоматическое сохранение позиции просмотра, двусторонняя синхронизация со Shikimori, активация промокодов и оповещения о новых сериях.</li>
+            <li><strong>Обновлены сборки Windows (<code>.exe</code>) и Android (<code>.apk</code>):</strong> актуальная версия <code>v2.0.0</code>.</li>
           </ul>
         </div>
       </div>

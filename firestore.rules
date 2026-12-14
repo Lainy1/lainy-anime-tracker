@@ -13,7 +13,10 @@ service cloud.firestore {
         .hasOnly([
           'nickname', 'nickname_lower', 'avatar', 'avatar_url', 'email',
           'watched_json', 'updated_at', 'is_premium', 'last_seen',
-          'current_watching', 'watching_list'
+          'current_watching', 'watching_list', 'hide_watching_status',
+          'notify_new_episodes', 'telegram_id',
+          'watch_streak_days', 'last_watch_date',
+          'accent_theme', 'avatar_frame'
         ]);
     }
     function subscriptionFieldsOnly() {

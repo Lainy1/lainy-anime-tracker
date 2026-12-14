@@ -165,17 +165,30 @@
       showToast("Сначала привяжите аккаунт трекера", "error");
       return;
     }
+    const giftEnabled = Boolean($("gift-toggle") && $("gift-toggle").checked);
+    const giftRecipient = giftEnabled && $("gift-recipient-input")
+      ? $("gift-recipient-input").value.trim()
+      : "";
+    if (giftEnabled && !giftRecipient) {
+      showToast("Введите никнейм или Email друга для подарка", "error");
+      return;
+    }
+
     const btnStars = $("btn-pay-stars");
     const btnCard = $("btn-pay-card");
     btnStars.disabled = true;
     btnCard.disabled = true;
 
     try {
-      const res = await apiCall("api/create-invoice", {
+      const payload = {
         plan: state.selectedPlan,
         method,
         uid: state.profile.uid,
-      });
+      };
+      if (giftEnabled && giftRecipient) {
+        payload.gift_recipient = giftRecipient;
+      }
+      const res = await apiCall("api/create-invoice", payload);
 
       if (!res.invoiceUrl) {
         throw new Error("Не удалось получить ссылку на оплату");
@@ -330,6 +343,17 @@
 
     $("btn-pay-stars").addEventListener("click", () => handlePayment("stars"));
     $("btn-pay-card").addEventListener("click", () => handlePayment("card"));
+
+    const giftToggle = $("gift-toggle");
+    const giftWrap = $("gift-recipient-wrap");
+    if (giftToggle && giftWrap) {
+      giftToggle.addEventListener("change", () => {
+        giftWrap.classList.toggle("hidden", !giftToggle.checked);
+        if (giftToggle.checked && $("gift-recipient-input")) {
+          $("gift-recipient-input").focus();
+        }
+      });
+    }
 
     // Admin duration chips
     document.querySelectorAll("#admin-duration-chips .chip").forEach((chip) => {

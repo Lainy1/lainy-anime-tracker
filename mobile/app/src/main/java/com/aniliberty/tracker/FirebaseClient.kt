@@ -31,7 +31,14 @@ data class UserProfile(
     val tier: String = "free",
     val expiresAt: Long = 0L,
     val permanent: Boolean = false,
-    val grantedBy: String = ""
+    val grantedBy: String = "",
+    val hideWatchingStatus: Boolean = false,
+    val notifyNewEpisodes: Boolean = false,
+    val telegramId: Long = 0L,
+    val watchStreakDays: Int = 0,
+    val lastWatchDate: String = "",
+    val accentTheme: String = "default",
+    val avatarFrame: String = "none"
 ) {
     /** "free" | "premium" | "special" after expiry check. */
     fun effectiveTier(now: Long = nowUnix()): String {
@@ -46,6 +53,40 @@ data class UserProfile(
         "special" -> "Специальный"
         else -> "Бесплатный"
     }
+    fun effectiveAccentTheme(now: Long = nowUnix()): String {
+        if (!isActive(now)) return "default"
+        return when (accentTheme.trim()) {
+            "cyberpunk_pink", "emerald", "gold" -> accentTheme.trim()
+            else -> "default"
+        }
+    }
+    fun effectiveAvatarFrame(now: Long = nowUnix()): String {
+        if (!isActive(now)) return "none"
+        return when (avatarFrame.trim()) {
+            "neon_cyber", "emerald_pulse", "solar_gold", "aurora" -> avatarFrame.trim()
+            else -> "none"
+        }
+    }
+    fun withRecordedWatchToday(): Pair<UserProfile, Boolean> {
+        val (today, yesterday) = todayAndYesterdayYmdUtc()
+        if (lastWatchDate == today) {
+            return if (watchStreakDays <= 0) {
+                copy(watchStreakDays = 1) to true
+            } else {
+                this to false
+            }
+        }
+        val nextStreak = if (lastWatchDate == yesterday) maxOf(1, watchStreakDays) + 1 else 1
+        return copy(watchStreakDays = nextStreak, lastWatchDate = today) to true
+    }
+}
+
+fun todayAndYesterdayYmdUtc(): Pair<String, String> {
+    val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
+        timeZone = java.util.TimeZone.getTimeZone("UTC")
+    }
+    val nowMs = System.currentTimeMillis()
+    return fmt.format(java.util.Date(nowMs)) to fmt.format(java.util.Date(nowMs - 86_400_000L))
 }
 sealed class ApiResult<out T> {
     data class Ok<T>(val value: T) : ApiResult<T>()
@@ -65,7 +106,7 @@ object FirebaseClient {
     private const val KEY_ID_TOKEN = "id_token"
     private const val KEY_REFRESH_TOKEN = "refresh_token"
     private const val KEY_EXPIRES_AT = "expires_at_unix"
-    private const val USER_AGENT = "LainyAnimeTracker/1.9.0"
+    private const val USER_AGENT = "LainyAnimeTracker/2.0.0"
     const val CLOUD_BACKEND_URL = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp"
 
     fun isAdminEmail(email: String?): Boolean =
@@ -440,7 +481,14 @@ object FirebaseClient {
             tier = str("subscription_tier").ifBlank { "free" },
             expiresAt = long("subscription_expires_at"),
             permanent = bool("subscription_permanent"),
-            grantedBy = str("granted_by")
+            grantedBy = str("granted_by"),
+            hideWatchingStatus = bool("hide_watching_status"),
+            notifyNewEpisodes = bool("notify_new_episodes"),
+            telegramId = long("telegram_id"),
+            watchStreakDays = long("watch_streak_days").toInt().coerceAtLeast(0),
+            lastWatchDate = str("last_watch_date"),
+            accentTheme = str("accent_theme").ifBlank { "default" },
+            avatarFrame = str("avatar_frame").ifBlank { "none" }
         )
     }
 
@@ -480,6 +528,166 @@ object FirebaseClient {
         }
         if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
         return ApiResult.Ok(s)
+    }
+
+    /** Saves `hide_watching_status` in `users/{uid}` and clears `current_watching` when enabling stealth mode. */
+    fun pushHideWatchingStatus(session: AuthSession, hide: Boolean): ApiResult<AuthSession> {
+        val maskList = ArrayList<String>().apply {
+            add("hide_watching_status")
+            if (hide) add("current_watching")
+        }
+        val fields = JSONObject().apply {
+            put("hide_watching_status", JSONObject().put("booleanValue", hide))
+            if (hide) {
+                put("current_watching", JSONObject().put("nullValue", JSONObject.NULL))
+            }
+        }
+        val mask = maskList.joinToString("&") { "updateMask.fieldPaths=$it" }
+        val payload = JSONObject().put("fields", fields).toString()
+        val (s, resp) = when (val r = authed(session, "${docUrlFor(session.userId)}?$mask", "PATCH", payload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return ApiResult.Ok(s)
+    }
+
+    fun saveTelegramNotifySettings(
+        session: AuthSession,
+        notify: Boolean,
+        telegramId: Long
+    ): ApiResult<AuthSession> {
+        val maskList = ArrayList<String>().apply {
+            add("notify_new_episodes")
+            if (telegramId > 0L) add("telegram_id")
+        }
+        val fields = JSONObject().apply {
+            put("notify_new_episodes", JSONObject().put("booleanValue", notify))
+            if (telegramId > 0L) {
+                put("telegram_id", JSONObject().put("integerValue", telegramId.toString()))
+            }
+        }
+        val mask = maskList.joinToString("&") { "updateMask.fieldPaths=$it" }
+        val payload = JSONObject().put("fields", fields).toString()
+        val (s, resp) = when (val r = authed(session, "${docUrlFor(session.userId)}?$mask", "PATCH", payload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return ApiResult.Ok(s)
+    }
+
+    fun pushWatchStreak(session: AuthSession, streakDays: Int, lastWatchDate: String): ApiResult<AuthSession> {
+        val mask = "updateMask.fieldPaths=watch_streak_days&updateMask.fieldPaths=last_watch_date"
+        val fields = JSONObject().apply {
+            put("watch_streak_days", JSONObject().put("integerValue", streakDays.toString()))
+            put("last_watch_date", JSONObject().put("stringValue", lastWatchDate))
+        }
+        val payload = JSONObject().put("fields", fields).toString()
+        val (s, resp) = when (val r = authed(session, "${docUrlFor(session.userId)}?$mask", "PATCH", payload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return ApiResult.Ok(s)
+    }
+
+    fun pushPremiumCosmetics(session: AuthSession, accentTheme: String, avatarFrame: String): ApiResult<AuthSession> {
+        val mask = "updateMask.fieldPaths=accent_theme&updateMask.fieldPaths=avatar_frame"
+        val fields = JSONObject().apply {
+            put("accent_theme", JSONObject().put("stringValue", accentTheme))
+            put("avatar_frame", JSONObject().put("stringValue", avatarFrame))
+        }
+        val payload = JSONObject().put("fields", fields).toString()
+        val (s, resp) = when (val r = authed(session, "${docUrlFor(session.userId)}?$mask", "PATCH", payload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return ApiResult.Ok(s)
+    }
+
+    fun redeemPromoCode(session: AuthSession, code: String): ApiResult<Pair<AuthSession, String>> {
+        val clean = code.trim().uppercase()
+        if (clean.isEmpty()) return ApiResult.Err("Введите промокод.")
+        var active = when (val r = ensureFreshSession(session)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        val url = "$CLOUD_BACKEND_URL?route=api/promo/redeem"
+        fun callOnce(s: AuthSession): ApiResult<Pair<Int, String>> {
+            val payload = JSONObject().apply {
+                put("code", clean)
+                put("id_token", s.idToken)
+            }.toString()
+            return executeHttp(
+                url,
+                "POST",
+                mapOf(
+                    "Content-Type" to "application/json",
+                    "Authorization" to "Bearer ${s.idToken}"
+                ),
+                payload
+            )
+        }
+        var resp = when (val r = callOnce(active)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first == 401) {
+            active = when (val r = refreshSession(active)) {
+                is ApiResult.Ok -> r.value
+                is ApiResult.Err -> return r
+            }
+            resp = when (val r = callOnce(active)) {
+                is ApiResult.Ok -> r.value
+                is ApiResult.Err -> return r
+            }
+        }
+        val (status, body) = resp
+        if (status >= 400) return ApiResult.Err(extractCloudError(body, status))
+        return try {
+            val obj = JSONObject(body)
+            if (!obj.optBoolean("ok", false)) return ApiResult.Err(extractCloudError(body, status))
+            val msg = obj.optString("message", "Промокод успешно активирован!")
+            ApiResult.Ok(active to msg)
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка ответа сервера: ${e.message}")
+        }
+    }
+
+    fun createPromoCodeViaCloud(session2FAToken: String, days: Int): AdminGrantResult {
+        val url = "$CLOUD_BACKEND_URL?route=api/promo/create"
+        val payload = JSONObject().apply {
+            put("session_2fa_token", session2FAToken)
+            put("days", days)
+        }.toString()
+        val resp = when (
+            val r = executeHttp(
+                url,
+                "POST",
+                mapOf(
+                    "Content-Type" to "application/json",
+                    "X-2FA-Token" to session2FAToken
+                ),
+                payload
+            )
+        ) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return AdminGrantResult.Err(r.message)
+        }
+        val (status, body) = resp
+        if (status == 401) return AdminGrantResult.TokenExpired(extractCloudError(body, status))
+        if (status >= 400) return AdminGrantResult.Err(extractCloudError(body, status))
+        return try {
+            val obj = JSONObject(body)
+            if (!obj.optBoolean("ok", false)) return AdminGrantResult.Err(extractCloudError(body, status))
+            val code = obj.optString("code", "").trim()
+            if (code.isEmpty()) AdminGrantResult.Err("Сервер не вернул промокод")
+            else AdminGrantResult.Ok(code)
+        } catch (e: Exception) {
+            AdminGrantResult.Err("Ошибка ответа сервера: ${e.message}")
+        }
     }
 
     /** Admin: find users/{uid} by `email` field via structured query. Returns uid or null. */
@@ -579,6 +787,51 @@ object FirebaseClient {
         }
     }
 
+    sealed class TwoFaCheckResult {
+        data class Trusted(val token: String) : TwoFaCheckResult()
+        data class Untrusted(val reason: String) : TwoFaCheckResult()
+    }
+
+    /** POST ?route=api/2fa/check -> checks whether (uid, device_id, IP) is a trusted device */
+    fun checkAdmin2FATrusted(uid: String, email: String, deviceId: String): ApiResult<TwoFaCheckResult> {
+        val url = "$CLOUD_BACKEND_URL?route=api/2fa/check"
+        val payload = JSONObject()
+            .put("uid", uid.trim())
+            .put("email", email.trim().lowercase())
+            .put("device_id", deviceId.trim())
+            .toString()
+        val resp = when (
+            val r = executeHttp(url, "POST", mapOf("Content-Type" to "application/json"), payload)
+        ) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) {
+            return ApiResult.Err(extractCloudError(resp.second, resp.first))
+        }
+        return try {
+            val o = JSONObject(resp.second)
+            if (!o.optBoolean("ok", false)) {
+                return ApiResult.Err(extractCloudError(resp.second, resp.first))
+            }
+            if (o.optBoolean("trusted", false)) {
+                val token = o.optString("session_2fa_token", "")
+                    .ifBlank { o.optString("token", "") }
+                    .trim()
+                if (token.isEmpty()) {
+                    ApiResult.Err("Сервер не вернул session_2fa_token")
+                } else {
+                    ApiResult.Ok(TwoFaCheckResult.Trusted(token))
+                }
+            } else {
+                val reason = o.optString("reason", "new_device_or_ip").ifBlank { "new_device_or_ip" }
+                ApiResult.Ok(TwoFaCheckResult.Untrusted(reason))
+            }
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка ответа 2FA check: ${e.message}")
+        }
+    }
+
     /** POST ?route=api/2fa/send -> returns verified admin UID */
     fun sendAdmin2FACode(email: String, uid: String, action: String): ApiResult<String> {
         val url = "$CLOUD_BACKEND_URL?route=api/2fa/send"
@@ -608,13 +861,21 @@ object FirebaseClient {
         }
     }
 
-    /** POST ?route=api/2fa/verify -> returns session_2fa_token */
-    fun verifyAdmin2FACode(uid: String, email: String, code: String): ApiResult<String> {
+    /** POST ?route=api/2fa/verify -> returns session_2fa_token and registers trusted device */
+    fun verifyAdmin2FACode(
+        uid: String,
+        email: String,
+        code: String,
+        deviceId: String,
+        deviceName: String
+    ): ApiResult<String> {
         val url = "$CLOUD_BACKEND_URL?route=api/2fa/verify"
         val payload = JSONObject()
             .put("uid", uid.trim())
             .put("email", email.trim().lowercase())
             .put("code", code.trim())
+            .put("device_id", deviceId.trim())
+            .put("device_name", deviceName.trim())
             .toString()
         val resp = when (
             val r = executeHttp(url, "POST", mapOf("Content-Type" to "application/json"), payload)
@@ -630,7 +891,9 @@ object FirebaseClient {
             if (!o.optBoolean("ok", false)) {
                 return ApiResult.Err(extractCloudError(resp.second, resp.first))
             }
-            val token = o.optString("token", "").trim()
+            val token = o.optString("session_2fa_token", "")
+                .ifBlank { o.optString("token", "") }
+                .trim()
             if (token.isEmpty()) {
                 ApiResult.Err("Сервер не вернул session_2fa_token")
             } else {
@@ -735,23 +998,28 @@ object FirebaseClient {
     ): ApiResult<AuthSession> {
         val now = nowUnix()
         val watchingItems = buildWatchingItems(entries)
-        val current = explicitCurrent ?: watchingItems.firstOrNull()?.let { w ->
-            CurrentWatchingInfo(
-                title = w.title,
-                episode = w.currentEpisode,
-                episodesTotal = w.episodesTotal,
-                posterUrl = w.posterUrl,
-                updatedAt = now,
-                shikimoriId = w.shikimoriId,
-                animeId = w.animeId,
-                source = w.source
-            )
+        val current = if (profile.hideWatchingStatus) {
+            null
+        } else {
+            explicitCurrent ?: watchingItems.firstOrNull()?.let { w ->
+                CurrentWatchingInfo(
+                    title = w.title,
+                    episode = w.currentEpisode,
+                    episodesTotal = w.episodesTotal,
+                    posterUrl = w.posterUrl,
+                    updatedAt = now,
+                    shikimoriId = w.shikimoriId,
+                    animeId = w.animeId,
+                    source = w.source
+                )
+            }
         }
 
         val mask = ArrayList<String>().apply {
             add("email")
             add("is_premium")
             add("last_seen")
+            add("hide_watching_status")
             add("current_watching")
             add("watching_list")
         }
@@ -766,6 +1034,7 @@ object FirebaseClient {
             }
             put("is_premium", JSONObject().put("booleanValue", profile.isActive()))
             put("last_seen", JSONObject().put("integerValue", now.toString()))
+            put("hide_watching_status", JSONObject().put("booleanValue", profile.hideWatchingStatus))
             if (current != null) {
                 put("current_watching", JSONObject().put("mapValue", JSONObject().put("fields", JSONObject().apply {
                     put("title", JSONObject().put("stringValue", current.title))
@@ -812,9 +1081,10 @@ object FirebaseClient {
 
         val prof = parseProfile(fields)
         val isPrem = bool(fields, "is_premium") || prof.isActive()
-        val cwFields = fields?.optJSONObject("current_watching")?.optJSONObject("mapValue")?.optJSONObject("fields")
+        val hideStatus = prof.hideWatchingStatus || bool(fields, "hide_watching_status")
+        val cwFields = if (hideStatus) null else fields?.optJSONObject("current_watching")?.optJSONObject("mapValue")?.optJSONObject("fields")
         val cwTitle = str(cwFields, "title")
-        val currentWatching = if (cwTitle.isNotBlank()) {
+        val currentWatching = if (!hideStatus && cwTitle.isNotBlank()) {
             CurrentWatchingInfo(
                 title = cwTitle,
                 episode = long(cwFields, "episode").toInt(),
@@ -849,6 +1119,13 @@ object FirebaseClient {
             }
         }
 
+        val allEntries: List<WatchedEntry> = try {
+            val rawWatched = str(fields, "watched_json")
+            if (rawWatched.isNotBlank()) WatchedEntry.listFromJsonString(rawWatched) else emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+
         val lastSeen = long(fields, "last_seen").let { if (it > 0L) it else long(fields, "updated_at") }
         return FriendProfile(
             uid = uid,
@@ -861,8 +1138,12 @@ object FirebaseClient {
             lastSeen = lastSeen,
             status = status,
             createdAt = createdAt,
+            hideWatchingStatus = hideStatus,
             currentWatching = currentWatching,
-            watchingList = watchingList
+            watchingList = watchingList,
+            allEntries = allEntries,
+            avatarFrame = if (isPrem) prof.avatarFrame.trim().ifBlank { "none" } else "none",
+            watchStreakDays = prof.watchStreakDays
         )
     }
 
@@ -1083,8 +1364,12 @@ data class FriendProfile(
     val lastSeen: Long = 0L,
     val status: String = "",
     val createdAt: Long = 0L,
+    val hideWatchingStatus: Boolean = false,
     val currentWatching: CurrentWatchingInfo? = null,
-    val watchingList: List<FriendWatchingItem> = emptyList()
+    val watchingList: List<FriendWatchingItem> = emptyList(),
+    val allEntries: List<WatchedEntry> = emptyList(),
+    val avatarFrame: String = "none",
+    val watchStreakDays: Int = 0
 ) {
     fun displayName(): String = nickname.trim().ifEmpty { email.trim().ifEmpty { uid } }
     fun isOnlineRecently(): Boolean = lastSeen > 0L && (nowUnix() - lastSeen) <= 900L

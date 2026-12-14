@@ -7,19 +7,19 @@
     <img src="https://img.shields.io/badge/Windows-Rust%20%2F%20eframe-38BDF8?style=for-the-badge&logo=windows" alt="Windows" />
     <img src="https://img.shields.io/badge/Android-Kotlin-A855F7?style=for-the-badge&logo=android" alt="Android" />
     <img src="https://img.shields.io/badge/Sync-Firebase%20Firestore-EC4899?style=for-the-badge&logo=firebase" alt="Firebase" />
-    <img src="https://img.shields.io/badge/Release-v1.9.0-38BDF8?style=for-the-badge" alt="Version v1.9.0" />
+    <img src="https://img.shields.io/badge/Release-v2.0.0-38BDF8?style=for-the-badge" alt="Version v2.0.0" />
   </p>
 
   <p>
     <a href="https://lainy1.github.io/lainy-anime-tracker/"><strong>🌐 Скачать с сайта (GitHub Pages)</strong></a> •
-    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v1.9.0"><strong>📦 Релиз v1.9.0</strong></a> •
+    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.0"><strong>📦 Релиз v2.0.0</strong></a> •
     <a href="https://lainy1.github.io/lainy-anime-tracker/miniapp/"><strong>✨ Telegram Mini App (Premium)</strong></a>
   </p>
 </div>
 
 ---
 
-## ✦ Возможности (v1.9.0)
+## ✦ Возможности (v2.0.0)
 
 - **Система друзей и статус «Что смотрит друг» (Windows и Android):** поиск друзей по нику или Email, заявки в друзья, индикатор активности, отображение текущего аниме и серии друга в реальном времени и просмотр вкладки «Смотрю» друга с быстрым добавлением в «В планах».
 
@@ -31,6 +31,17 @@
 - **Умное восстановление обложек и офлайн-кэш:** параллельная загрузка постеров с `https://shikimori.io`, проверка HTTP 200 / `image/*`, каскадный фолбэк (`original` → `preview`/`x96` → постер AniLiberty → градиентная заглушка) и автоочистка битого кэша `covers_cache/`.
 - **Импорт со Shikimori, хронология франшиз и JSON-бэкап:** импорт списка со `https://shikimori.io` по нику с резервным прокси Яндекс Облака (`?route=api/shikimori-proxy`), нечёткое сравнение названий, ручная привязка по ссылке, лента связанных релизов (приквелы, сиквелы, фильмы, OVA), сортировка, фильтры по жанрам, «Случайный тайтл» и экспорт/импорт `.json` / `.txt`.
 - **Автосинхронизация в реальном времени (ПК ↔ Android):** фоновый двусторонний обмен с Cloud Firestore каждые 5 минут и при локальных правках.
+
+---
+
+## 🆕 Что нового в v2.0.0
+
+- **Рекламный преролл РСЯ и полное отключение рекламы для Premium:** интеграция Yandex Mobile Ads SDK (`R-M-20655289-1`) на Android и преролла РСЯ на Windows с полным отключением загрузки и показа рекламы для подписчиков Premium.
+- **Единый 2FA и доверенные устройства:** запоминание доверенных устройств и IP для админ-доступа, унифицированный UI входа и 2FA.
+- **Синхронизация таймкодов и двусторонняя синхронизация Shikimori OAuth2:** автоматическое сохранение позиции воспроизведения и синхронизация статусов/серий со Shikimori.
+- **Промокоды и Telegram-уведомления о новых сериях:** активация промокодов в профиле и настройка уведомлений в Telegram.
+- **AniSkip, «Рулетка», ударный режим и косметика Premium:** кнопка «Пропустить опенинг / эндинг» через API AniSkip, анимированная рулетка в «Запланировано» (с фильтром «Все» / «Короткие до 13 серий»), счётчик стрика (`🔥`) в профиле, 4 акцентные темы интерфейса и анимированные градиентные рамки аватара (отображаются и у друзей).
+- **Обновлены сборки Windows (`.exe`) и Android (`.apk`):** актуальная версия `v2.0.0`.
 
 ---
 

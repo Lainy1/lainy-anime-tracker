@@ -14,7 +14,7 @@ use crate::models::{
     STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const USER_AGENT: &str = "LainyAnimeTracker/1.9.0";
+const USER_AGENT: &str = "LainyAnimeTracker/2.0.0";
 const SHIKIMORI_TIMEOUT_SECS: u64 = 12;
 const SEARCH_PROXY_URL: &str = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp";
 const ANILIBRIA_V3_BASE_URL: &str = "https://api.anilibria.tv";
@@ -2668,6 +2668,273 @@ pub fn fetch_shikimori_calendar() -> Result<Vec<CalendarAnimeItem>, String> {
             .then_with(|| a.sort_unix.cmp(&b.sort_unix))
     });
     Ok(out)
+}
+
+// ===================== v2.0.0: Shikimori OAuth2 & user_rates sync =====================
+
+pub fn build_shikimori_oauth_authorize_url(client_id: &str, redirect_uri: &str) -> String {
+    let cid = percent_encode(client_id.trim());
+    let ruri = percent_encode(if redirect_uri.trim().is_empty() {
+        "urn:ietf:wg:oauth:2.0:oob"
+    } else {
+        redirect_uri.trim()
+    });
+    format!(
+        "{SHIKIMORI_BASE_URL}/oauth/authorize?client_id={cid}&redirect_uri={ruri}&response_type=code&scope=user_rates"
+    )
+}
+
+fn map_status_to_shikimori(status: &str) -> &'static str {
+    match crate::models::normalize_status(status).as_str() {
+        STATUS_WATCHING => "watching",
+        STATUS_PLANNED => "planned",
+        STATUS_DROPPED => "dropped",
+        _ => "completed",
+    }
+}
+
+fn read_ureq_text_status(res: Result<ureq::Response, ureq::Error>) -> Result<(u16, String), String> {
+    match res {
+        Ok(resp) => {
+            let status = resp.status();
+            let mut body = String::new();
+            resp.into_reader()
+                .take(2 * 1024 * 1024)
+                .read_to_string(&mut body)
+                .map_err(|e| format!("Ошибка чтения ответа Shikimori: {e}"))?;
+            Ok((status, body))
+        }
+        Err(ureq::Error::Status(status, resp)) => {
+            let mut body = String::new();
+            let _ = resp.into_reader().take(1024 * 1024).read_to_string(&mut body);
+            Ok((status, body))
+        }
+        Err(ureq::Error::Transport(t)) => Err(format!("Ошибка сети Shikimori: {t}")),
+    }
+}
+
+fn parse_shikimori_token_response(
+    body: &str,
+    client_id: &str,
+    client_secret: &str,
+    redirect_uri: &str,
+    prev_user_id: u64,
+    prev_nickname: &str,
+) -> Result<crate::storage::ShikimoriOAuthTokens, String> {
+    let v: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| format!("Ошибка разбора OAuth-ответа Shikimori: {e}"))?;
+    let access_token = v
+        .get("access_token")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Shikimori не вернул access_token".to_string())?
+        .to_string();
+    let refresh_token = v
+        .get("refresh_token")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Shikimori не вернул refresh_token".to_string())?
+        .to_string();
+    let expires_in = v.get("expires_in").and_then(|x| x.as_u64()).unwrap_or(86400);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Ok(crate::storage::ShikimoriOAuthTokens {
+        client_id: client_id.trim().to_string(),
+        client_secret: client_secret.trim().to_string(),
+        redirect_uri: if redirect_uri.trim().is_empty() {
+            "urn:ietf:wg:oauth:2.0:oob".to_string()
+        } else {
+            redirect_uri.trim().to_string()
+        },
+        shikimori_access_token: access_token,
+        shikimori_refresh_token: refresh_token,
+        expires_at_unix: now + expires_in,
+        user_id: prev_user_id,
+        nickname: prev_nickname.to_string(),
+    })
+}
+
+pub fn fetch_shikimori_whoami(access_token: &str) -> Result<(u64, String), String> {
+    let url = format!("{SHIKIMORI_BASE_URL}/api/users/whoami");
+    let (status, body) = read_ureq_text_status(
+        shikimori_agent()
+            .get(&url)
+            .set("User-Agent", USER_AGENT)
+            .set("Accept", "application/json")
+            .set("Authorization", &format!("Bearer {}", access_token.trim()))
+            .call(),
+    )?;
+    if status >= 400 {
+        return Err(format!("Shikimori whoami: HTTP {status}"));
+    }
+    let v: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| format!("Ошибка разбора профиля Shikimori: {e}"))?;
+    let uid = v
+        .get("id")
+        .and_then(|x| x.as_u64())
+        .filter(|&id| id > 0)
+        .ok_or_else(|| "Не удалось определить user_id Shikimori".to_string())?;
+    let nick = v
+        .get("nickname")
+        .and_then(|x| x.as_str())
+        .unwrap_or("Shikimori")
+        .trim()
+        .to_string();
+    Ok((uid, nick))
+}
+
+pub fn exchange_shikimori_oauth_code(
+    client_id: &str,
+    client_secret: &str,
+    redirect_uri: &str,
+    code: &str,
+) -> Result<crate::storage::ShikimoriOAuthTokens, String> {
+    let cid = client_id.trim();
+    let csec = client_secret.trim();
+    let code_clean = code.trim();
+    let ruri = if redirect_uri.trim().is_empty() {
+        "urn:ietf:wg:oauth:2.0:oob"
+    } else {
+        redirect_uri.trim()
+    };
+    if cid.is_empty() || csec.is_empty() {
+        return Err("Укажите Client ID и Client Secret приложения Shikimori.".to_string());
+    }
+    if code_clean.is_empty() {
+        return Err("Введите код авторизации Shikimori.".to_string());
+    }
+    let url = format!("{SHIKIMORI_BASE_URL}/oauth/token");
+    let (status, body) = read_ureq_text_status(
+        shikimori_agent()
+            .post(&url)
+            .set("User-Agent", USER_AGENT)
+            .set("Accept", "application/json")
+            .send_form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", cid),
+                ("client_secret", csec),
+                ("code", code_clean),
+                ("redirect_uri", ruri),
+            ]),
+    )?;
+    if status >= 400 {
+        return Err(format!("Ошибка OAuth Shikimori (HTTP {status}): {body}"));
+    }
+    let mut tokens = parse_shikimori_token_response(&body, cid, csec, ruri, 0, "")?;
+    let (uid, nick) = fetch_shikimori_whoami(&tokens.shikimori_access_token)?;
+    tokens.user_id = uid;
+    tokens.nickname = nick;
+    Ok(tokens)
+}
+
+pub fn refresh_shikimori_oauth_token(
+    tokens: &crate::storage::ShikimoriOAuthTokens,
+) -> Result<crate::storage::ShikimoriOAuthTokens, String> {
+    if tokens.client_id.trim().is_empty()
+        || tokens.client_secret.trim().is_empty()
+        || tokens.shikimori_refresh_token.trim().is_empty()
+    {
+        return Err("Недостаточно данных для обновления токена Shikimori.".to_string());
+    }
+    let url = format!("{SHIKIMORI_BASE_URL}/oauth/token");
+    let (status, body) = read_ureq_text_status(
+        shikimori_agent()
+            .post(&url)
+            .set("User-Agent", USER_AGENT)
+            .set("Accept", "application/json")
+            .send_form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", tokens.client_id.trim()),
+                ("client_secret", tokens.client_secret.trim()),
+                ("refresh_token", tokens.shikimori_refresh_token.trim()),
+            ]),
+    )?;
+    if status >= 400 {
+        return Err(format!("Ошибка обновления токена Shikimori (HTTP {status})"));
+    }
+    let mut refreshed = parse_shikimori_token_response(
+        &body,
+        &tokens.client_id,
+        &tokens.client_secret,
+        tokens.effective_redirect_uri(),
+        tokens.user_id,
+        &tokens.nickname,
+    )?;
+    if refreshed.user_id == 0 {
+        if let Ok((uid, nick)) = fetch_shikimori_whoami(&refreshed.shikimori_access_token) {
+            refreshed.user_id = uid;
+            refreshed.nickname = nick;
+        }
+    }
+    Ok(refreshed)
+}
+
+pub fn sync_shikimori_user_rate(
+    tokens: &crate::storage::ShikimoriOAuthTokens,
+    shikimori_anime_id: u64,
+    status: &str,
+    episodes: u32,
+    score: Option<u8>,
+) -> Result<crate::storage::ShikimoriOAuthTokens, String> {
+    if !tokens.is_connected() || shikimori_anime_id == 0 {
+        return Ok(tokens.clone());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut active = if now + 120 >= tokens.expires_at_unix {
+        refresh_shikimori_oauth_token(tokens)?
+    } else {
+        tokens.clone()
+    };
+
+    let shiki_status = map_status_to_shikimori(status);
+    let mut rate_obj = serde_json::json!({
+        "user_id": active.user_id,
+        "target_id": shikimori_anime_id,
+        "target_type": "Anime",
+        "status": shiki_status,
+        "episodes": episodes,
+    });
+    if let Some(sc) = score.filter(|&s| (1..=10).contains(&s)) {
+        if let Some(map) = rate_obj.as_object_mut() {
+            map.insert("score".to_string(), serde_json::json!(sc));
+        }
+    }
+    let payload = serde_json::json!({ "user_rate": rate_obj }).to_string();
+    let url = format!("{SHIKIMORI_BASE_URL}/api/v2/user_rates");
+
+    let send_once = |access_token: &str| {
+        read_ureq_text_status(
+            shikimori_agent()
+                .post(&url)
+                .set("User-Agent", USER_AGENT)
+                .set("Accept", "application/json")
+                .set("Content-Type", "application/json")
+                .set("Authorization", &format!("Bearer {}", access_token.trim()))
+                .send_string(&payload),
+        )
+    };
+
+    let (mut code, mut resp_body) = send_once(&active.shikimori_access_token)?;
+    if code == 401 {
+        active = refresh_shikimori_oauth_token(&active)?;
+        let retry = send_once(&active.shikimori_access_token)?;
+        code = retry.0;
+        resp_body = retry.1;
+    }
+    if code >= 400 {
+        return Err(format!(
+            "Shikimori user_rates HTTP {code}: {}",
+            resp_body.chars().take(160).collect::<String>()
+        ));
+    }
+    Ok(active)
 }
 
 #[cfg(test)]
