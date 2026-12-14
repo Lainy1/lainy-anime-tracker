@@ -106,8 +106,39 @@ object FirebaseClient {
     private const val KEY_ID_TOKEN = "id_token"
     private const val KEY_REFRESH_TOKEN = "refresh_token"
     private const val KEY_EXPIRES_AT = "expires_at_unix"
-    private const val USER_AGENT = "LainyAnimeTracker/2.0.0"
+    private const val USER_AGENT = "LainyAnimeTracker/2.0.1"
     const val CLOUD_BACKEND_URL = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp"
+    private const val CONNECT_TLS_TIMEOUT_MS = 15_000
+    private const val READ_TIMEOUT_MS = 20_000
+    private val RETRY_DELAYS_MS = longArrayOf(700L, 1500L, 3000L)
+    const val AUTH_NETWORK_ERROR_MSG =
+        "Не удалось подключиться к серверу авторизации. Проверьте интернет и повторите попытку"
+
+    init {
+        try {
+            System.setProperty("java.net.preferIPv4Addresses", "true")
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Strips `?key=...` query params and any `AIza...` tokens so API keys never leak to UI. */
+    fun sanitizeErrorMessage(raw: String): String {
+        val noQuery = raw.replace(Regex("(https?://[^\\s\"')>]+?)\\?[^\\s\"')>,;]+"), "$1")
+            .replace(Regex("(?i)\\?key=[^\\s\"')>&,;]+"), "")
+            .replace(Regex("AIza[0-9A-Za-z_\\-]+"), "[hidden]")
+        return noQuery
+    }
+
+    fun isNetworkError(err: String): Boolean {
+        val lower = err.lowercase()
+        return lower.contains("не удалось подключиться")
+            || lower.contains("нет связи с сервером")
+            || lower.contains("timeout")
+            || lower.contains("timed out")
+            || lower.contains("10060")
+            || lower.contains("dns")
+            || lower.contains("офлайн")
+    }
 
     fun isAdminEmail(email: String?): Boolean =
         email?.trim()?.lowercase() == ADMIN_EMAIL
@@ -159,7 +190,8 @@ object FirebaseClient {
         } catch (_: Exception) {
             raw
         }
-        val code = msg.substringBefore(':').trim()
+        val cleanMsg = sanitizeErrorMessage(msg)
+        val code = cleanMsg.substringBefore(':').trim()
         return when (code) {
             "EMAIL_NOT_FOUND" -> "Пользователь с такой почтой не найден."
             "INVALID_PASSWORD" -> "Неверный пароль."
@@ -170,7 +202,7 @@ object FirebaseClient {
             "USER_DISABLED" -> "Аккаунт отключён."
             "TOO_MANY_ATTEMPTS_TRY_LATER" -> "Слишком много попыток. Попробуйте позже."
             "CREDENTIAL_TOO_OLD_LOGIN_AGAIN" -> "Для безопасности сначала выйдите из аккаунта, войдите заново и повторите удаление"
-            else -> "Ошибка Firebase: $msg"
+            else -> "Ошибка Firebase: $cleanMsg"
         }
     }
 
@@ -180,30 +212,47 @@ object FirebaseClient {
         headers: Map<String, String> = emptyMap(),
         body: String? = null
     ): ApiResult<Pair<Int, String>> {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = method
-                connectTimeout = 7000
-                readTimeout = 12000
-                setRequestProperty("User-Agent", USER_AGENT)
-                for ((k, v) in headers) setRequestProperty(k, v)
-                if (body != null) {
-                    doOutput = true
-                    outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        val totalAttempts = 1 + RETRY_DELAYS_MS.size
+        for (attempt in 0 until totalAttempts) {
+            if (attempt > 0) {
+                try {
+                    System.setProperty("java.net.preferIPv4Stack", "true")
+                    System.setProperty("java.net.preferIPv4Addresses", "true")
+                } catch (_: Throwable) {
                 }
             }
-            val code = conn.responseCode
-            val stream = if (code >= 400) conn.errorStream ?: conn.inputStream else conn.inputStream
-            val text = stream?.use { s ->
-                BufferedReader(InputStreamReader(s, Charsets.UTF_8)).readText()
-            } ?: ""
-            ApiResult.Ok(code to text)
-        } catch (e: Exception) {
-            ApiResult.Err("Нет связи с сервером: ${e.message ?: "ошибка сети"}")
-        } finally {
-            conn?.disconnect()
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = method
+                    connectTimeout = CONNECT_TLS_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    setRequestProperty("User-Agent", USER_AGENT)
+                    for ((k, v) in headers) setRequestProperty(k, v)
+                    if (body != null) {
+                        doOutput = true
+                        outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    }
+                }
+                val code = conn.responseCode
+                val stream = if (code >= 400) conn.errorStream ?: conn.inputStream else conn.inputStream
+                val text = stream?.use { s ->
+                    BufferedReader(InputStreamReader(s, Charsets.UTF_8)).readText()
+                } ?: ""
+                return ApiResult.Ok(code to text)
+            } catch (_: Exception) {
+                if (attempt < RETRY_DELAYS_MS.size) {
+                    try {
+                        Thread.sleep(RETRY_DELAYS_MS[attempt])
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            } finally {
+                conn?.disconnect()
+            }
         }
+        return ApiResult.Err(AUTH_NETWORK_ERROR_MSG)
     }
 
     fun signIn(email: String, password: String): ApiResult<AuthSession> {
@@ -1363,6 +1412,75 @@ object FirebaseClient {
             is ApiResult.Err -> return r
         }
         if (r2.first >= 400 && r2.first != 404) return ApiResult.Err(translateFirebaseError(r2.second))
+        return ApiResult.Ok(s2)
+    }
+
+    /** Saves or updates a trusted 2FA device entry in `users/{uid}.trusted_devices` in Firestore. */
+    fun pushTrustedDevice(
+        session: AuthSession,
+        deviceId: String,
+        deviceName: String,
+        trustedUntil: Long
+    ): ApiResult<AuthSession> {
+        val cleanId = deviceId.trim()
+        if (cleanId.isEmpty()) return ApiResult.Ok(session)
+        val now = nowUnix()
+        val docUrl = docUrlFor(session.userId)
+        val devicesFields = JSONObject()
+        var active = session
+
+        val existingRes = authed(session, docUrl, "GET")
+        if (existingRes is ApiResult.Ok) {
+            active = existingRes.value.first
+            val (st, body) = existingRes.value.second
+            if (st == 200) {
+                try {
+                    val existing = JSONObject(body)
+                        .optJSONObject("fields")
+                        ?.optJSONObject("trusted_devices")
+                        ?.optJSONObject("mapValue")
+                        ?.optJSONObject("fields")
+                    if (existing != null) {
+                        val keys = existing.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            devicesFields.put(k, existing.get(k))
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        devicesFields.put(
+            cleanId,
+            JSONObject().put(
+                "mapValue",
+                JSONObject().put(
+                    "fields",
+                    JSONObject()
+                        .put("trusted_device_id", JSONObject().put("stringValue", cleanId))
+                        .put("device_name", JSONObject().put("stringValue", deviceName.trim()))
+                        .put("trusted_until", JSONObject().put("integerValue", trustedUntil.toString()))
+                        .put("updated_at", JSONObject().put("integerValue", now.toString()))
+                )
+            )
+        )
+
+        val payload = JSONObject().put(
+            "fields",
+            JSONObject().put(
+                "trusted_devices",
+                JSONObject().put("mapValue", JSONObject().put("fields", devicesFields))
+            )
+        ).toString()
+        val (s2, resp) = when (
+            val r = authed(active, "$docUrl?updateMask.fieldPaths=trusted_devices", "PATCH", payload)
+        ) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
         return ApiResult.Ok(s2)
     }
 }

@@ -7,19 +7,19 @@
     <img src="https://img.shields.io/badge/Windows-Rust%20%2F%20eframe-38BDF8?style=for-the-badge&logo=windows" alt="Windows" />
     <img src="https://img.shields.io/badge/Android-Kotlin-A855F7?style=for-the-badge&logo=android" alt="Android" />
     <img src="https://img.shields.io/badge/Sync-Firebase%20Firestore-EC4899?style=for-the-badge&logo=firebase" alt="Firebase" />
-    <img src="https://img.shields.io/badge/Release-v2.0.0-38BDF8?style=for-the-badge" alt="Version v2.0.0" />
+    <img src="https://img.shields.io/badge/Release-v2.0.1-38BDF8?style=for-the-badge" alt="Version v2.0.1" />
   </p>
 
   <p>
     <a href="https://lainy1.github.io/lainy-anime-tracker/"><strong>🌐 Скачать с сайта (GitHub Pages)</strong></a> •
-    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.0"><strong>📦 Релиз v2.0.0</strong></a> •
+    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.1"><strong>📦 Релиз v2.0.1</strong></a> •
     <a href="https://lainy1.github.io/lainy-anime-tracker/miniapp/"><strong>✨ Telegram Mini App (Premium)</strong></a>
   </p>
 </div>
 
 ---
 
-## ✦ Возможности (v2.0.0)
+## ✦ Возможности (v2.0.1)
 
 - **Система друзей и статус «Что смотрит друг» (Windows и Android):** поиск друзей по нику или Email, заявки в друзья, индикатор активности, отображение текущего аниме и серии друга в реальном времени и просмотр вкладки «Смотрю» друга с быстрым добавлением в «В планах».
 
@@ -31,6 +31,15 @@
 - **Умное восстановление обложек и офлайн-кэш:** параллельная загрузка постеров с `https://shikimori.io`, проверка HTTP 200 / `image/*`, каскадный фолбэк (`original` → `preview`/`x96` → постер AniLiberty → градиентная заглушка) и автоочистка битого кэша `covers_cache/`.
 - **Импорт со Shikimori, хронология франшиз и JSON-бэкап:** импорт списка со `https://shikimori.io` по нику с резервным прокси Яндекс Облака (`?route=api/shikimori-proxy`), нечёткое сравнение названий, ручная привязка по ссылке, лента связанных релизов (приквелы, сиквелы, фильмы, OVA), сортировка, фильтры по жанрам, «Случайный тайтл» и экспорт/импорт `.json` / `.txt`.
 - **Автосинхронизация в реальном времени (ПК ↔ Android):** фоновый двусторонний обмен с Cloud Firestore каждые 5 минут и при локальных правках.
+
+---
+
+## 🆕 Что нового в v2.0.1
+
+- **Устойчивое подключение к Firebase Auth / Firestore (`os error 10060`):** увеличен таймаут подключения и TLS-рукопожатия до `15 секунд`, добавлен приоритет и принудительный переход на `IPv4` при сбое `IPv6`, а также автоматические ретраи (3 попытки: `700 мс`, `1500 мс`, `3000 мс`).
+- **Скрытие API-ключа в ошибках и офлайн-запуск:** из всех сетевых ошибок вырезаются query-параметры (`?key=...`), в UI отображается понятное сообщение с кнопкой **«Повторить»**; при временной недоступности `securetoken.googleapis.com` на старте пользователь остаётся в аккаунте с кэшированным профилем, а токен обновляется в фоне.
+- **Исправлено запоминание доверенного устройства (2FA):** после подтверждения кода `trusted_device_id` и `trusted_until` (30 дней) сохраняются локально (`config.json` на ПК / `SharedPreferences` на Android) и в Firestore; добавлен чекбокс **«Доверять этому устройству 30 дней»** (включён по умолчанию), универсальный текст экрана 2FA и защита от сброса статуса при временной ошибке сети.
+- **Обновлены сборки Windows (`.exe`) и Android (`.apk`):** актуальная версия `v2.0.1`.
 
 ---
 
