@@ -11,7 +11,7 @@ use crate::firebase_config::FirebaseConfig;
 use crate::models::WatchedEntry;
 use crate::storage;
 
-const USER_AGENT: &str = "LainyAnimeTracker/2.0.2";
+const USER_AGENT: &str = concat!("LainyAnimeTracker/", env!("CARGO_PKG_VERSION"));
 pub const CLOUD_BACKEND_URL: &str = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp";
 const CONNECT_TLS_TIMEOUT_SECS: u64 = 15;
 const READ_TIMEOUT_SECS: u64 = 20;
