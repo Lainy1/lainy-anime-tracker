@@ -85,6 +85,8 @@ struct ShikimoriDetail {
     #[serde(default)]
     english: Vec<Option<String>>,
     #[serde(default)]
+    synonyms: Vec<Option<String>>,
+    #[serde(default)]
     status: Option<String>,
     #[serde(default)]
     description: Option<String>,
@@ -1990,6 +1992,8 @@ struct KodikApiItem {
     material_data: Option<KodikMaterialData>,
     #[serde(default)]
     translation: Option<KodikApiTranslation>,
+    #[serde(default)]
+    seasons: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
@@ -2028,6 +2032,49 @@ fn kodik_item_season(item: &KodikApiItem) -> Option<u32> {
         .or_else(|| extract_target_season(&item.title))
 }
 
+fn kodik_item_has_season(item: &KodikApiItem, target_season: u32) -> bool {
+    let key = target_season.to_string();
+    item.seasons
+        .as_ref()
+        .is_some_and(|map| map.contains_key(&key))
+}
+
+fn kodik_item_season_count(item: &KodikApiItem) -> usize {
+    item.seasons.as_ref().map(|m| m.len()).unwrap_or(0)
+}
+
+fn kodik_item_season_link_and_eps(
+    item: &KodikApiItem,
+    target_season: u32,
+) -> (Option<String>, Option<u32>) {
+    let key = target_season.to_string();
+    let Some(season_val) = item.seasons.as_ref().and_then(|m| m.get(&key)) else {
+        return (None, None);
+    };
+    let Some(obj) = season_val.as_object() else {
+        return (None, None);
+    };
+    let link = obj
+        .get("link")
+        .and_then(|v| v.as_str())
+        .map(normalize_kodik_url)
+        .filter(|s| !s.is_empty());
+    let eps = obj
+        .get("episodes")
+        .and_then(|v| v.as_object())
+        .map(|m| m.len() as u32)
+        .filter(|&n| n > 0);
+    (link, eps)
+}
+
+fn append_kodik_season_param(url: &str, season: u32) -> String {
+    if url.to_ascii_lowercase().contains("season=") {
+        return url.to_string();
+    }
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}season={season}")
+}
+
 fn score_kodik_item(
     item: &KodikApiItem,
     target_sh_id: &str,
@@ -2042,18 +2089,26 @@ fn score_kodik_item(
         score += 10_000;
     }
 
-    // Priority 2: season number match (last_season == target_season or season in title / title_orig)
+    // Priority 2: season number match (last_season, title/title_orig, or `seasons` dict key)
     let item_last_season = json_val_to_u32(item.last_season.as_ref());
     let title_season = extract_target_season(&item.title);
     let orig_season = extract_target_season(&item.title_orig);
     let resolved_season = item_last_season.or(orig_season).or(title_season);
+    let seasons_count = kodik_item_season_count(item);
 
     if let Some(ts) = target_season {
-        let matched = item_last_season == Some(ts)
+        let has_in_seasons = kodik_item_has_season(item, ts);
+        let direct_match = item_last_season == Some(ts)
             || title_season == Some(ts)
             || orig_season == Some(ts);
-        if matched {
+        if direct_match {
             score += 1_000;
+            if seasons_count <= 1 {
+                score += 150;
+            }
+        } else if has_in_seasons {
+            // Multi-season Kodik entry containing the requested season in its `seasons` dictionary
+            score += 750;
         } else if let Some(other) = resolved_season {
             if other != ts {
                 score -= 400;
@@ -2086,15 +2141,37 @@ fn score_kodik_item(
     score
 }
 
-fn kodik_items_to_translations(items: Vec<&KodikApiItem>) -> Option<Vec<KodikTranslation>> {
+fn kodik_items_to_translations(
+    items: Vec<&KodikApiItem>,
+    target_season: Option<u32>,
+) -> Option<Vec<KodikTranslation>> {
     let mut translations = Vec::new();
     let mut seen = HashSet::new();
 
     for item in items {
-        let embed_url = normalize_kodik_url(&item.link);
+        let mut embed_url = normalize_kodik_url(&item.link);
         if embed_url.is_empty() {
             continue;
         }
+        let is_movie = item.media_type.eq_ignore_ascii_case("anime")
+            || embed_url.to_lowercase().contains("/video/");
+
+        let mut season_eps_override: Option<u32> = None;
+        if let Some(ts) = target_season {
+            if !is_movie && kodik_item_has_season(item, ts) {
+                let is_multi_season = kodik_item_season_count(item) > 1
+                    || json_val_to_u32(item.last_season.as_ref()) != Some(ts);
+                let (season_link, season_eps) = kodik_item_season_link_and_eps(item, ts);
+                if let Some(sl) = season_link {
+                    embed_url = sl;
+                }
+                if is_multi_season || ts > 1 {
+                    embed_url = append_kodik_season_param(&embed_url, ts);
+                }
+                season_eps_override = season_eps;
+            }
+        }
+
         let tr = item.translation.as_ref();
         let tr_id = tr.map(|t| t.id).unwrap_or(0);
         let tr_type = tr.map(|t| t.tr_type.to_lowercase()).unwrap_or_default();
@@ -2116,12 +2193,13 @@ fn kodik_items_to_translations(items: Vec<&KodikApiItem>) -> Option<Vec<KodikTra
         if !seen.insert(dedup_key) {
             continue;
         }
-        let is_movie = item.media_type.eq_ignore_ascii_case("anime")
-            || embed_url.to_lowercase().contains("/video/");
         let episodes_count = if is_movie {
             1
         } else {
-            item.episodes_count.or(item.last_episode).unwrap_or(0)
+            season_eps_override
+                .or(item.episodes_count)
+                .or(item.last_episode)
+                .unwrap_or(0)
         };
         translations.push(KodikTranslation {
             title,
@@ -2156,7 +2234,7 @@ fn select_best_kodik_translations(
     }
 
     if !pick_best_release {
-        return kodik_items_to_translations(valid);
+        return kodik_items_to_translations(valid, target_season);
     }
 
     let scored: Vec<(&KodikApiItem, i32)> = valid
@@ -2200,7 +2278,7 @@ fn select_best_kodik_translations(
         .map(|(it, _)| it)
         .collect();
 
-    kodik_items_to_translations(group)
+    kodik_items_to_translations(group, target_season)
 }
 
 /// Queries `https://kodikapi.com/search` with `with_material_data=true&with_episodes=true`,
@@ -2265,6 +2343,21 @@ pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
     fetch_kodik_catalog_with_titles(&shikimori_id.to_string(), None, None, None)
 }
 
+fn push_unique_kodik_variant(list: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {
+    let cleaned = clean_russian_title_for_kodik(raw);
+    if cleaned.is_empty() {
+        return;
+    }
+    let key = cleaned.to_lowercase();
+    if seen.insert(key) {
+        list.push(cleaned);
+    }
+}
+
+fn has_cyrillic(s: &str) -> bool {
+    s.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
 pub fn fetch_kodik_catalog_with_titles(
     shikimori_id_raw: &str,
     title_orig: Option<&str>,
@@ -2280,9 +2373,10 @@ pub fn fetch_kodik_catalog_with_titles(
         return Err("Отсутствует Shikimori ID и название для поиска Kodik".to_string());
     }
 
-    let target_season = clean_orig
+    let mut target_season = clean_orig
         .and_then(extract_target_season)
         .or_else(|| clean_ru.and_then(extract_target_season));
+    let mut effective_year = year;
 
     let api_agent = ureq::AgentBuilder::new()
         .redirects(5)
@@ -2308,68 +2402,145 @@ pub fn fetch_kodik_catalog_with_titles(
         }
     };
 
-    // 4-stage cascading Kodik API search (with_material_data=true&with_episodes=true, no blocked_countries filtering):
+    // 4-stage cascading Kodik API search (with_material_data=true&with_episodes=true, no strict/full_match/year):
     // Stage 1: Clean numeric shikimori_id (without `types` restriction)
     if numeric_id > 0 {
         if let Some(items) = query_kodik_api_raw(&api_agent, "shikimori_id", &clean_id) {
-            if let Some(translations) =
-                select_best_kodik_translations(&items, &clean_id, target_season, year, false)
-            {
+            if let Some(translations) = select_best_kodik_translations(
+                &items,
+                &clean_id,
+                target_season,
+                effective_year,
+                false,
+            ) {
                 return Ok(make_catalog(translations));
             }
         }
     }
 
-    // Stage 2: Full original title (`title_orig`)
+    // Collect all title variants from caller + Shikimori detail (`russian`, `name`, `english[]`, `synonyms[]`)
+    let mut orig_variants: Vec<String> = Vec::new();
+    let mut orig_seen: HashSet<String> = HashSet::new();
+    let mut ru_variants: Vec<String> = Vec::new();
+    let mut ru_seen: HashSet<String> = HashSet::new();
+
     if let Some(orig) = clean_orig {
-        if let Some(items) = query_kodik_api_raw(&api_agent, "title_orig", orig) {
-            if let Some(translations) =
-                select_best_kodik_translations(&items, &clean_id, target_season, year, true)
-            {
-                return Ok(make_catalog(translations));
-            }
-        }
+        push_unique_kodik_variant(&mut orig_variants, &mut orig_seen, orig);
     }
-
-    // Stage 3: Full Russian title cleaned of guillemets «» (`title`)
-    let cleaned_ru_full = clean_ru.map(clean_russian_title_for_kodik).filter(|s| !s.is_empty());
-    if let Some(ref ru) = cleaned_ru_full {
-        if let Some(items) = query_kodik_api_raw(&api_agent, "title", ru) {
-            if let Some(translations) =
-                select_best_kodik_translations(&items, &clean_id, target_season, year, true)
-            {
-                return Ok(make_catalog(translations));
-            }
-        }
-    }
-
-    // Stage 4: Base franchise title (`title_orig=<base_title_orig>`, then `title=<base_title_ru>`)
-    // Selects the best match by priority: shikimori_id -> target_season -> year
-    if let Some(orig) = clean_orig {
-        let base_orig = build_base_franchise_title(orig);
-        if !base_orig.is_empty() && !base_orig.eq_ignore_ascii_case(orig) {
-            if let Some(items) = query_kodik_api_raw(&api_agent, "title_orig", &base_orig) {
-                if let Some(translations) =
-                    select_best_kodik_translations(&items, &clean_id, target_season, year, true)
-                {
-                    return Ok(make_catalog(translations));
-                }
-            }
-        }
-    }
-
     if let Some(ru) = clean_ru {
-        let base_ru = build_base_franchise_title(ru);
-        let same_as_stage3 = cleaned_ru_full
-            .as_deref()
-            .is_some_and(|prev| prev.eq_ignore_ascii_case(&base_ru));
-        if !base_ru.is_empty() && !same_as_stage3 {
-            if let Some(items) = query_kodik_api_raw(&api_agent, "title", &base_ru) {
-                if let Some(translations) =
-                    select_best_kodik_translations(&items, &clean_id, target_season, year, true)
-                {
-                    return Ok(make_catalog(translations));
+        push_unique_kodik_variant(&mut ru_variants, &mut ru_seen, ru);
+    }
+
+    if numeric_id > 0 {
+        if let Ok((body, _)) = get_shikimori_json(&format!("/api/animes/{numeric_id}")) {
+            if let Ok(detail) = serde_json::from_str::<ShikimoriDetail>(&body) {
+                if effective_year.is_none() {
+                    effective_year = detail
+                        .aired_on
+                        .as_deref()
+                        .and_then(|d| d.get(0..4))
+                        .and_then(|y| y.parse::<u32>().ok());
                 }
+                if let Some(name) = detail.name.as_deref() {
+                    push_unique_kodik_variant(&mut orig_variants, &mut orig_seen, name);
+                }
+                for eng in detail.english.iter().flatten() {
+                    push_unique_kodik_variant(&mut orig_variants, &mut orig_seen, eng);
+                }
+                if let Some(ru) = detail.russian.as_deref() {
+                    push_unique_kodik_variant(&mut ru_variants, &mut ru_seen, ru);
+                }
+                for syn in detail.synonyms.iter().flatten() {
+                    if has_cyrillic(syn) {
+                        push_unique_kodik_variant(&mut ru_variants, &mut ru_seen, syn);
+                    } else {
+                        push_unique_kodik_variant(&mut orig_variants, &mut orig_seen, syn);
+                        push_unique_kodik_variant(&mut ru_variants, &mut ru_seen, syn);
+                    }
+                }
+            }
+        }
+    }
+
+    if target_season.is_none() {
+        target_season = orig_variants
+            .iter()
+            .find_map(|v| extract_target_season(v))
+            .or_else(|| ru_variants.iter().find_map(|v| extract_target_season(v)));
+    }
+
+    // Stage 2: Iterate all original / English title variants (`title_orig=<variant>`)
+    for orig in &orig_variants {
+        if let Some(items) = query_kodik_api_raw(&api_agent, "title_orig", orig) {
+            if let Some(translations) = select_best_kodik_translations(
+                &items,
+                &clean_id,
+                target_season,
+                effective_year,
+                true,
+            ) {
+                return Ok(make_catalog(translations));
+            }
+        }
+    }
+
+    // Stage 3: Iterate all Russian titles & synonyms (`title=<variant>`)
+    for ru in &ru_variants {
+        if let Some(items) = query_kodik_api_raw(&api_agent, "title", ru) {
+            if let Some(translations) = select_best_kodik_translations(
+                &items,
+                &clean_id,
+                target_season,
+                effective_year,
+                true,
+            ) {
+                return Ok(make_catalog(translations));
+            }
+        }
+    }
+
+    // Stage 4: Base franchise titles (`title_orig=<base_orig>`, then `title=<base_ru>`) without `strict`.
+    // Selects the best match by priority: shikimori_id -> target_season / `seasons` dict key -> year.
+    let mut base_orig_variants: Vec<String> = Vec::new();
+    let mut base_orig_seen: HashSet<String> = orig_seen.clone();
+    for orig in &orig_variants {
+        let base = build_base_franchise_title(orig);
+        if !base.is_empty() && base_orig_seen.insert(base.to_lowercase()) {
+            base_orig_variants.push(base);
+        }
+    }
+    for base_orig in &base_orig_variants {
+        if let Some(items) = query_kodik_api_raw(&api_agent, "title_orig", base_orig) {
+            if let Some(translations) = select_best_kodik_translations(
+                &items,
+                &clean_id,
+                target_season,
+                effective_year,
+                true,
+            ) {
+                return Ok(make_catalog(translations));
+            }
+        }
+    }
+
+    let mut base_ru_variants: Vec<String> = Vec::new();
+    let mut base_ru_seen: HashSet<String> = ru_seen.clone();
+    for ru in &ru_variants {
+        let base = build_base_franchise_title(ru);
+        if !base.is_empty() && base_ru_seen.insert(base.to_lowercase()) {
+            base_ru_variants.push(base);
+        }
+    }
+    for base_ru in &base_ru_variants {
+        if let Some(items) = query_kodik_api_raw(&api_agent, "title", base_ru) {
+            if let Some(translations) = select_best_kodik_translations(
+                &items,
+                &clean_id,
+                target_season,
+                effective_year,
+                true,
+            ) {
+                return Ok(make_catalog(translations));
             }
         }
     }

@@ -1666,24 +1666,43 @@ class ProfileScreen(
         box.addView(revokeBtn, lp(8))
         box.addView(status, lp(8))
 
-        // Admin one-time promo code generator (7 / 30 / 90 days)
-        box.addView(text("🎟 Генератор одноразовых промокодов", 13.5f, "#E8B4FF", true), lp(14))
+        // Admin promo code generator (with max_uses limit) & deletion
+        box.addView(text("🎟 Генератор промокодов", 13.5f, "#E8B4FF", true), lp(14))
+        val promoMaxUsesEdit = EditText(activity).apply {
+            hint = "Лимит активаций (1 = одноразовый, 0 = ∞)"
+            setText("1")
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setTextColor(Color.parseColor("#E6EEFC"))
+            setHintTextColor(Color.parseColor("#6E7B91"))
+            textSize = 13f
+            background = rounded(Color.parseColor("#111728"), 8, Color.parseColor("#303D58"))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        box.addView(promoMaxUsesEdit, lp(6))
         val promoGenOut = text("", 13f, "#4ADE80", true).apply { visibility = View.GONE }
         val promoRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         fun generatePromo(promoDays: Int) {
+            val maxUsesRaw = promoMaxUsesEdit.text?.toString()?.trim().orEmpty()
+            val maxUses = if (maxUsesRaw.isEmpty()) 1 else maxUsesRaw.toIntOrNull()
+            if (maxUses == null || maxUses < 0 || maxUses > 100_000) {
+                status.setTextColor(Color.parseColor("#E17878"))
+                status.text = "Укажите корректный лимит активаций (0 = безлимит, 1 = одноразовый)."
+                return
+            }
             fun execPromo(token: String) {
                 status.setTextColor(Color.parseColor("#9AA5B8"))
-                status.text = "Генерация промокода ($promoDays дн.)..."
+                val limLabel = if (maxUses == 0) "∞" else maxUses.toString()
+                status.text = "Генерация промокода ($promoDays дн., лимит: $limLabel)..."
                 pool.execute {
-                    val res = FirebaseClient.createPromoCodeViaCloud(token, promoDays)
+                    val res = FirebaseClient.createPromoCodeViaCloud(token, promoDays, maxUses)
                     postUiSafe {
                         when (res) {
                             is AdminGrantResult.Ok -> {
                                 status.setTextColor(Color.parseColor("#78E1A5"))
-                                status.text = "Промокод на $promoDays дн. создан (нажмите на код, чтобы скопировать):"
+                                status.text = "Промокод на $promoDays дн. (лимит: $limLabel) создан (нажмите, чтобы скопировать):"
                                 promoGenOut.text = res.message
                                 promoGenOut.visibility = View.VISIBLE
                                 promoGenOut.setOnClickListener {
@@ -1732,6 +1751,71 @@ class ProfileScreen(
         }
         box.addView(promoRow, lp(8))
         box.addView(promoGenOut, lp(6))
+
+        val promoDelRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val promoDelEdit = EditText(activity).apply {
+            hint = "Удалить код (LAINY-XXXX-XXXX)"
+            setTextColor(Color.parseColor("#E6EEFC"))
+            setHintTextColor(Color.parseColor("#6E7B91"))
+            textSize = 13f
+            background = rounded(Color.parseColor("#111728"), 8, Color.parseColor("#303D58"))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        val promoDelBtn = text("🗑 Удалить", 12f, "#FCA5A5", true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(Color.parseColor("#30121C"), 8, Color.parseColor("#DC2626"))
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            setOnClickListener {
+                val codeToDel = promoDelEdit.text?.toString()?.trim()?.uppercase().orEmpty()
+                if (codeToDel.isEmpty()) {
+                    status.setTextColor(Color.parseColor("#E17878"))
+                    status.text = "Введите промокод для удаления."
+                    return@setOnClickListener
+                }
+                fun execDel(token: String) {
+                    status.setTextColor(Color.parseColor("#9AA5B8"))
+                    status.text = "Удаление промокода $codeToDel..."
+                    pool.execute {
+                        val res = FirebaseClient.deletePromoCodeViaCloud(token, codeToDel)
+                        postUiSafe {
+                            when (res) {
+                                is AdminGrantResult.Ok -> {
+                                    promoDelEdit.setText("")
+                                    status.setTextColor(Color.parseColor("#78E1A5"))
+                                    status.text = res.message
+                                }
+                                is AdminGrantResult.TokenExpired -> {
+                                    clearAdmin2FAToken()
+                                    requestAdmin2FA({ fresh -> execDel(fresh) }, {
+                                        status.setTextColor(Color.parseColor("#E17878"))
+                                        status.text = "Подтверждение 2FA отменено."
+                                    })
+                                }
+                                is AdminGrantResult.Err -> {
+                                    status.setTextColor(Color.parseColor("#E17878"))
+                                    status.text = res.message
+                                }
+                            }
+                        }
+                    }
+                }
+                val tok = getAdmin2FAToken()
+                if (tok.isNullOrBlank()) {
+                    requestAdmin2FA({ fresh -> execDel(fresh) }, {
+                        status.setTextColor(Color.parseColor("#E17878"))
+                        status.text = "Подтверждение 2FA отменено."
+                    })
+                } else {
+                    execDel(tok)
+                }
+            }
+        }
+        promoDelRow.addView(promoDelEdit, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        promoDelRow.addView(promoDelBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        box.addView(promoDelRow, lp(8))
         return box
     }
 }

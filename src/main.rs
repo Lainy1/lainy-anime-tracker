@@ -272,6 +272,7 @@ enum ProfileMsg {
     AdminResult(Result<String, firebase::AdminGrantError>),
     PromoRedeemed(Result<(AuthSession, String), String>),
     PromoCreated(Result<String, firebase::AdminGrantError>),
+    PromoDeleted(Result<String, firebase::AdminGrantError>),
     TelegramNotifySaved(Result<AuthSession, String>),
     AccountDeleted(Result<(), String>),
 }
@@ -545,6 +546,8 @@ struct AniLibertyApp {
     promo_busy: bool,
     promo_notice: Option<(String, bool)>,
     admin_generated_promo: Option<String>,
+    admin_promo_max_uses_buf: String,
+    admin_delete_promo_buf: String,
     tg_id_buf: String,
 
     // v2.0.0 Stage 5: Planned Roulette + Premium theme tracking
@@ -846,6 +849,8 @@ impl AniLibertyApp {
             promo_busy: false,
             promo_notice: None,
             admin_generated_promo: None,
+            admin_promo_max_uses_buf: "1".to_string(),
+            admin_delete_promo_buf: String::new(),
             tg_id_buf,
             roulette_short_only: false,
             show_roulette_modal: false,
@@ -1395,6 +1400,20 @@ impl AniLibertyApp {
                     self.admin_notice = Some((err, true));
                 }
                 ProfileMsg::PromoCreated(Err(firebase::AdminGrantError::Failed(err))) => {
+                    self.admin_busy = false;
+                    self.admin_notice = Some((err, true));
+                }
+                ProfileMsg::PromoDeleted(Ok(msg)) => {
+                    self.admin_busy = false;
+                    self.admin_delete_promo_buf.clear();
+                    self.admin_notice = Some((msg, false));
+                }
+                ProfileMsg::PromoDeleted(Err(firebase::AdminGrantError::TokenExpired(err))) => {
+                    self.admin_busy = false;
+                    self.admin_2fa_token = None;
+                    self.admin_notice = Some((err, true));
+                }
+                ProfileMsg::PromoDeleted(Err(firebase::AdminGrantError::Failed(err))) => {
                     self.admin_busy = false;
                     self.admin_notice = Some((err, true));
                 }
@@ -7166,13 +7185,61 @@ impl AniLibertyApp {
             self.open_2fa_for_admin_grant(ctx);
             return;
         };
+        let max_uses: u32 = match self.admin_promo_max_uses_buf.trim() {
+            "" => 1,
+            s => match s.parse::<u32>() {
+                Ok(v) if v <= 100_000 => v,
+                _ => {
+                    self.admin_notice = Some((
+                        "Укажите корректный лимит активаций (0 = безлимит, 1 = одноразовый).".to_string(),
+                        true,
+                    ));
+                    return;
+                }
+            },
+        };
         self.admin_busy = true;
-        self.admin_notice = Some((format!("Генерация промокода на {days} дн..."), false));
+        self.admin_notice = Some((
+            format!(
+                "Генерация промокода на {days} дн. (лимит: {})...",
+                if max_uses == 0 {
+                    "∞".to_string()
+                } else {
+                    max_uses.to_string()
+                }
+            ),
+            false,
+        ));
         let tx = self.profile_tx.clone();
         let ctx_clone = ctx.clone();
         thread::spawn(move || {
-            let res = firebase::create_promo_code_via_cloud(&token, days);
+            let res = firebase::create_promo_code_via_cloud(&token, days, max_uses);
             let _ = tx.send(ProfileMsg::PromoCreated(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn admin_delete_promo_async(&mut self, ctx: &egui::Context) {
+        let Some(token) = self.admin_2fa_token.clone() else {
+            self.admin_notice = Some((
+                "Требуется активная 2FA-сессия. Сначала пройдите подтверждение в Telegram.".to_string(),
+                true,
+            ));
+            self.open_2fa_for_admin_grant(ctx);
+            return;
+        };
+        let code = self.admin_delete_promo_buf.trim().to_uppercase();
+        if code.is_empty() {
+            self.admin_notice = Some(("Введите промокод для удаления.".to_string(), true));
+            return;
+        }
+        self.admin_busy = true;
+        self.admin_notice = Some((format!("Удаление промокода {code}..."), false));
+        let tx = self.profile_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = firebase::delete_promo_code_via_cloud(&token, &code);
+            let _ = tx.send(ProfileMsg::PromoDeleted(res));
             ctx_clone.request_repaint();
         });
     }
@@ -7313,6 +7380,7 @@ impl AniLibertyApp {
         let mut save_tg_notify: Option<(bool, u64)> = None;
         let mut do_redeem_promo = false;
         let mut admin_create_promo_days: Option<u64> = None;
+        let mut admin_delete_promo = false;
         let mut save_cosmetics: Option<(String, String)> = None;
 
         let win_w = (ctx.screen_rect().width() - 32.0).clamp(360.0, 520.0);
@@ -8028,11 +8096,24 @@ impl AniLibertyApp {
                                     ui.separator();
                                     ui.add_space(6.0);
                                     ui.label(
-                                        RichText::new("🎟 Генератор одноразовых промокодов")
+                                        RichText::new("🎟 Генератор промокодов")
                                             .size(12.5)
                                             .strong()
                                             .color(Color32::from_rgb(232, 180, 255)),
                                     );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Лимит активаций (1 = одноразовый, 0 = ∞):")
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(180, 195, 220)),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.admin_promo_max_uses_buf)
+                                                .desired_width(60.0)
+                                                .hint_text("1"),
+                                        );
+                                    });
                                     ui.add_space(4.0);
                                     ui.horizontal_wrapped(|ui| {
                                         for days in [7u64, 30, 90] {
@@ -8068,6 +8149,31 @@ impl AniLibertyApp {
                                             }
                                         });
                                     }
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.admin_delete_promo_buf)
+                                                .desired_width(170.0)
+                                                .hint_text("LAINY-XXXX-XXXX"),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !self.admin_busy,
+                                                egui::Button::new(
+                                                    RichText::new("🗑 Удалить")
+                                                        .size(11.5)
+                                                        .color(Color32::from_rgb(252, 165, 165)),
+                                                )
+                                                .fill(Color32::from_rgb(48, 18, 28))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(220, 38, 38)))
+                                                .rounding(Rounding::same(7.0)),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            admin_delete_promo = true;
+                                        }
+                                    });
                                 });
                         }
 
@@ -8343,6 +8449,9 @@ impl AniLibertyApp {
         }
         if let Some(days) = admin_create_promo_days {
             self.admin_create_promo_async(ctx, days);
+        }
+        if admin_delete_promo {
+            self.admin_delete_promo_async(ctx);
         }
         if shiki_open_auth {
             let cid = self.shiki_client_id_buf.trim().to_string();
