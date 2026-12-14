@@ -263,6 +263,8 @@ struct PosterJob {
     extra_fallback_url: Option<String>,
 }
 
+const PRIVACY_POLICY_URL: &str = "https://lainy1.github.io/lainy-anime-tracker/privacy.html";
+
 enum ProfileMsg {
     Loaded(Result<(AuthSession, firebase::ProfileData), String>),
     Saved(Result<AuthSession, String>),
@@ -271,6 +273,7 @@ enum ProfileMsg {
     PromoRedeemed(Result<(AuthSession, String), String>),
     PromoCreated(Result<String, firebase::AdminGrantError>),
     TelegramNotifySaved(Result<AuthSession, String>),
+    AccountDeleted(Result<(), String>),
 }
 
 struct Pending2FALogin {
@@ -470,6 +473,8 @@ struct AniLibertyApp {
     profile_nick_buf: String,
     profile_busy: bool,
     profile_notice: Option<(String, bool)>,
+    show_delete_account_confirm: bool,
+    delete_account_busy: bool,
     selected_plan: String,
     payment_poll_until: Option<Instant>,
     payment_next_poll: Option<Instant>,
@@ -761,6 +766,8 @@ impl AniLibertyApp {
             profile_nick_buf,
             profile_busy: false,
             profile_notice: None,
+            show_delete_account_confirm: false,
+            delete_account_busy: false,
             selected_plan: "1m".to_string(),
             payment_poll_until: None,
             payment_next_poll: None,
@@ -1372,6 +1379,45 @@ impl AniLibertyApp {
                 }
                 ProfileMsg::TelegramNotifySaved(Err(err)) => {
                     self.profile_busy = false;
+                    self.profile_notice = Some((err, true));
+                }
+                ProfileMsg::AccountDeleted(Ok(())) => {
+                    self.delete_account_busy = false;
+                    self.profile_busy = false;
+                    self.show_delete_account_confirm = false;
+                    self.show_profile_window = false;
+                    self.show_friends_window = false;
+                    firebase::clear_session();
+                    firebase::clear_profile_cache();
+                    storage::clear_watched_cache();
+                    storage::clear_sync_meta();
+                    storage::clear_shikimori_oauth();
+                    self.shikimori_oauth = storage::load_shikimori_oauth();
+                    self.session = None;
+                    self.admin_2fa_token = None;
+                    self.two_fa_checking_device = false;
+                    self.pending_2fa_login = None;
+                    self.pending_admin_grant = None;
+                    self.show_2fa_modal = false;
+                    self.profile = firebase::ProfileData::default();
+                    self.avatar_tex = None;
+                    self.watched.clear();
+                    self.friends_list.clear();
+                    self.friends_search_results.clear();
+                    self.selected_friend_uid = None;
+                    self.payment_poll_until = None;
+                    self.payment_next_poll = None;
+                    self.player_sources_dirty = true;
+                    self.show_auth_window = true;
+                    self.toast = Some((
+                        "Аккаунт и все облачные данные безвозвратно удалены".to_string(),
+                        Instant::now() + Duration::from_secs(6),
+                    ));
+                }
+                ProfileMsg::AccountDeleted(Err(err)) => {
+                    self.delete_account_busy = false;
+                    self.profile_busy = false;
+                    self.show_delete_account_confirm = false;
                     self.profile_notice = Some((err, true));
                 }
             }
@@ -6924,6 +6970,114 @@ impl AniLibertyApp {
         });
     }
 
+    fn delete_account_async(&mut self, ctx: &egui::Context) {
+        let Some(sess) = self.session.clone() else {
+            return;
+        };
+        self.delete_account_busy = true;
+        self.profile_busy = true;
+        let cfg = self.firebase_cfg.clone();
+        let tx = self.profile_tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let res = firebase::delete_account(&cfg, &sess);
+            let _ = tx.send(ProfileMsg::AccountDeleted(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn render_delete_account_confirm_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_delete_account_confirm {
+            return;
+        }
+        let email = self
+            .session
+            .as_ref()
+            .map(|s| s.email.clone())
+            .unwrap_or_default();
+        let mut open = self.show_delete_account_confirm;
+        let mut confirm_delete = false;
+        let mut cancel_delete = false;
+
+        egui::Window::new("⚠ Удаление аккаунта")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .min_width(360.0)
+            .max_width(440.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(Color32::from_rgb(20, 18, 28))
+                    .stroke(Stroke::new(1.5, Color32::from_rgb(220, 38, 38)))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(egui::Margin::same(16.0)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Вы действительно хотите безвозвратно удалить аккаунт {email}?"
+                    ))
+                    .size(14.0)
+                    .strong()
+                    .color(Color32::from_rgb(248, 113, 113)),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "Будут безвозвратно удалены:\n• Все списки просмотра, оценки и таймкоды;\n• Список друзей и заявки в друзья;\n• Профиль и статус подписки Premium;\n• Учётная запись Firebase и локальные данные.\n\nЭто действие невозможно отменить.",
+                    )
+                    .size(12.5)
+                    .color(Color32::from_rgb(203, 213, 225)),
+                );
+                ui.add_space(14.0);
+                if self.delete_account_busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Удаление аккаунта и данных...")
+                                .size(12.5)
+                                .color(Color32::from_rgb(248, 113, 113)),
+                        );
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        if unified_action_button(
+                            ui,
+                            "Отмена",
+                            UnifiedButtonStyle::Secondary,
+                            true,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            cancel_delete = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if unified_action_button(
+                                ui,
+                                "Удалить навсегда",
+                                UnifiedButtonStyle::Danger,
+                                true,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                confirm_delete = true;
+                            }
+                        });
+                    });
+                }
+            });
+
+        if !self.delete_account_busy {
+            self.show_delete_account_confirm = open && !cancel_delete;
+        }
+        if confirm_delete && !self.delete_account_busy {
+            self.delete_account_async(ctx);
+        }
+    }
+
     fn render_profile_modal(&mut self, ctx: &egui::Context) {
         let (alpha, dy) = modal_anim(ctx, "modal_profile", self.show_profile_window);
         if !self.show_profile_window {
@@ -7878,24 +8032,59 @@ impl AniLibertyApp {
 
                         ui.add_space(10.0);
                         ui.separator();
+                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui.button("☁ Настройки синхронизации").clicked() {
                                 open_cloud = true;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if unified_action_button(
-                                    ui,
-                                    "Выйти из аккаунта",
-                                    UnifiedButtonStyle::Danger,
-                                    true,
-                                    false,
-                                )
-                                .clicked()
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("🔒 Политика конфиденциальности")
+                                                .size(12.0)
+                                                .color(Color32::from_rgb(56, 189, 248)),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
                                 {
-                                    do_logout = true;
+                                    open_in_browser(PRIVACY_POLICY_URL);
                                 }
                             });
                         });
+                        ui.add_space(10.0);
+                        if unified_action_button(
+                            ui,
+                            "Выйти из аккаунта",
+                            UnifiedButtonStyle::Danger,
+                            !self.delete_account_busy,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            do_logout = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 34.0],
+                                egui::Button::new(
+                                    RichText::new("🗑 Удалить аккаунт")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(252, 165, 165)),
+                                )
+                                .fill(Color32::from_rgb(30, 15, 22))
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(127, 29, 29)))
+                                .rounding(Rounding::same(10.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.show_delete_account_confirm = true;
+                        }
                     });
             });
 
@@ -9438,6 +9627,7 @@ impl eframe::App for AniLibertyApp {
         self.render_auth_modal(ctx);
         self.render_2fa_modal(ctx);
         self.render_profile_modal(ctx);
+        self.render_delete_account_confirm_modal(ctx);
         self.render_friends_modal(ctx);
         self.render_roulette_modal(ctx);
         self.render_mark_episodes_modal(ctx);

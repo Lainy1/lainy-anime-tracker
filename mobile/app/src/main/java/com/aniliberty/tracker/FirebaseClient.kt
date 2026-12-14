@@ -154,6 +154,7 @@ object FirebaseClient {
             "WEAK_PASSWORD" -> "Пароль слишком слабый (минимум 6 символов)."
             "USER_DISABLED" -> "Аккаунт отключён."
             "TOO_MANY_ATTEMPTS_TRY_LATER" -> "Слишком много попыток. Попробуйте позже."
+            "CREDENTIAL_TOO_OLD_LOGIN_AGAIN" -> "Для безопасности сначала выйдите из аккаунта, войдите заново и повторите удаление"
             else -> "Ошибка Firebase: $msg"
         }
     }
@@ -399,27 +400,46 @@ object FirebaseClient {
             is ApiResult.Err -> return r
         }
 
-        // 1. Delete user's Firestore document (ignore 404 if document doesn't exist yet)
+        // 1. Delete user's `friends` subcollection (and reciprocal entries in friends' subcollections)
+        val friendsColUrl = "${firestoreDocUrl(active.userId)}/friends?pageSize=200"
+        val friendsListRes = authed(active, friendsColUrl, "GET")
+        if (friendsListRes is ApiResult.Ok) {
+            active = friendsListRes.value.first
+            val (fStatus, fBody) = friendsListRes.value.second
+            if (fStatus == 200) {
+                try {
+                    val docs = JSONObject(fBody).optJSONArray("documents")
+                    if (docs != null) {
+                        for (i in 0 until docs.length()) {
+                            val name = docs.optJSONObject(i)?.optString("name", "") ?: ""
+                            val friendUid = name.substringAfterLast('/', "")
+                            if (friendUid.isNotBlank()) {
+                                val ownUrl = "${firestoreDocUrl(active.userId)}/friends/$friendUid"
+                                val delOwn = authed(active, ownUrl, "DELETE")
+                                if (delOwn is ApiResult.Ok) active = delOwn.value.first
+                                val otherUrl = "${firestoreDocUrl(friendUid)}/friends/${active.userId}"
+                                val delOther = authed(active, otherUrl, "DELETE")
+                                if (delOther is ApiResult.Ok) active = delOther.value.first
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Best-effort cleanup of friends subcollection
+                }
+            }
+        }
+
+        // 2. Delete user's Firestore document `users/{uid}` (ignore 404/403 so Auth deletion still completes)
         val docUrl = firestoreDocUrl(active.userId)
-        var fsResp = when (val r = executeHttp(docUrl, "DELETE", mapOf("Authorization" to "Bearer ${active.idToken}"))) {
-            is ApiResult.Ok -> r.value
-            is ApiResult.Err -> return r
-        }
-        if (fsResp.first == 401) {
-            active = when (val r = refreshSession(active)) {
-                is ApiResult.Ok -> r.value
-                is ApiResult.Err -> return r
-            }
-            fsResp = when (val r = executeHttp(docUrl, "DELETE", mapOf("Authorization" to "Bearer ${active.idToken}"))) {
-                is ApiResult.Ok -> r.value
-                is ApiResult.Err -> return r
-            }
-        }
-        if (fsResp.first >= 400 && fsResp.first != 404) {
+        val docDelRes = authed(active, docUrl, "DELETE")
+        if (docDelRes is ApiResult.Err) return docDelRes
+        val (sAfterDoc, fsResp) = (docDelRes as ApiResult.Ok).value
+        active = sAfterDoc
+        if (fsResp.first >= 400 && fsResp.first != 404 && fsResp.first != 403) {
             return ApiResult.Err(translateFirebaseError(fsResp.second))
         }
 
-        // 2. Delete Firebase Auth account
+        // 3. Delete Firebase Auth account
         val authUrl = "https://identitytoolkit.googleapis.com/v1/accounts:delete?key=${FirebaseConfig.API_KEY}"
         val payload = JSONObject().put("idToken", active.idToken).toString()
         val authResp = when (val r = executeHttp(authUrl, "POST", mapOf("Content-Type" to "application/json"), payload)) {

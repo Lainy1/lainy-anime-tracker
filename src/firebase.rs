@@ -87,6 +87,10 @@ fn translate_firebase_error(raw: &str) -> String {
         "TOO_MANY_ATTEMPTS_TRY_LATER" => {
             "Слишком много попыток. Попробуйте позже.".to_string()
         }
+        "CREDENTIAL_TOO_OLD_LOGIN_AGAIN" => {
+            "Для безопасности сначала выйдите из аккаунта, войдите заново и повторите удаление"
+                .to_string()
+        }
         _ => format!("Ошибка Firebase: {msg}"),
     }
 }
@@ -1859,4 +1863,83 @@ pub fn remove_friend_or_request(
         return Err(translate_firebase_error(&body2));
     }
     Ok(active2)
+}
+
+/// Permanently deletes the user's `friends` subcollection, `users/{uid}` Firestore document,
+/// and Firebase Authentication account.
+pub fn delete_account(config: &FirebaseConfig, session: &AuthSession) -> Result<(), String> {
+    if !config.is_configured() {
+        return Err("Firebase не настроен.".to_string());
+    }
+    let mut active = ensure_fresh_session(config, session)?;
+
+    // 1. Delete all documents in `users/{uid}/friends` (and reciprocal links in friends' subcollections)
+    let friends_url = format!(
+        "{}?pageSize=200",
+        firestore_friends_col_url(config, &active.user_id)
+    );
+    if let Ok((s1, st1, body1)) = authed_call(config, &active, "GET", &friends_url, None) {
+        active = s1;
+        if st1 == 200 {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body1) {
+                if let Some(docs) = val.get("documents").and_then(|d| d.as_array()) {
+                    for doc in docs {
+                        if let Some(name) = doc.get("name").and_then(|n| n.as_str()) {
+                            if let Some(friend_uid) = name.rsplit('/').next() {
+                                if !friend_uid.is_empty() {
+                                    let own_friend_url =
+                                        firestore_friend_doc_url(config, &active.user_id, friend_uid);
+                                    if let Ok((s2, _, _)) =
+                                        authed_call(config, &active, "DELETE", &own_friend_url, None)
+                                    {
+                                        active = s2;
+                                    }
+                                    let other_friend_url =
+                                        firestore_friend_doc_url(config, friend_uid, &active.user_id);
+                                    if let Ok((s3, _, _)) = authed_call(
+                                        config,
+                                        &active,
+                                        "DELETE",
+                                        &other_friend_url,
+                                        None,
+                                    ) {
+                                        active = s3;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Delete `users/{uid}` document in Cloud Firestore
+    let doc_url = firestore_doc_url(config, &active.user_id);
+    let (s_doc, doc_status, doc_body) = authed_call(config, &active, "DELETE", &doc_url, None)?;
+    active = s_doc;
+    if doc_status >= 400 && doc_status != 404 && doc_status != 403 {
+        return Err(translate_firebase_error(&doc_body));
+    }
+
+    // 3. Delete Firebase Authentication account
+    let auth_url = format!(
+        "https://identitytoolkit.googleapis.com/v1/accounts:delete?key={}",
+        config.api_key
+    );
+    let payload = json!({
+        "idToken": active.id_token
+    })
+    .to_string();
+    let (auth_status, auth_body) = read_ureq_response(
+        agent()
+            .post(&auth_url)
+            .set("Content-Type", "application/json")
+            .send_string(&payload),
+    )?;
+    if auth_status >= 400 {
+        return Err(translate_firebase_error(&auth_body));
+    }
+
+    Ok(())
 }

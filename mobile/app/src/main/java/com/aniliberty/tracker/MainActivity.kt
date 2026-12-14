@@ -941,6 +941,12 @@ class MainActivity : Activity() {
             onLogout = {
                 performLogout()
             },
+            onDeleteAccount = {
+                val s = session
+                if (s != null) {
+                    confirmDeleteAccount(s)
+                }
+            },
             pickAvatar = {
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
@@ -5483,8 +5489,16 @@ class MainActivity : Activity() {
     private fun confirmDeleteAccount(currentSess: AuthSession) {
         AlertDialog.Builder(this)
             .setTitle("Удаление аккаунта")
-            .setMessage("Вы уверены, что хотите навсегда удалить аккаунт ${currentSess.email} и все облачные данные? Это действие нельзя отменить.")
-            .setPositiveButton("Удалить") { _, _ ->
+            .setMessage(
+                "Вы уверены, что хотите безвозвратно удалить аккаунт ${currentSess.email}?\n\n" +
+                    "Будут навсегда удалены:\n" +
+                    "• Все ваши списки просмотра, оценки и таймкоды;\n" +
+                    "• Список друзей и заявки в друзья;\n" +
+                    "• Профиль и статус подписки Premium;\n" +
+                    "• Учётная запись Firebase и локальные данные.\n\n" +
+                    "Это действие невозможно отменить."
+            )
+            .setPositiveButton("Удалить навсегда") { _, _ ->
                 showToast("Удаление аккаунта...")
                 bgPool.execute {
                     val res = FirebaseClient.deleteAccount(currentSess)
@@ -5492,20 +5506,25 @@ class MainActivity : Activity() {
                         when (res) {
                             is ApiResult.Ok -> {
                                 FirebaseClient.clearSession(this)
+                                ProfileStore.clear(this)
                                 Storage.clearWatchedCache(this)
                                 Storage.clearSyncMeta(this)
+                                Storage.clearShikimoriOAuth(this)
                                 session = null
+                                userProfile = UserProfile()
                                 admin2faToken = null
                                 isDirty = false
                                 localUpdatedAt = 0L
                                 watched.clear()
                                 openFolders.clear()
+                                profileScreen.close()
                                 refreshWatchedUi()
                                 updateCloudHeader()
-                                showToast("Аккаунт и облачные данные удалены")
+                                showToast("Аккаунт и все облачные данные удалены")
+                                showAuthDialog()
                             }
                             is ApiResult.Err -> {
-                                showToast("Ошибка удаления: ${res.message}")
+                                showToast(res.message)
                             }
                         }
                     }

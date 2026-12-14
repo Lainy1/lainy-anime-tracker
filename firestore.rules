@@ -37,7 +37,7 @@ service cloud.firestore {
         (request.auth.uid == uid && userFieldsOnly()) ||
         (isAdmin() && (subscriptionFieldsOnly() || userFieldsOnly()))
       );
-      allow delete: if false;
+      allow delete: if signedIn() && request.auth.uid == uid;
 
       match /friends/{friendUid} {
         allow read, write: if signedIn() && (request.auth.uid == uid || request.auth.uid == friendUid);
