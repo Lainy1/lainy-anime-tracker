@@ -39,22 +39,67 @@ object ProfileStore {
     private const val PREFS = "lainy_profile"
 
     fun load(ctx: Context): UserProfile {
-        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        return UserProfile(
-            nickname = p.getString("nickname", "") ?: "",
-            avatarB64 = p.getString("avatar", "") ?: "",
-            tier = p.getString("tier", "free") ?: "free",
-            expiresAt = p.getLong("expires", 0L),
-            permanent = p.getBoolean("permanent", false),
-            grantedBy = p.getString("granted_by", "") ?: "",
-            hideWatchingStatus = p.getBoolean("hide_watching_status", false),
-            notifyNewEpisodes = p.getBoolean("notify_new_episodes", false),
-            telegramId = p.getLong("telegram_id", 0L),
-            watchStreakDays = p.getInt("watch_streak_days", 0),
-            lastWatchDate = p.getString("last_watch_date", "") ?: "",
-            accentTheme = p.getString("accent_theme", "default") ?: "default",
-            avatarFrame = p.getString("avatar_frame", "none") ?: "none"
-        )
+        return try {
+            val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            fun safeStr(key: String, def: String): String = try {
+                p.getString(key, def) ?: def
+            } catch (_: Throwable) {
+                p.edit().remove(key).apply()
+                def
+            }
+            fun safeLong(key: String, def: Long): Long = try {
+                p.getLong(key, def)
+            } catch (_: Throwable) {
+                p.edit().remove(key).apply()
+                def
+            }
+            fun safeInt(key: String, def: Int): Int = try {
+                p.getInt(key, def)
+            } catch (_: Throwable) {
+                p.edit().remove(key).apply()
+                def
+            }
+            fun safeBool(key: String, def: Boolean): Boolean = try {
+                p.getBoolean(key, def)
+            } catch (_: Throwable) {
+                p.edit().remove(key).apply()
+                def
+            }
+            val rawTheme = safeStr("accent_theme", "default").trim()
+            val validTheme = when (rawTheme) {
+                "cyberpunk_pink", "emerald", "gold", "default" -> rawTheme
+                else -> {
+                    p.edit().putString("accent_theme", "default").apply()
+                    "default"
+                }
+            }
+            val rawFrame = safeStr("avatar_frame", "none").trim()
+            val validFrame = when (rawFrame) {
+                "neon_cyber", "emerald_pulse", "solar_gold", "aurora", "none" -> rawFrame
+                else -> {
+                    p.edit().putString("avatar_frame", "none").apply()
+                    "none"
+                }
+            }
+            UserProfile(
+                nickname = safeStr("nickname", ""),
+                avatarB64 = safeStr("avatar", ""),
+                tier = safeStr("tier", "free"),
+                expiresAt = safeLong("expires", 0L),
+                permanent = safeBool("permanent", false),
+                grantedBy = safeStr("granted_by", ""),
+                hideWatchingStatus = safeBool("hide_watching_status", false),
+                notifyNewEpisodes = safeBool("notify_new_episodes", false),
+                telegramId = safeLong("telegram_id", 0L),
+                watchStreakDays = safeInt("watch_streak_days", 0).coerceAtLeast(0),
+                lastWatchDate = safeStr("last_watch_date", ""),
+                accentTheme = validTheme,
+                avatarFrame = validFrame
+            )
+        } catch (_: Throwable) {
+            try { clear(ctx) } catch (_: Throwable) {}
+            UserProfile()
+        }
     }
 
     fun save(ctx: Context, pr: UserProfile) {

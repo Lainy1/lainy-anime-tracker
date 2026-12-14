@@ -38,17 +38,36 @@ object Storage {
     private const val KEY_LAST_SYNCED_AT = "last_synced_at"
 
     fun loadShikimoriOAuth(context: Context): ShikimoriOAuthTokens {
-        val prefs = context.getSharedPreferences(SHIKIMORI_OAUTH_PREFS, Context.MODE_PRIVATE)
-        return ShikimoriOAuthTokens(
-            clientId = prefs.getString("client_id", "") ?: "",
-            clientSecret = prefs.getString("client_secret", "") ?: "",
-            redirectUri = prefs.getString("redirect_uri", "urn:ietf:wg:oauth:2.0:oob") ?: "urn:ietf:wg:oauth:2.0:oob",
-            accessToken = prefs.getString("shikimori_access_token", "") ?: "",
-            refreshToken = prefs.getString("shikimori_refresh_token", "") ?: "",
-            expiresAtUnix = prefs.getLong("expires_at_unix", 0L),
-            userId = prefs.getLong("user_id", 0L),
-            nickname = prefs.getString("nickname", "") ?: ""
-        )
+        return try {
+            val prefs = context.getSharedPreferences(SHIKIMORI_OAUTH_PREFS, Context.MODE_PRIVATE)
+            fun safeStr(k: String, def: String): String = try {
+                prefs.getString(k, def) ?: def
+            } catch (_: Throwable) {
+                prefs.edit().remove(k).apply()
+                def
+            }
+            fun safeLong(k: String, def: Long): Long = try {
+                prefs.getLong(k, def)
+            } catch (_: Throwable) {
+                prefs.edit().remove(k).apply()
+                def
+            }
+            ShikimoriOAuthTokens(
+                clientId = safeStr("client_id", ""),
+                clientSecret = safeStr("client_secret", ""),
+                redirectUri = safeStr("redirect_uri", "urn:ietf:wg:oauth:2.0:oob"),
+                accessToken = safeStr("shikimori_access_token", ""),
+                refreshToken = safeStr("shikimori_refresh_token", ""),
+                expiresAtUnix = safeLong("expires_at_unix", 0L),
+                userId = safeLong("user_id", 0L),
+                nickname = safeStr("nickname", "")
+            )
+        } catch (_: Throwable) {
+            try {
+                context.getSharedPreferences(SHIKIMORI_OAUTH_PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+            } catch (_: Throwable) {}
+            ShikimoriOAuthTokens()
+        }
     }
 
     fun saveShikimoriOAuth(context: Context, tokens: ShikimoriOAuthTokens) {
@@ -79,14 +98,23 @@ object Storage {
     }
 
     fun getOrCreateDeviceId(context: Context): String {
-        val prefs = context.getSharedPreferences(DEVICE_PREFS, Context.MODE_PRIVATE)
-        val existing = prefs.getString(KEY_DEVICE_ID, null)?.trim()
-        if (!existing.isNullOrEmpty() && existing.length >= 8) {
-            return existing
+        return try {
+            val prefs = context.getSharedPreferences(DEVICE_PREFS, Context.MODE_PRIVATE)
+            val existing = try {
+                prefs.getString(KEY_DEVICE_ID, null)?.trim()
+            } catch (_: Throwable) {
+                prefs.edit().remove(KEY_DEVICE_ID).apply()
+                null
+            }
+            if (!existing.isNullOrEmpty() && existing.length >= 8) {
+                return existing
+            }
+            val created = UUID.randomUUID().toString()
+            prefs.edit().putString(KEY_DEVICE_ID, created).apply()
+            created
+        } catch (_: Throwable) {
+            UUID.randomUUID().toString()
         }
-        val created = UUID.randomUUID().toString()
-        prefs.edit().putString(KEY_DEVICE_ID, created).apply()
-        return created
     }
 
     fun getDeviceName(): String {
@@ -103,8 +131,17 @@ object Storage {
     private fun cacheFile(context: Context): File = File(context.filesDir, WATCHED_CACHE_FILE)
 
     fun loadLocalUpdatedAt(context: Context): Long {
-        return context.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE)
-            .getLong(KEY_LOCAL_UPDATED_AT, 0L)
+        return try {
+            val prefs = context.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE)
+            try {
+                prefs.getLong(KEY_LOCAL_UPDATED_AT, 0L)
+            } catch (_: Throwable) {
+                prefs.edit().remove(KEY_LOCAL_UPDATED_AT).apply()
+                0L
+            }
+        } catch (_: Throwable) {
+            0L
+        }
     }
 
     fun saveSyncMeta(context: Context, localUpdatedAt: Long, lastSyncedAt: Long) {
@@ -119,12 +156,13 @@ object Storage {
     }
 
     fun loadWatched(context: Context): MutableList<WatchedEntry> {
-        val file = cacheFile(context)
-        if (!file.exists()) return mutableListOf()
         return try {
+            val file = cacheFile(context)
+            if (!file.exists()) return mutableListOf()
             val raw = file.readText(Charsets.UTF_8)
             sanitizeAndDedupWatched(WatchedEntry.listFromJsonString(raw))
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
+            clearWatchedCache(context)
             mutableListOf()
         }
     }

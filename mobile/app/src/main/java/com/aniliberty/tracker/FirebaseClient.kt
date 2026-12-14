@@ -113,14 +113,29 @@ object FirebaseClient {
         email?.trim()?.lowercase() == ADMIN_EMAIL
 
     fun loadSession(context: Context): AuthSession? {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val userId = prefs.getString(KEY_USER_ID, null) ?: return null
-        val idToken = prefs.getString(KEY_ID_TOKEN, null) ?: return null
-        val refreshToken = prefs.getString(KEY_REFRESH_TOKEN, null) ?: return null
-        val email = prefs.getString(KEY_EMAIL, "") ?: ""
-        val expiresAt = prefs.getLong(KEY_EXPIRES_AT, 0L)
-        if (userId.isBlank() || refreshToken.isBlank()) return null
-        return AuthSession(email, userId, idToken, refreshToken, expiresAt)
+        return try {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val userId = try { prefs.getString(KEY_USER_ID, null) } catch (_: Throwable) {
+                prefs.edit().remove(KEY_USER_ID).apply(); null
+            } ?: return null
+            val idToken = try { prefs.getString(KEY_ID_TOKEN, null) } catch (_: Throwable) {
+                prefs.edit().remove(KEY_ID_TOKEN).apply(); null
+            } ?: return null
+            val refreshToken = try { prefs.getString(KEY_REFRESH_TOKEN, null) } catch (_: Throwable) {
+                prefs.edit().remove(KEY_REFRESH_TOKEN).apply(); null
+            } ?: return null
+            val email = try { prefs.getString(KEY_EMAIL, "") ?: "" } catch (_: Throwable) {
+                prefs.edit().remove(KEY_EMAIL).apply(); ""
+            }
+            val expiresAt = try { prefs.getLong(KEY_EXPIRES_AT, 0L) } catch (_: Throwable) {
+                prefs.edit().remove(KEY_EXPIRES_AT).apply(); 0L
+            }
+            if (userId.isBlank() || refreshToken.isBlank()) return null
+            AuthSession(email, userId, idToken, refreshToken, expiresAt)
+        } catch (_: Throwable) {
+            try { clearSession(context) } catch (_: Throwable) {}
+            null
+        }
     }
 
     fun saveSession(context: Context, session: AuthSession) {

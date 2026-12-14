@@ -240,10 +240,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        try {
-            MobileAds.initialize(this) {}
-        } catch (_: Exception) {
-        }
+        App.initMobileAdsSafely(this)
 
         deviceId = Storage.getOrCreateDeviceId(this)
         watched = Storage.loadWatched(this)
@@ -1494,11 +1491,11 @@ class MainActivity : Activity() {
         adLoadTimeoutRunnable = null
         try {
             rewardedAdLoader?.setAdLoadListener(null)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         try {
             activeRewardedAd?.setAdEventListener(null)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         activeRewardedAd = null
     }
@@ -1519,6 +1516,10 @@ class MainActivity : Activity() {
     }
 
     private fun startYandexEpisodeAd(@Suppress("UNUSED_PARAMETER") episode: Int) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread { startYandexEpisodeAd(episode) }
+            return
+        }
         if (userProfile.isActive()) {
             notifyWebViewAdComplete()
             return
@@ -1531,7 +1532,7 @@ class MainActivity : Activity() {
             adLoadTimeoutRunnable = null
             try {
                 rewardedAdLoader?.setAdLoadListener(null)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
             notifyWebViewAdFallback(5)
         }
@@ -1539,57 +1540,75 @@ class MainActivity : Activity() {
         mainHandler.postDelayed(timeoutTask, 5000L)
 
         fun attemptLoad(adUnitId: String, isRetry: Boolean) {
-            if (token != adRequestToken) return
-            try {
-                val loader = rewardedAdLoader ?: RewardedAdLoader(this).also { rewardedAdLoader = it }
-                loader.setAdLoadListener(object : RewardedAdLoadListener {
-                    override fun onAdLoaded(rewarded: RewardedAd) {
-                        if (token != adRequestToken) return
+            runOnUiThread {
+                if (token != adRequestToken) return@runOnUiThread
+                try {
+                    App.initMobileAdsSafely(this@MainActivity)
+                    val loader = rewardedAdLoader ?: RewardedAdLoader(this@MainActivity).also { rewardedAdLoader = it }
+                    loader.setAdLoadListener(object : RewardedAdLoadListener {
+                        override fun onAdLoaded(rewarded: RewardedAd) {
+                            runOnUiThread {
+                                if (token != adRequestToken) return@runOnUiThread
+                                adLoadTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                                adLoadTimeoutRunnable = null
+                                activeRewardedAd = rewarded
+                                try {
+                                    rewarded.setAdEventListener(object : RewardedAdEventListener {
+                                        override fun onAdShown() {}
+                                        override fun onAdFailedToShow(adError: AdError) {
+                                            runOnUiThread {
+                                                if (token != adRequestToken) return@runOnUiThread
+                                                activeRewardedAd = null
+                                                notifyWebViewAdFallback(5)
+                                            }
+                                        }
+                                        override fun onAdDismissed() {
+                                            runOnUiThread {
+                                                if (token != adRequestToken) return@runOnUiThread
+                                                activeRewardedAd = null
+                                                notifyWebViewAdComplete()
+                                            }
+                                        }
+                                        override fun onAdClicked() {}
+                                        override fun onAdImpression(impressionData: ImpressionData?) {}
+                                        override fun onRewarded(reward: Reward) {}
+                                    })
+                                    if (!isFinishing && !isDestroyed) {
+                                        rewarded.show(this@MainActivity)
+                                    } else {
+                                        notifyWebViewAdComplete()
+                                    }
+                                } catch (t: Throwable) {
+                                    android.util.Log.e("LainyAds", "Failed to show rewarded ad", t)
+                                    activeRewardedAd = null
+                                    notifyWebViewAdFallback(5)
+                                }
+                            }
+                        }
+
+                        override fun onAdFailedToLoad(error: AdRequestError) {
+                            runOnUiThread {
+                                if (token != adRequestToken) return@runOnUiThread
+                                if (!isRetry) {
+                                    attemptLoad(YANDEX_DEMO_AD_UNIT_ID, isRetry = true)
+                                } else {
+                                    adLoadTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                                    adLoadTimeoutRunnable = null
+                                    notifyWebViewAdFallback(5)
+                                }
+                            }
+                        }
+                    })
+                    loader.loadAd(AdRequestConfiguration.Builder(adUnitId).build())
+                } catch (t: Throwable) {
+                    android.util.Log.e("LainyAds", "Failed to load rewarded ad ($adUnitId)", t)
+                    if (!isRetry) {
+                        attemptLoad(YANDEX_DEMO_AD_UNIT_ID, isRetry = true)
+                    } else {
                         adLoadTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
                         adLoadTimeoutRunnable = null
-                        activeRewardedAd = rewarded
-                        rewarded.setAdEventListener(object : RewardedAdEventListener {
-                            override fun onAdShown() {}
-                            override fun onAdFailedToShow(adError: AdError) {
-                                if (token != adRequestToken) return
-                                activeRewardedAd = null
-                                notifyWebViewAdFallback(5)
-                            }
-                            override fun onAdDismissed() {
-                                if (token != adRequestToken) return
-                                activeRewardedAd = null
-                                notifyWebViewAdComplete()
-                            }
-                            override fun onAdClicked() {}
-                            override fun onAdImpression(impressionData: ImpressionData?) {}
-                            override fun onRewarded(reward: Reward) {}
-                        })
-                        if (!isFinishing && !isDestroyed) {
-                            rewarded.show(this@MainActivity)
-                        } else {
-                            notifyWebViewAdComplete()
-                        }
+                        notifyWebViewAdFallback(5)
                     }
-
-                    override fun onAdFailedToLoad(error: AdRequestError) {
-                        if (token != adRequestToken) return
-                        if (!isRetry) {
-                            attemptLoad(YANDEX_DEMO_AD_UNIT_ID, isRetry = true)
-                        } else {
-                            adLoadTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-                            adLoadTimeoutRunnable = null
-                            notifyWebViewAdFallback(5)
-                        }
-                    }
-                })
-                loader.loadAd(AdRequestConfiguration.Builder(adUnitId).build())
-            } catch (_: Exception) {
-                if (!isRetry) {
-                    attemptLoad(YANDEX_DEMO_AD_UNIT_ID, isRetry = true)
-                } else {
-                    adLoadTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-                    adLoadTimeoutRunnable = null
-                    notifyWebViewAdFallback(5)
                 }
             }
         }
