@@ -694,41 +694,78 @@ object FirebaseClient {
     fun redeemPromoCode(session: AuthSession, code: String): ApiResult<Pair<AuthSession, String>> {
         val clean = code.trim().uppercase()
         if (clean.isEmpty()) return ApiResult.Err("Введите промокод.")
-        var active = when (val r = ensureFreshSession(session)) {
+        if (session.refreshToken.isBlank()) {
+            return ApiResult.Err("Сессия Firebase устарела. Перезайдите в аккаунт.")
+        }
+
+        // Always force-refresh Firebase Auth idToken via securetoken.googleapis.com/v1/token before promo activation
+        var active = when (val r = refreshSession(session)) {
             is ApiResult.Ok -> r.value
             is ApiResult.Err -> return r
         }
         val url = "$CLOUD_BACKEND_URL?route=api/promo/redeem"
-        fun callOnce(s: AuthSession): ApiResult<Pair<Int, String>> {
+        fun callOnce(s: AuthSession, includeBearerHeader: Boolean): ApiResult<Pair<Int, String>> {
             val payload = JSONObject().apply {
                 put("code", clean)
                 put("id_token", s.idToken)
             }.toString()
-            return executeHttp(
-                url,
-                "POST",
-                mapOf(
-                    "Content-Type" to "application/json",
-                    "Authorization" to "Bearer ${s.idToken}"
-                ),
-                payload
-            )
+            val headers = LinkedHashMap<String, String>().apply {
+                put("Content-Type", "application/json")
+                put("X-Firebase-Token", s.idToken)
+                if (includeBearerHeader) {
+                    put("Authorization", "Bearer ${s.idToken}")
+                }
+            }
+            return executeHttp(url, "POST", headers, payload)
         }
-        var resp = when (val r = callOnce(active)) {
+        fun isAppJsonRejection(rawBody: String): Boolean {
+            return try {
+                val obj = JSONObject(rawBody)
+                obj.has("ok") && !obj.optBoolean("ok", true)
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        var resp = when (val r = callOnce(active, includeBearerHeader = true)) {
             is ApiResult.Ok -> r.value
             is ApiResult.Err -> return r
         }
+
+        // Yandex Cloud Functions gateway rejects non-IAM `Authorization: Bearer <firebase_jwt>` with HTTP 403.
+        // If 403 is not a business-logic JSON response from our handler, retry using X-Firebase-Token + body.id_token.
+        if (resp.first == 403) {
+            android.util.Log.e("FirebaseClient", "[promo/redeem] HTTP 403 with Authorization header: ${sanitizeErrorMessage(resp.second)}")
+            if (!isAppJsonRejection(resp.second)) {
+                resp = when (val r = callOnce(active, includeBearerHeader = false)) {
+                    is ApiResult.Ok -> r.value
+                    is ApiResult.Err -> return r
+                }
+            }
+        }
+
         if (resp.first == 401) {
             active = when (val r = refreshSession(active)) {
                 is ApiResult.Ok -> r.value
                 is ApiResult.Err -> return r
             }
-            resp = when (val r = callOnce(active)) {
+            resp = when (val r = callOnce(active, includeBearerHeader = true)) {
                 is ApiResult.Ok -> r.value
                 is ApiResult.Err -> return r
             }
+            if (resp.first == 403 && !isAppJsonRejection(resp.second)) {
+                resp = when (val r = callOnce(active, includeBearerHeader = false)) {
+                    is ApiResult.Ok -> r.value
+                    is ApiResult.Err -> return r
+                }
+            }
         }
+
         val (status, body) = resp
+        if (status == 403) {
+            android.util.Log.e("FirebaseClient", "[promo/redeem] Final HTTP 403 body: ${sanitizeErrorMessage(body)}")
+            return ApiResult.Err(extractCloudError(body, status))
+        }
         if (status >= 400) return ApiResult.Err(extractCloudError(body, status))
         return try {
             val obj = JSONObject(body)
@@ -862,13 +899,25 @@ object FirebaseClient {
     // ---------------------------------------------------------------- admin Telegram 2FA (v1.8.1)
 
     private fun extractCloudError(raw: String, status: Int): String {
-        return try {
-            val o = JSONObject(raw)
-            val err = o.optString("error", "").trim()
-            if (err.isNotEmpty()) err else "Сервер вернул ошибку (HTTP $status)"
-        } catch (_: Exception) {
-            "Сервер вернул ошибку (HTTP $status)"
+        val cleanRaw = sanitizeErrorMessage(raw).trim()
+        if (status == 403) {
+            android.util.Log.e("FirebaseClient", "[cloud] HTTP 403 response body: $cleanRaw")
         }
+        try {
+            val o = JSONObject(raw)
+            for (key in listOf("error", "errorMessage", "message", "reason")) {
+                val msg = sanitizeErrorMessage(o.optString(key, "")).trim()
+                if (msg.isNotEmpty()) {
+                    return if (status == 403) "HTTP 403: $msg" else msg
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (cleanRaw.isNotEmpty()) {
+            val snippet = if (cleanRaw.length > 300) cleanRaw.substring(0, 300) else cleanRaw
+            return "Сервер вернул ошибку (HTTP $status): $snippet"
+        }
+        return "Сервер вернул ошибку (HTTP $status)"
     }
 
     sealed class TwoFaCheckResult {
