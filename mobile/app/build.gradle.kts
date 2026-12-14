@@ -20,8 +20,8 @@ android {
         applicationId = "com.lainy.animetracker"
         minSdk = 24
         targetSdk = 36
-        versionCode = 20
-        versionName = "2.0.1"
+        versionCode = 21
+        versionName = "2.0.2"
     }
 
     signingConfigs {
@@ -68,5 +68,5 @@ android {
 }
 
 dependencies {
-    implementation("com.yandex.android:mobileads:7.8.0")
+    implementation("com.yandex.android:mobileads:7.12.0")
 }

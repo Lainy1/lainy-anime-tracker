@@ -6,7 +6,7 @@ import org.json.JSONObject
 const val BASE_URL = "https://aniliberty.top"
 const val SHIKIMORI_BASE_URL = "https://shikimori.io"
 
-const val APP_USER_AGENT = "LainyAnimeTracker/2.0.1"
+const val APP_USER_AGENT = "LainyAnimeTracker/2.0.2"
 const val PAYMENT_API_URL = "https://lainy-pay.example.workers.dev"
 const val PAYMENT_RETURN_URL = "https://lainy1.github.io/lainy-anime-tracker/paid.html"
 const val PLAYER_VAST_TAG_URL = "https://lainy1.github.io/lainy-anime-tracker/vast.xml"

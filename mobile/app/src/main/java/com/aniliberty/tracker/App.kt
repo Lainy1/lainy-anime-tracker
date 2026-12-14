@@ -2,6 +2,7 @@ package com.aniliberty.tracker
 
 import android.app.Application
 import android.content.Context
+import android.os.Looper
 import android.util.Log
 import com.yandex.mobile.ads.common.MobileAds
 import java.io.File
@@ -45,21 +46,77 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         installCrashHandler()
-        initMobileAdsSafely(this)
+        try {
+            initMobileAdsSafely(this)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Safe MobileAds.initialize wrapper caught error", t)
+        }
+    }
+
+    private fun isThirdPartyAdSdkBackgroundCrash(thread: Thread, throwable: Throwable): Boolean {
+        val mainThread = try {
+            Looper.getMainLooper()?.thread
+        } catch (_: Throwable) {
+            null
+        }
+        if (mainThread != null && thread === mainThread) {
+            return false
+        }
+
+        val name = thread.name.orEmpty()
+        if (name.startsWith("YandexAds", ignoreCase = true)
+            || name.contains("Yandex", ignoreCase = true)
+            || name.contains("MobileAds", ignoreCase = true)
+            || name.contains("Monetization", ignoreCase = true)
+        ) {
+            return true
+        }
+
+        var cur: Throwable? = throwable
+        var depth = 0
+        while (cur != null && depth < 12) {
+            val msg = cur.message.orEmpty()
+            if (msg.contains("protocol TLSv1 is not supported", ignoreCase = true)) {
+                return true
+            }
+            for (frame in cur.stackTrace) {
+                val cls = frame.className.orEmpty()
+                if (cls.startsWith("com.yandex.mobile.ads.")
+                    || cls.startsWith("com.monetization.ads.")
+                    || cls.startsWith("com.yandex.div.")
+                ) {
+                    return true
+                }
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
     }
 
     private fun installCrashHandler() {
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            val suppressAdCrash = try {
+                isThirdPartyAdSdkBackgroundCrash(thread, throwable)
+            } catch (_: Throwable) {
+                false
+            }
+
             try {
                 val sw = StringWriter()
                 PrintWriter(sw).use { pw ->
                     pw.println("Thread: ${thread.name}")
                     pw.println("Time: ${System.currentTimeMillis()}")
+                    pw.println("SuppressedAdSdkCrash: $suppressAdCrash")
                     throwable.printStackTrace(pw)
                 }
                 val trace = sw.toString().take(16_384)
-                Log.e(TAG, "Uncaught exception on thread ${thread.name}", throwable)
+                if (suppressAdCrash) {
+                    Log.w(TAG, "Suppressed non-fatal ad SDK background exception on ${thread.name}", throwable)
+                } else {
+                    Log.e(TAG, "Uncaught exception on thread ${thread.name}", throwable)
+                }
 
                 try {
                     getSharedPreferences(CRASH_PREFS, Context.MODE_PRIVATE).edit()
@@ -75,7 +132,9 @@ class App : Application() {
                 }
             } catch (_: Throwable) {
             } finally {
-                previousHandler?.uncaughtException(thread, throwable)
+                if (!suppressAdCrash) {
+                    previousHandler?.uncaughtException(thread, throwable)
+                }
             }
         }
     }
