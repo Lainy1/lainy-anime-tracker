@@ -37,24 +37,24 @@
         <div class="hero-logo-wrap">
           <img src="assets/icon.png" alt="Логотип Lainy Anime Tracker" class="hero-logo" width="128" height="128" />
         </div>
-        <div class="version-badge" id="version-badge">✦ Актуальная версия: v2.0.3</div>
+        <div class="version-badge" id="version-badge">✦ Актуальная версия: v2.0.4</div>
         <h1>Lainy Anime Tracker</h1>
         <p class="hero-subtitle">
           Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с неоновым дизайном, системой друзей, личным профилем, встроенным онлайн-плеером и автосинхронизацией прогресса
         </p>
 
         <div class="download-actions">
-          <a id="btn-win" class="btn btn-primary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.3" target="_blank" rel="noopener">
+          <a id="btn-win" class="btn btn-primary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.4" target="_blank" rel="noopener">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path d="M3 5.5L10.5 4.4V11.5H3V5.5ZM11.5 4.2L21 2.8V11.5H11.5V4.2ZM3 12.5H10.5V19.6L3 18.5V12.5ZM11.5 12.5H21V21.2L11.5 19.8V12.5Z"/>
             </svg>
             <span class="btn-text">
               <strong>Скачать для Windows (.exe)</strong>
-              <small id="win-size">Windows 10 / 11 • v2.0.3</small>
+              <small id="win-size">Windows 10 / 11 • v2.0.4</small>
             </span>
           </a>
 
-          <a id="btn-android" class="btn btn-secondary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.3" target="_blank" rel="noopener">
+          <a id="btn-android" class="btn btn-secondary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.4" target="_blank" rel="noopener">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path d="M17.6 9.48L19.44 6.3C19.54 6.12 19.48 5.89 19.3 5.79C19.12 5.69 18.89 5.75 18.79 5.93L16.92 9.16C15.46 8.5 13.79 8.12 12 8.12C10.21 8.12 8.54 8.5 7.08 9.16L5.21 5.93C5.11 5.75 4.88 5.69 4.7 5.79C4.52 5.89 4.46 6.12 4.56 6.3L6.4 9.48C3.3 11.16 1.19 14.3 1 18H23C22.81 14.3 20.7 11.16 17.6 9.48ZM7.5 15C6.81 15 6.25 14.44 6.25 13.75C6.25 13.06 6.81 12.5 7.5 12.5C8.19 12.5 8.75 13.06 8.75 13.75C8.75 14.44 8.19 15 7.5 15ZM16.5 15C15.81 15 15.25 14.44 15.25 13.75C15.25 13.06 15.81 12.5 16.5 12.5C17.19 12.5 17.75 13.06 17.75 13.75C17.75 14.44 17.19 15 16.5 15Z"/>
             </svg>
@@ -112,17 +112,16 @@
 
     <section id="changelog" class="section">
       <div class="container">
-        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v2.0.3</h2>
+        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v2.0.4</h2>
         <div class="card changelog-card">
           <div class="changelog-head">
-            <span class="changelog-tag">v2.0.3</span>
-            <span class="changelog-sub">Патч интерфейса: исправлена центровка карточки 2FA на ПК, вёрстка диалога входа на Android и динамическая привязка версии сборки</span>
+            <span class="changelog-tag">v2.0.4</span>
+            <span class="changelog-sub">Улучшенный каскадный поиск плеера Kodik (ПК и Android) и исправление вылета при выходе из профиля на Android</span>
           </div>
           <ul class="changelog-list">
-            <li><strong>Исправлена карточка 2FA на Windows:</strong> экраны «Проверка доверенного устройства...» и «Подтверждение входа (2FA)» теперь строго отцентрированы по горизонтали и вертикали с автоматической высотой и шириной до <code>420 px</code>.</li>
-            <li><strong>Исправлена вёрстка диалогов на Android:</strong> убрана двойная вложенность карточек в окне «Вход / Регистрация» и других <code>AlertDialog</code> — контент и поля ввода больше не вылезают за правую границу окна.</li>
-            <li><strong>Динамическая версия приложения:</strong> на Android и ПК версия в UI и проверке обновлений теперь берётся автоматически из <code>BuildConfig.VERSION_NAME</code> / <code>CARGO_PKG_VERSION</code>.</li>
-            <li><strong>Обновлены сборки Windows (<code>.exe</code>) и Android (<code>.apk</code>):</strong> актуальная версия <code>v2.0.3</code>.</li>
+            <li><strong>Надёжный поиск плеера Kodik (Windows и Android):</strong> очистка <code>shikimori_id</code> от нечисловых префиксов (<code>x1519</code> → <code>1519</code>), снятие лишней фильтрации по <code>blocked_countries</code>, запрос <code>types=anime-serial,anime</code> и каскадный поиск по ID → английскому названию → очищенному русскому названию.</li>
+            <li><strong>Исправлен вылет при нажатии «Назад» в профиле на Android:</strong> устранена рекурсия при закрытии экрана профиля, добавлена корректная синхронизация <code>OnBackInvokedDispatcher</code> (Android 13+) и защита асинхронных обновлений UI.</li>
+            <li><strong>Обновлены сборки Windows (<code>.exe</code>) и Android (<code>.apk</code>):</strong> актуальная версия <code>v2.0.4</code>.</li>
           </ul>
         </div>
       </div>

@@ -7,19 +7,19 @@
     <img src="https://img.shields.io/badge/Windows-Rust%20%2F%20eframe-38BDF8?style=for-the-badge&logo=windows" alt="Windows" />
     <img src="https://img.shields.io/badge/Android-Kotlin-A855F7?style=for-the-badge&logo=android" alt="Android" />
     <img src="https://img.shields.io/badge/Sync-Firebase%20Firestore-EC4899?style=for-the-badge&logo=firebase" alt="Firebase" />
-    <img src="https://img.shields.io/badge/Release-v2.0.3-38BDF8?style=for-the-badge" alt="Version v2.0.3" />
+    <img src="https://img.shields.io/badge/Release-v2.0.4-38BDF8?style=for-the-badge" alt="Version v2.0.4" />
   </p>
 
   <p>
     <a href="https://lainy1.github.io/lainy-anime-tracker/"><strong>🌐 Скачать с сайта (GitHub Pages)</strong></a> •
-    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.3"><strong>📦 Релиз v2.0.3</strong></a> •
+    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.4"><strong>📦 Релиз v2.0.4</strong></a> •
     <a href="https://lainy1.github.io/lainy-anime-tracker/miniapp/"><strong>✨ Telegram Mini App (Premium)</strong></a>
   </p>
 </div>
 
 ---
 
-## ✦ Возможности (v2.0.3)
+## ✦ Возможности (v2.0.4)
 
 - **Система друзей и статус «Что смотрит друг» (Windows и Android):** поиск друзей по нику или Email, заявки в друзья, индикатор активности, отображение текущего аниме и серии друга в реальном времени и просмотр вкладки «Смотрю» друга с быстрым добавлением в «В планах».
 
@@ -31,6 +31,14 @@
 - **Умное восстановление обложек и офлайн-кэш:** параллельная загрузка постеров с `https://shikimori.io`, проверка HTTP 200 / `image/*`, каскадный фолбэк (`original` → `preview`/`x96` → постер AniLiberty → градиентная заглушка) и автоочистка битого кэша `covers_cache/`.
 - **Импорт со Shikimori, хронология франшиз и JSON-бэкап:** импорт списка со `https://shikimori.io` по нику с резервным прокси Яндекс Облака (`?route=api/shikimori-proxy`), нечёткое сравнение названий, ручная привязка по ссылке, лента связанных релизов (приквелы, сиквелы, фильмы, OVA), сортировка, фильтры по жанрам, «Случайный тайтл» и экспорт/импорт `.json` / `.txt`.
 - **Автосинхронизация в реальном времени (ПК ↔ Android):** фоновый двусторонний обмен с Cloud Firestore каждые 5 минут и при локальных правках.
+
+---
+
+## 🆕 Что нового в v2.0.4
+
+- **Улучшенный каскадный поиск плеера Kodik (Windows и Android):** нормализация `shikimori_id` (`x1519` → `1519`), снятие фильтрации по `blocked_countries`, передача `types=anime-serial,anime` без `strict=true` и каскадный поиск (`shikimori_id` → `title_orig` → очищенное русское название → зеркала `find-player`).
+- **Исправлен вылет при нажатии «Назад» из профиля на Android:** устранена рекурсия в `ProfileScreen.close()`, добавлена синхронизация `OnBackInvokedDispatcher` (Android 13+) и защита асинхронных UI-колбэков (`postUiSafe`).
+- **Обновлены сборки Windows (`.exe`) и Android (`.apk`):** актуальная версия `v2.0.4`.
 
 ---
 
