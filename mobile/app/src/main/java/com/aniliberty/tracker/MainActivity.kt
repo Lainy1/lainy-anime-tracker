@@ -1966,7 +1966,7 @@ class MainActivity : Activity() {
         // Load AniLiberty HLS episodes, Kodik catalog and related chronology in parallel
         startAniLibertyEpisodesFetch(token, release)
         if (initialShId != null) {
-            startKodikCatalogFetch(token, initialShId)
+            startKodikCatalogFetch(token, initialShId, release.englishTitle, release.displayTitle())
             startRelatedFetch(token, initialShId)
         }
         if (needsMetaFetch) {
@@ -2325,7 +2325,7 @@ class MainActivity : Activity() {
 
                     val shId = updatedRelease.effectiveShikimoriId()
                     if (shId != null && (forceOverwrite || (!kodikLoading && kodikCatalog == null && kodikError == null))) {
-                        startKodikCatalogFetch(token, shId)
+                        startKodikCatalogFetch(token, shId, updatedRelease.englishTitle, updatedRelease.displayTitle())
                     } else {
                         updatePlayerUi()
                     }
@@ -2361,14 +2361,19 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun startKodikCatalogFetch(token: Long, shikimoriId: Long) {
+    private fun startKodikCatalogFetch(
+        token: Long,
+        shikimoriId: Long,
+        titleOrig: String? = null,
+        titleRu: String? = null
+    ) {
         kodikLoading = true
         kodikError = null
         kodikCatalog = null
         updatePlayerUi()
 
         bgPool.execute {
-            val res = AnimeApi.fetchKodikCatalog(shikimoriId)
+            val res = AnimeApi.fetchKodikCatalog(shikimoriId, titleOrig, titleRu)
             mainHandler.post {
                 if (token != currentDetailToken) return@post
                 kodikLoading = false

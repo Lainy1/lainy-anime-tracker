@@ -52,6 +52,11 @@ object AnimeApi {
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
     const val KODIK_PRIMARY_HOST = "kodikplayer.com"
     val KODIK_MIRRORS = listOf("kodikplayer.com", "kodik.biz", "kodik.cc")
+    private const val KODIK_API_SEARCH_URL = "https://kodikapi.com/search"
+    private val KODIK_API_TOKENS = listOf(
+        "447d179e875efe44217f20d1ee2146be",
+        "b7cc4293ed475c4ad1fd599d114f4435"
+    )
     const val SHIKIMORI_TIMEOUT_MSG =
         "Не удалось подключиться к Shikimori (таймаут сети / ошибка DNS на shikimori.io и резервном прокси). Проверьте интернет или включите VPN/обход блокировок"
     const val SHIKIMORI_RATE_LIMIT_MSG =
@@ -1149,17 +1154,189 @@ object AnimeApi {
         }
     }
 
-    fun fetchKodikCatalog(shikimoriId: Long): ApiResult<KodikCatalog> {
-        if (shikimoriId <= 0L) {
-            return ApiResult.Err("Отсутствует Shikimori ID для поиска Kodik")
+    /** Strips non-numeric prefixes/slugs from Shikimori IDs (e.g. "x1519-black-lagoon" -> "1519"). */
+    fun normalizeKodikShikimoriId(raw: String): String {
+        val trimmed = raw.trim()
+        val digitsStart = trimmed.indexOfFirst { it in '0'..'9' }
+        if (digitsStart < 0) return ""
+        return trimmed.substring(digitsStart).takeWhile { it in '0'..'9' }
+    }
+
+    /** Cleans Russian titles for Kodik text search by removing guillemets «», quotes, and colons. */
+    fun cleanRussianTitleForKodik(raw: String): String {
+        val cleaned = raw.replace(Regex("[«»\"'„“”:]"), " ")
+        return cleaned.trim().replace(Regex("\\s+"), " ")
+    }
+
+    /**
+     * Queries `kodikapi.com/search` with `types=anime-serial,anime`, without `strict=true`
+     * and without filtering by `blocked_countries` (licensed titles play normally).
+     */
+    private fun queryKodikApi(paramName: String, paramValue: String): List<KodikTranslation>? {
+        val cleanVal = paramValue.trim()
+        if (cleanVal.isEmpty()) return null
+        val encodedVal = try {
+            URLEncoder.encode(cleanVal, "UTF-8")
+        } catch (_: Exception) {
+            return null
         }
+
+        for (token in KODIK_API_TOKENS) {
+            val urlStr = "$KODIK_API_SEARCH_URL?token=$token&$paramName=$encodedVal&types=anime-serial,anime"
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    requestMethod = "GET"
+                    connectTimeout = 6000
+                    readTimeout = 8000
+                    setRequestProperty("User-Agent", USER_AGENT)
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("Referer", "https://shikimori.io/")
+                }
+                val code = conn.responseCode
+                if (code == 401 || code == 403) continue
+                if (code >= 400) return null
+                val body = conn.inputStream.use { s ->
+                    BufferedReader(InputStreamReader(s, Charsets.UTF_8)).readText()
+                }
+                val root = JSONObject(body)
+                val results = root.optJSONArray("results") ?: return null
+                if (results.length() == 0) return null
+
+                val translations = ArrayList<KodikTranslation>(results.length())
+                val seen = HashSet<String>()
+
+                for (i in 0 until results.length()) {
+                    val item = results.optJSONObject(i) ?: continue
+                    val rawLink = item.optString("link", "").trim()
+                    val embedUrl = normalizeKodikUrl(rawLink)
+                    if (embedUrl.isEmpty()) continue
+
+                    val trObj = item.optJSONObject("translation")
+                    val trId = trObj?.optLong("id", 0L) ?: 0L
+                    val trType = trObj?.optString("type", "")?.lowercase() ?: ""
+                    val isSub = trType.contains("sub")
+                    var title = trObj?.optString("title", "")?.trim().orEmpty()
+                    if (title.isEmpty()) {
+                        title = if (trId > 0L) "Озвучка #$trId" else "Kodik"
+                    }
+                    if (isSub && !title.lowercase().contains("субтит")) {
+                        title = "$title (Субтитры)"
+                    }
+                    val dedupKey = "$trId:$embedUrl"
+                    if (!seen.add(dedupKey)) continue
+
+                    val mediaType = item.optString("type", "")
+                    val isMovie = mediaType.equals("anime", ignoreCase = true) ||
+                        embedUrl.lowercase().contains("/video/")
+                    val episodesCount = if (isMovie) {
+                        1
+                    } else {
+                        val epCount = item.optInt("episodes_count", 0)
+                        if (epCount > 0) epCount else item.optInt("last_episode", 0)
+                    }
+                    translations.add(
+                        KodikTranslation(
+                            title = title,
+                            embedUrl = embedUrl,
+                            episodesCount = episodesCount,
+                            isSubtitles = isSub,
+                            isMovie = isMovie,
+                            isFallbackFindPlayer = false
+                        )
+                    )
+                }
+
+                if (translations.isNotEmpty()) return translations
+                return null
+            } catch (_: Exception) {
+                return null
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return null
+    }
+
+    fun fetchKodikCatalog(
+        shikimoriId: Long,
+        titleOrig: String? = null,
+        titleRu: String? = null
+    ): ApiResult<KodikCatalog> = fetchKodikCatalogWithTitles(shikimoriId.toString(), titleOrig, titleRu)
+
+    fun fetchKodikCatalogWithTitles(
+        shikimoriIdRaw: String,
+        titleOrig: String? = null,
+        titleRu: String? = null
+    ): ApiResult<KodikCatalog> {
+        val cleanId = normalizeKodikShikimoriId(shikimoriIdRaw)
+        val numericId = cleanId.toLongOrNull() ?: 0L
+        val cleanOrig = titleOrig?.trim().orEmpty()
+        val cleanRu = titleRu?.trim().orEmpty()
+
+        if (numericId <= 0L && cleanOrig.isEmpty() && cleanRu.isEmpty()) {
+            return ApiResult.Err("Отсутствует Shikimori ID и название для поиска Kodik")
+        }
+
+        val defaultBrowserUrl = if (numericId > 0L) {
+            "https://$KODIK_PRIMARY_HOST/find-player?shikimoriID=$numericId"
+        } else {
+            "https://$KODIK_PRIMARY_HOST/"
+        }
+
+        // Cascading Kodik API search (no blocked_countries filtering, types=anime-serial,anime, no strict=true):
+        // 1) Clean numeric shikimori_id
+        if (numericId > 0L) {
+            queryKodikApi("shikimori_id", cleanId)?.let { translations ->
+                return ApiResult.Ok(
+                    KodikCatalog(
+                        browserUrl = translations.firstOrNull()?.embedUrl ?: defaultBrowserUrl,
+                        translations = translations
+                    )
+                )
+            }
+        }
+
+        // 2) Original / English title (`title_orig`)
+        if (cleanOrig.isNotEmpty()) {
+            queryKodikApi("title_orig", cleanOrig)?.let { translations ->
+                return ApiResult.Ok(
+                    KodikCatalog(
+                        browserUrl = translations.firstOrNull()?.embedUrl ?: defaultBrowserUrl,
+                        translations = translations
+                    )
+                )
+            }
+        }
+
+        // 3) Cleaned Russian title without guillemets «» and colons (`title`)
+        if (cleanRu.isNotEmpty()) {
+            val cleanedRu = cleanRussianTitleForKodik(cleanRu)
+            if (cleanedRu.isNotEmpty()) {
+                queryKodikApi("title", cleanedRu)?.let { translations ->
+                    return ApiResult.Ok(
+                        KodikCatalog(
+                            browserUrl = translations.firstOrNull()?.embedUrl ?: defaultBrowserUrl,
+                            translations = translations
+                        )
+                    )
+                }
+            }
+        }
+
+        if (numericId <= 0L) {
+            return ApiResult.Err("Плеер Kodik не найден")
+        }
+
+        // 4) Fallback: direct HTML probe via Kodik `find-player` mirrors
         val candidates = listOf(
-            "https://kodikplayer.com/find-player?shikimoriID=$shikimoriId",
-            "https://kodik.biz/find-player?shikimoriID=$shikimoriId",
-            "https://kodik.cc/find-player?shikimoriID=$shikimoriId",
-            "https://kodikplayer.com/find-player?shikimori_id=$shikimoriId",
-            "https://kodik.biz/find-player?shikimori_id=$shikimoriId",
-            "https://kodik.cc/find-player?shikimori_id=$shikimoriId"
+            "https://kodikplayer.com/find-player?shikimoriID=$numericId",
+            "https://kodik.biz/find-player?shikimoriID=$numericId",
+            "https://kodik.cc/find-player?shikimoriID=$numericId",
+            "https://kodikplayer.com/find-player?shikimori_id=$numericId",
+            "https://kodik.biz/find-player?shikimori_id=$numericId",
+            "https://kodik.cc/find-player?shikimori_id=$numericId"
         )
         var fallbackCatalog: KodikCatalog? = null
         for (urlStr in candidates) {
@@ -1222,11 +1399,11 @@ object AnimeApi {
         }
         return ApiResult.Ok(
             fallbackCatalog ?: KodikCatalog(
-                browserUrl = "https://$KODIK_PRIMARY_HOST/find-player?shikimoriID=$shikimoriId",
+                browserUrl = "https://$KODIK_PRIMARY_HOST/find-player?shikimoriID=$numericId",
                 translations = listOf(
                     KodikTranslation(
                         title = "Kodik (Все озвучки)",
-                        embedUrl = "https://$KODIK_PRIMARY_HOST/find-player?shikimoriID=$shikimoriId",
+                        embedUrl = "https://$KODIK_PRIMARY_HOST/find-player?shikimoriID=$numericId",
                         isFallbackFindPlayer = true
                     )
                 )

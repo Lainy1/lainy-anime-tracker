@@ -980,7 +980,12 @@ impl AniLibertyApp {
                     self.mark_dirty_and_save(ctx);
                 }
                 if let Some(id) = new_sh_id {
-                    self.ensure_kodik_catalog(ctx, id);
+                    self.ensure_kodik_catalog(
+                        ctx,
+                        id,
+                        meta.english_title.clone(),
+                        meta.title.clone(),
+                    );
                     self.ensure_related(ctx, id);
                 }
                 if is_force {
@@ -2133,7 +2138,13 @@ impl AniLibertyApp {
         });
     }
 
-    fn ensure_kodik_catalog(&mut self, ctx: &egui::Context, sh_id: u64) {
+    fn ensure_kodik_catalog(
+        &mut self,
+        ctx: &egui::Context,
+        sh_id: u64,
+        title_orig: Option<String>,
+        title_ru: Option<String>,
+    ) {
         if self.kodik_catalogs.contains_key(&sh_id) || self.kodik_loading_id == Some(sh_id) {
             return;
         }
@@ -2142,7 +2153,11 @@ impl AniLibertyApp {
         let tx = self.kodik_tx.clone();
         let ctx_clone = ctx.clone();
         thread::spawn(move || {
-            let res = api::fetch_kodik_catalog(sh_id);
+            let res = api::fetch_kodik_catalog_with_titles(
+                &sh_id.to_string(),
+                title_orig.as_deref(),
+                title_ru.as_deref(),
+            );
             let _ = tx.send((sh_id, res));
             ctx_clone.request_repaint();
         });
@@ -5579,7 +5594,12 @@ impl AniLibertyApp {
 
         let sh_id = release.effective_shikimori_id();
         if let Some(id) = sh_id {
-            self.ensure_kodik_catalog(ctx, id);
+            self.ensure_kodik_catalog(
+                ctx,
+                id,
+                release.name.english.clone(),
+                Some(release.display_title().to_string()),
+            );
             self.ensure_related(ctx, id);
         }
         let kodik_fallback_url = sh_id.map(|id| {
