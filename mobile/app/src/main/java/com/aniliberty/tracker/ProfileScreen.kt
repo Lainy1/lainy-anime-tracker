@@ -437,7 +437,19 @@ class ProfileScreen(
         view.clipToOutline = true
     }
 
-    private fun toast(msg: String) = Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+    private fun isActivityAlive(): Boolean = !activity.isFinishing && !activity.isDestroyed
+
+    private inline fun postUiSafe(crossinline block: () -> Unit) {
+        handler.post {
+            if (!isActivityAlive()) return@post
+            block()
+        }
+    }
+
+    private fun toast(msg: String) {
+        if (!isActivityAlive()) return
+        Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+    }
 
     init {
         root = ScrollView(activity).apply {
@@ -1136,11 +1148,11 @@ class ProfileScreen(
         val s = getSession() ?: return
         pool.execute {
             when (val r = FirebaseClient.pushPremiumCosmetics(s, accentTheme, avatarFrame)) {
-                is ApiResult.Ok -> handler.post {
+                is ApiResult.Ok -> postUiSafe {
                     setSession(r.value)
                     toast("Оформление сохранено")
                 }
-                is ApiResult.Err -> handler.post { toast(r.message) }
+                is ApiResult.Err -> postUiSafe { toast(r.message) }
             }
         }
     }
@@ -1159,7 +1171,7 @@ class ProfileScreen(
         notifyEpisodesSwitch.isEnabled = false
         pool.execute {
             val res = FirebaseClient.saveTelegramNotifySettings(s, notify, next.telegramId)
-            handler.post {
+            postUiSafe {
                 notifyEpisodesSwitch.isEnabled = true
                 when (res) {
                     is ApiResult.Ok -> {
@@ -1192,7 +1204,7 @@ class ProfileScreen(
         promoNoticeText.visibility = View.VISIBLE
         pool.execute {
             val res = FirebaseClient.redeemPromoCode(s, code)
-            handler.post {
+            postUiSafe {
                 promoBusy = false
                 when (res) {
                     is ApiResult.Ok -> {
@@ -1270,7 +1282,7 @@ class ProfileScreen(
             try {
                 val tokens = AnimeApi.exchangeShikimoriOAuthCode(cid, csec, ruri, code)
                 Storage.saveShikimoriOAuth(activity, tokens)
-                handler.post {
+                postUiSafe {
                     shikiOAuthBusy = false
                     shikiCodeEdit.setText("")
                     shikiNoticeText.text = "Shikimori подключён: ${tokens.nickname}"
@@ -1280,7 +1292,7 @@ class ProfileScreen(
                     toast("Shikimori подключён (${tokens.nickname})")
                 }
             } catch (e: Exception) {
-                handler.post {
+                postUiSafe {
                     shikiOAuthBusy = false
                     shikiNoticeText.text = e.message ?: "Ошибка OAuth Shikimori"
                     shikiNoticeText.setTextColor(Color.parseColor("#F87171"))
@@ -1302,7 +1314,7 @@ class ProfileScreen(
             try {
                 val refreshed = AnimeApi.refreshShikimoriOAuthToken(tokens)
                 Storage.saveShikimoriOAuth(activity, refreshed)
-                handler.post {
+                postUiSafe {
                     shikiOAuthBusy = false
                     shikiNoticeText.text = "Токен Shikimori обновлён"
                     shikiNoticeText.setTextColor(Color.parseColor("#4ADE80"))
@@ -1310,7 +1322,7 @@ class ProfileScreen(
                     refreshShikimoriViews()
                 }
             } catch (e: Exception) {
-                handler.post {
+                postUiSafe {
                     shikiOAuthBusy = false
                     shikiNoticeText.text = e.message ?: "Ошибка обновления токена"
                     shikiNoticeText.setTextColor(Color.parseColor("#F87171"))
@@ -1337,9 +1349,21 @@ class ProfileScreen(
     }
 
     fun close() {
+        val wasVisible = isShown
         stopPolling()
-        root.visibility = View.GONE
-        onClose()
+        root.animate().cancel()
+        if (root.visibility != View.GONE) {
+            root.visibility = View.GONE
+        }
+        if (wasVisible) {
+            onClose()
+        }
+    }
+
+    fun onDestroy() {
+        stopPolling()
+        root.animate().cancel()
+        handler.removeCallbacksAndMessages(null)
     }
 
     val isShown: Boolean get() = root.visibility == View.VISIBLE
@@ -1352,10 +1376,10 @@ class ProfileScreen(
         val s = getSession()
         pool.execute {
             val b64 = ProfileStore.encodeAvatarFromUri(activity, uri)
-            handler.post {
+            postUiSafe {
                 if (b64 == null) {
                     toast("Не удалось прочитать изображение")
-                    return@post
+                    return@postUiSafe
                 }
                 val np = getProfile().copy(avatarB64 = b64)
                 onProfileChanged(np)
@@ -1363,7 +1387,7 @@ class ProfileScreen(
                 if (s != null) {
                     pool.execute {
                         val res = FirebaseClient.pushProfileFields(s, mapOf("avatar" to b64, "email" to s.email.lowercase()))
-                        handler.post {
+                        postUiSafe {
                             when (res) {
                                 is ApiResult.Ok -> { setSession(res.value); toast("Аватар сохранён") }
                                 is ApiResult.Err -> toast("Аватар сохранён локально (${res.message})")
@@ -1385,7 +1409,7 @@ class ProfileScreen(
         hideWatchingSwitch.isEnabled = false
         pool.execute {
             val res = FirebaseClient.pushHideWatchingStatus(s, hide)
-            handler.post {
+            postUiSafe {
                 hideWatchingSwitch.isEnabled = true
                 when (res) {
                     is ApiResult.Ok -> {
@@ -1408,7 +1432,7 @@ class ProfileScreen(
         if (s == null) { toast("Никнейм сохранён локально"); refreshViews(); return }
         pool.execute {
             val res = FirebaseClient.pushProfileFields(s, mapOf("nickname" to nick, "email" to s.email.lowercase()))
-            handler.post {
+            postUiSafe {
                 when (res) {
                     is ApiResult.Ok -> { setSession(res.value); toast("Никнейм сохранён") }
                     is ApiResult.Err -> toast("Сохранено локально (${res.message})")
@@ -1444,7 +1468,10 @@ class ProfileScreen(
 
     private val pollRunnable = object : Runnable {
         override fun run() {
-            if (!polling) return
+            if (!polling || !isActivityAlive()) {
+                stopPolling()
+                return
+            }
             if (System.currentTimeMillis() > pollDeadline) {
                 stopPolling()
                 payStatus.text = "Время ожидания истекло. Нажмите «Проверить оплату»."
@@ -1475,7 +1502,7 @@ class ProfileScreen(
         }
         pool.execute {
             val res = FirebaseClient.fetchProfile(s)
-            handler.post {
+            postUiSafe {
                 when (res) {
                     is ApiResult.Ok -> {
                         setSession(res.value.first)
@@ -1580,7 +1607,7 @@ class ProfileScreen(
                         days = d,
                         permanent = (d == 0)
                     )
-                    handler.post {
+                    postUiSafe {
                         when (result) {
                             is AdminGrantResult.Ok -> {
                                 status.setTextColor(Color.parseColor("#78E1A5"))
@@ -1652,7 +1679,7 @@ class ProfileScreen(
                 status.text = "Генерация промокода ($promoDays дн.)..."
                 pool.execute {
                     val res = FirebaseClient.createPromoCodeViaCloud(token, promoDays)
-                    handler.post {
+                    postUiSafe {
                         when (res) {
                             is AdminGrantResult.Ok -> {
                                 status.setTextColor(Color.parseColor("#78E1A5"))
