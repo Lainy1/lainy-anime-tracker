@@ -22,6 +22,11 @@ const ANILIBRIA_MEDIA_BASE_URL: &str = "https://anilibria.tv";
 const KODIK_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 pub const KODIK_PRIMARY_HOST: &str = "kodikplayer.com";
 pub const KODIK_MIRRORS: [&str; 3] = ["kodikplayer.com", "kodik.biz", "kodik.cc"];
+const KODIK_API_SEARCH_URL: &str = "https://kodikapi.com/search";
+const KODIK_API_TOKENS: [&str; 2] = [
+    "447d179e875efe44217f20d1ee2146be",
+    "b7cc4293ed475c4ad1fd599d114f4435",
+];
 pub const SHIKIMORI_TIMEOUT_MSG: &str = "Не удалось подключиться к Shikimori (таймаут сети / ошибка DNS на shikimori.io и резервном прокси). Проверьте интернет или включите VPN/обход блокировок";
 pub const SHIKIMORI_RATE_LIMIT_MSG: &str = "Shikimori вернул HTTP 429 Too Many Requests (превышен лимит запросов). Подождите пару секунд и повторите поиск";
 
@@ -1686,11 +1691,246 @@ pub fn default_kodik_catalog(shikimori_id: u64) -> KodikCatalog {
     }
 }
 
-pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
-    if shikimori_id == 0 {
-        return Err("Отсутствует Shikimori ID для поиска Kodik".to_string());
+/// Strips non-numeric prefixes/slugs from Shikimori IDs (e.g. "x1519-black-lagoon" -> "1519").
+pub fn normalize_kodik_shikimori_id(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect()
+}
+
+/// Cleans Russian titles for Kodik text search by removing guillemets, quotes, and colons.
+pub fn clean_russian_title_for_kodik(raw: &str) -> String {
+    let replaced: String = raw
+        .chars()
+        .map(|c| match c {
+            '«' | '»' | '"' | '\'' | '„' | '“' | '”' | ':' => ' ',
+            _ => c,
+        })
+        .collect();
+    replaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Deserialize)]
+struct KodikApiResponse {
+    #[serde(default)]
+    results: Vec<KodikApiItem>,
+}
+
+#[derive(Deserialize)]
+struct KodikApiItem {
+    #[serde(default)]
+    link: String,
+    #[serde(rename = "type", default)]
+    media_type: String,
+    #[serde(default)]
+    episodes_count: Option<u32>,
+    #[serde(default)]
+    last_episode: Option<u32>,
+    #[serde(default)]
+    translation: Option<KodikApiTranslation>,
+}
+
+#[derive(Deserialize)]
+struct KodikApiTranslation {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(rename = "type", default)]
+    tr_type: String,
+}
+
+/// Queries `kodikapi.com/search` with `types=anime-serial,anime`, without `strict=true`
+/// and without filtering out items by `blocked_countries` (licensed titles play normally).
+fn query_kodik_api(
+    agent: &ureq::Agent,
+    param_name: &str,
+    param_value: &str,
+) -> Option<Vec<KodikTranslation>> {
+    let clean_val = param_value.trim();
+    if clean_val.is_empty() {
+        return None;
+    }
+    let encoded_val = percent_encode(clean_val);
+
+    for token in KODIK_API_TOKENS {
+        let url = format!(
+            "{KODIK_API_SEARCH_URL}?token={token}&{param_name}={encoded_val}&types=anime-serial,anime"
+        );
+        let resp = match agent
+            .get(&url)
+            .set("Accept", "application/json")
+            .set("Referer", "https://shikimori.io/")
+            .call()
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(401 | 403, _)) => continue,
+            Err(_) => return None,
+        };
+
+        let mut body = String::new();
+        if resp
+            .into_reader()
+            .take(2 * 1024 * 1024)
+            .read_to_string(&mut body)
+            .is_err()
+        {
+            return None;
+        }
+
+        let Ok(parsed) = serde_json::from_str::<KodikApiResponse>(&body) else {
+            continue;
+        };
+
+        if parsed.results.is_empty() {
+            return None;
+        }
+
+        let mut translations = Vec::new();
+        let mut seen = HashSet::new();
+
+        for item in parsed.results {
+            let embed_url = normalize_kodik_url(&item.link);
+            if embed_url.is_empty() {
+                continue;
+            }
+            let tr = item.translation;
+            let tr_id = tr.as_ref().map(|t| t.id).unwrap_or(0);
+            let tr_type = tr
+                .as_ref()
+                .map(|t| t.tr_type.to_lowercase())
+                .unwrap_or_default();
+            let is_subtitles = tr_type.contains("sub");
+            let mut title = tr
+                .as_ref()
+                .map(|t| t.title.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if tr_id > 0 {
+                        format!("Озвучка #{tr_id}")
+                    } else {
+                        "Kodik".to_string()
+                    }
+                });
+            if is_subtitles && !title.to_lowercase().contains("субтит") {
+                title.push_str(" (Субтитры)");
+            }
+            let dedup_key = format!("{tr_id}:{embed_url}");
+            if !seen.insert(dedup_key) {
+                continue;
+            }
+            let is_movie = item.media_type.eq_ignore_ascii_case("anime")
+                || embed_url.to_lowercase().contains("/video/");
+            let episodes_count = if is_movie {
+                1
+            } else {
+                item.episodes_count
+                    .or(item.last_episode)
+                    .unwrap_or(0)
+            };
+            translations.push(KodikTranslation {
+                title,
+                embed_url,
+                episodes_count,
+                is_subtitles,
+                is_movie,
+                is_fallback_find_player: false,
+            });
+        }
+
+        if !translations.is_empty() {
+            return Some(translations);
+        }
+        return None;
     }
 
+    None
+}
+
+pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
+    fetch_kodik_catalog_with_titles(&shikimori_id.to_string(), None, None)
+}
+
+pub fn fetch_kodik_catalog_with_titles(
+    shikimori_id_raw: &str,
+    title_orig: Option<&str>,
+    title_ru: Option<&str>,
+) -> Result<KodikCatalog, String> {
+    let clean_id = normalize_kodik_shikimori_id(shikimori_id_raw);
+    let numeric_id = clean_id.parse::<u64>().unwrap_or(0);
+    let has_orig = title_orig.map(str::trim).is_some_and(|s| !s.is_empty());
+    let has_ru = title_ru.map(str::trim).is_some_and(|s| !s.is_empty());
+
+    if numeric_id == 0 && !has_orig && !has_ru {
+        return Err("Отсутствует Shikimori ID и название для поиска Kodik".to_string());
+    }
+
+    let api_agent = ureq::AgentBuilder::new()
+        .redirects(5)
+        .timeout_connect(Duration::from_secs(6))
+        .timeout_read(Duration::from_secs(8))
+        .user_agent(USER_AGENT)
+        .build();
+
+    let default_browser_url = if numeric_id > 0 {
+        format!("https://{KODIK_PRIMARY_HOST}/find-player?shikimoriID={numeric_id}")
+    } else {
+        format!("https://{KODIK_PRIMARY_HOST}/")
+    };
+
+    // Cascading Kodik API search (no blocked_countries filtering, types=anime-serial,anime, no strict=true):
+    // 1) Clean numeric shikimori_id
+    if numeric_id > 0 {
+        if let Some(translations) = query_kodik_api(&api_agent, "shikimori_id", &clean_id) {
+            let browser_url = translations
+                .first()
+                .map(|t| t.embed_url.clone())
+                .unwrap_or(default_browser_url);
+            return Ok(KodikCatalog {
+                browser_url,
+                translations,
+            });
+        }
+    }
+
+    // 2) Original / English title (`title_orig`)
+    if let Some(orig) = title_orig.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(translations) = query_kodik_api(&api_agent, "title_orig", orig) {
+            let browser_url = translations
+                .first()
+                .map(|t| t.embed_url.clone())
+                .unwrap_or(default_browser_url);
+            return Ok(KodikCatalog {
+                browser_url,
+                translations,
+            });
+        }
+    }
+
+    // 3) Cleaned Russian title without guillemets «» and colons (`title`)
+    if let Some(ru) = title_ru.map(str::trim).filter(|s| !s.is_empty()) {
+        let cleaned_ru = clean_russian_title_for_kodik(ru);
+        if !cleaned_ru.is_empty() {
+            if let Some(translations) = query_kodik_api(&api_agent, "title", &cleaned_ru) {
+                let browser_url = translations
+                    .first()
+                    .map(|t| t.embed_url.clone())
+                    .unwrap_or(default_browser_url);
+                return Ok(KodikCatalog {
+                    browser_url,
+                    translations,
+                });
+            }
+        }
+    }
+
+    if numeric_id == 0 {
+        return Err("Плеер Kodik не найден".to_string());
+    }
+
+    // 4) Fallback: direct HTML probe via Kodik `find-player` mirrors
     let probe_agent = ureq::AgentBuilder::new()
         .redirects(5)
         .timeout_connect(Duration::from_secs(5))
@@ -1699,12 +1939,12 @@ pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
         .build();
 
     let candidates = [
-        format!("https://kodikplayer.com/find-player?shikimoriID={shikimori_id}"),
-        format!("https://kodik.biz/find-player?shikimoriID={shikimori_id}"),
-        format!("https://kodik.cc/find-player?shikimoriID={shikimori_id}"),
-        format!("https://kodikplayer.com/find-player?shikimori_id={shikimori_id}"),
-        format!("https://kodik.biz/find-player?shikimori_id={shikimori_id}"),
-        format!("https://kodik.cc/find-player?shikimori_id={shikimori_id}"),
+        format!("https://kodikplayer.com/find-player?shikimoriID={numeric_id}"),
+        format!("https://kodik.biz/find-player?shikimoriID={numeric_id}"),
+        format!("https://kodik.cc/find-player?shikimoriID={numeric_id}"),
+        format!("https://kodikplayer.com/find-player?shikimori_id={numeric_id}"),
+        format!("https://kodik.biz/find-player?shikimori_id={numeric_id}"),
+        format!("https://kodik.cc/find-player?shikimori_id={numeric_id}"),
     ];
 
     let mut fallback_catalog: Option<KodikCatalog> = None;
@@ -1787,7 +2027,7 @@ pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
         }
     }
 
-    Ok(fallback_catalog.unwrap_or_else(|| default_kodik_catalog(shikimori_id)))
+    Ok(fallback_catalog.unwrap_or_else(|| default_kodik_catalog(numeric_id)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
