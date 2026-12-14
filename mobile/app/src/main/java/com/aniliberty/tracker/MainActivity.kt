@@ -10,6 +10,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -224,8 +225,8 @@ class MainActivity : Activity() {
         private const val REQ_EXPORT_JSON = 1003
         private const val REQ_IMPORT_JSON = 1004
         private const val REQ_PICK_AVATAR = 1005
-        private const val APP_VERSION = "v2.0.0"
-        private const val APP_VERSION_NUM = "2.0.0"
+        private val APP_VERSION_NUM: String get() = BuildConfig.VERSION_NAME
+        private val APP_VERSION: String get() = "v${BuildConfig.VERSION_NAME}"
         private const val GITHUB_OWNER = "Lainy1"
         private const val GITHUB_REPO = "lainy-anime-tracker"
         private const val PLAYER_VAST_TAG_URL = "https://lainy1.github.io/lainy-anime-tracker/vast.xml"
@@ -2100,14 +2101,21 @@ class MainActivity : Activity() {
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(8))
-            background = roundedBg(Color.parseColor("#10131E"), 10, Color.parseColor("#00E5FF"))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setPadding(dp(20), dp(12), dp(20), dp(8))
         }
         layout.addView(TextView(this).apply {
             text = "Вставьте ссылку на Shikimori, ID (например 51716) или уточните название:"
             textSize = 12.5f
             setTextColor(Color.parseColor("#C8D4E8"))
             setPadding(0, 0, 0, dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         })
         val inputEdit = EditText(this).apply {
             setText(initialVal)
@@ -2115,12 +2123,16 @@ class MainActivity : Activity() {
             hint = "https://shikimori.io/animes/51716-... или 51716"
             setTextColor(Color.parseColor("#F0F4FA"))
             setHintTextColor(Color.parseColor("#78808E"))
-            background = roundedBg(Color.parseColor("#11141B"), 6, Color.parseColor("#384154"))
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundedBg(Color.parseColor("#11141B"), 8, Color.parseColor("#384154"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         layout.addView(inputEdit)
 
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("↻ Обновить данные / Привязать Shikimori")
             .setView(layout)
             .setPositiveButton("Привязать и обновить") { _, _ ->
@@ -2130,7 +2142,9 @@ class MainActivity : Activity() {
                 runForcedMetadataRefresh(active, null)
             }
             .setNegativeButton("Отмена", null)
-            .show()
+            .create()
+        styleAlertDialog(dialog)
+        dialog.show()
     }
 
     private fun runForcedMetadataRefresh(active: AnimeRelease, overrideInput: String?) {
@@ -4751,27 +4765,42 @@ class MainActivity : Activity() {
     private fun showShikimoriImportDialog() {
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(14), dp(18), dp(10))
-            background = roundedBg(Color.parseColor("#10131E"), 10, Color.parseColor("#00E5FF"))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setPadding(dp(20), dp(14), dp(20), dp(10))
         }
         layout.addView(TextView(this).apply {
             text = "Введите никнейм (или ссылку на профиль) пользователя Shikimori:"
             textSize = 13f
             setTextColor(Color.parseColor("#C8D4E8"))
             setPadding(0, 0, 0, dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         })
         val nickEdit = EditText(this).apply {
             hint = "Например: Lainy"
             isSingleLine = true
             setTextColor(Color.parseColor("#F0F4FA"))
             setHintTextColor(Color.parseColor("#78808E"))
-            background = roundedBg(Color.parseColor("#11141B"), 6, Color.parseColor("#384154"))
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundedBg(Color.parseColor("#11141B"), 8, Color.parseColor("#384154"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         val statusTv = TextView(this).apply {
             textSize = 12.5f
             setPadding(0, dp(8), 0, 0)
             visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         layout.addView(nickEdit)
         layout.addView(statusTv)
@@ -4782,6 +4811,7 @@ class MainActivity : Activity() {
             .setPositiveButton("Загрузить список", null)
             .setNegativeButton("Отмена", null)
             .create()
+        styleAlertDialog(dialog)
 
         dialog.setOnShowListener {
             val btn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
@@ -5596,11 +5626,19 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun styleAlertDialog(dialog: AlertDialog) {
+        val cardBg = roundedBg(Color.parseColor("#10131E"), 14, Color.parseColor("#00E5FF"))
+        dialog.window?.setBackgroundDrawable(InsetDrawable(cardBg, dp(16), dp(16), dp(16), dp(16)))
+    }
+
     private fun showAuthDialog() {
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(14), dp(18), dp(10))
-            background = roundedBg(Color.parseColor("#10131E"), 10, Color.parseColor("#00E5FF"))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setPadding(dp(20), dp(14), dp(20), dp(10))
         }
 
         val currentSess = session
@@ -5610,15 +5648,23 @@ class MainActivity : Activity() {
                 textSize = 15f
                 setTextColor(Color.parseColor("#F0F4FA"))
                 setPadding(0, 0, 0, dp(12))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
             })
 
             val deleteBtn = TextView(this).apply {
                 text = "Удалить аккаунт"
                 textSize = 13.5f
                 setTextColor(Color.parseColor("#F08282"))
-                background = roundedBg(Color.parseColor("#381E22"), 6, Color.parseColor("#5C2D34"))
+                background = roundedBg(Color.parseColor("#381E22"), 8, Color.parseColor("#5C2D34"))
                 gravity = Gravity.CENTER
-                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
             }
             layout.addView(deleteBtn)
 
@@ -5633,6 +5679,7 @@ class MainActivity : Activity() {
                 }
                 .setNeutralButton("Закрыть", null)
                 .create()
+            styleAlertDialog(dialog)
 
             deleteBtn.setOnClickListener {
                 dialog.dismiss()
@@ -5645,28 +5692,38 @@ class MainActivity : Activity() {
 
         val emailEdit = EditText(this).apply {
             hint = "Email"
+            isSingleLine = true
             inputType = InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
             setTextColor(Color.parseColor("#F0F4FA"))
             setHintTextColor(Color.parseColor("#78808E"))
-            background = roundedBg(Color.parseColor("#11141B"), 6, Color.parseColor("#384154"))
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-        }
-        val passEdit = EditText(this).apply {
-            hint = "Пароль"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setTextColor(Color.parseColor("#F0F4FA"))
-            setHintTextColor(Color.parseColor("#78808E"))
-            background = roundedBg(Color.parseColor("#11141B"), 6, Color.parseColor("#384154"))
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundedBg(Color.parseColor("#11141B"), 8, Color.parseColor("#384154"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
+            )
+        }
+        val passEdit = EditText(this).apply {
+            hint = "Пароль"
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setTextColor(Color.parseColor("#F0F4FA"))
+            setHintTextColor(Color.parseColor("#78808E"))
+            background = roundedBg(Color.parseColor("#11141B"), 8, Color.parseColor("#384154"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
         }
         val noticeText = TextView(this).apply {
             textSize = 12.5f
             setPadding(0, dp(8), 0, 0)
             visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         val retryBtn = makeUnifiedActionButton("Повторить", UnifiedButtonStyle.SECONDARY) {}
         retryBtn.visibility = View.GONE
@@ -5675,6 +5732,10 @@ class MainActivity : Activity() {
             textSize = 13f
             setTextColor(Color.parseColor("#7FA8F0"))
             setPadding(0, dp(10), 0, dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
 
         layout.addView(emailEdit)
@@ -5696,6 +5757,7 @@ class MainActivity : Activity() {
             .setNeutralButton("Регистрация", null)
             .setNegativeButton("Отмена", null)
             .create()
+        styleAlertDialog(dialog)
 
         dialog.setOnShowListener {
             val btnLogin = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
@@ -5959,10 +6021,11 @@ class MainActivity : Activity() {
         }
         card.addView(spinner)
         card.addView(statusLabel)
+        val maxCheckCardWidth = minOf(resources.displayMetrics.widthPixels - dp(40), dp(420))
         backdrop.addView(
             card,
             FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
+                maxCheckCardWidth,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER
             )

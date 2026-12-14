@@ -30,8 +30,8 @@ use models::{
     RelatedAnime, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const APP_VERSION: &str = "v2.0.2";
-const APP_VERSION_NUM: &str = "2.0.2";
+const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const APP_VERSION_NUM: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_OWNER: &str = "Lainy1";
 const GITHUB_REPO: &str = "lainy-anime-tracker";
 const TELEGRAM_BOT_USERNAME: &str = "lainy_pay_bot";
@@ -6483,7 +6483,7 @@ impl AniLibertyApp {
 
         let screen = ctx.screen_rect();
         let backdrop_alpha = if is_login_gate { 255 } else { 235 };
-        egui::Area::new(egui::Id::new("modal_2fa_overlay"))
+        egui::Area::new(egui::Id::new("modal_2fa_backdrop"))
             .fixed_pos(screen.min)
             .order(egui::Order::Foreground)
             .interactable(true)
@@ -6494,25 +6494,31 @@ impl AniLibertyApp {
                         alpha,
                     ))
                     .show(ui, |ui| {
-                        ui.set_min_size(screen.size());
-                        ui.with_layout(
-                            egui::Layout::centered_and_justified(egui::Direction::TopDown),
-                            |ui| {
-                                ui.add_space(dy.max(0.0));
-                                let card_w = (screen.width() - 48.0).clamp(320.0, 420.0);
-                                egui::Frame::none()
-                                    .fill(scale_alpha(Color32::from_rgb(22, 24, 34), alpha)) // #161822
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        scale_alpha(Color32::from_rgb(42, 45, 61), alpha), // #2A2D3D
-                                    ))
-                                    .rounding(Rounding::same(20.0))
-                                    .inner_margin(egui::Margin::same(24.0))
-                                    .show(ui, |ui| {
-                                        ui.set_width(card_w);
-                                        ui.set_opacity(alpha);
+                        ui.allocate_space(screen.size());
+                    });
+            });
 
-                                        ui.vertical(|ui| {
+        let card_w = (screen.width() - 48.0).clamp(320.0, 420.0);
+        egui::Area::new(egui::Id::new("modal_2fa_card"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, dy.max(0.0)))
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                egui::Frame::none()
+                    .fill(scale_alpha(Color32::from_rgb(22, 24, 34), alpha)) // #161822
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        scale_alpha(Color32::from_rgb(42, 45, 61), alpha), // #2A2D3D
+                    ))
+                    .rounding(Rounding::same(20.0))
+                    .inner_margin(egui::Margin::same(24.0))
+                    .show(ui, |ui| {
+                        ui.set_width(card_w);
+                        ui.set_max_width(420.0);
+                        ui.set_opacity(alpha);
+
+                        ui.vertical(|ui| {
                                             ui.label(
                                                 RichText::new("🔐 Подтверждение входа (2FA)")
                                                     .size(18.0)
@@ -6655,10 +6661,7 @@ impl AniLibertyApp {
                                                         .color(color),
                                                 );
                                             }
-                                        });
-                                    });
-                            },
-                        );
+                        });
                     });
             });
 
@@ -9775,15 +9778,24 @@ impl eframe::App for AniLibertyApp {
                         .fill(Color32::from_rgb(13, 14, 20)) // #0D0E14
                         .inner_margin(egui::Margin::same(18.0)),
                 )
-                .show(ctx, |ui| {
-                    if self.two_fa_checking_device {
-                        ui.centered_and_justified(|ui| {
-                            egui::Frame::none()
-                                .fill(Color32::from_rgb(22, 24, 34)) // #161822
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(42, 45, 61))) // #2A2D3D
-                                .rounding(Rounding::same(20.0))
-                                .inner_margin(egui::Margin::same(24.0))
-                                .show(ui, |ui| {
+                .show(ctx, |_ui| {});
+            if self.two_fa_checking_device {
+                let card_w = (ctx.screen_rect().width() - 48.0).clamp(280.0, 420.0);
+                egui::Area::new(egui::Id::new("modal_2fa_checking_card"))
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .order(egui::Order::Foreground)
+                    .interactable(true)
+                    .show(ctx, |ui| {
+                        ui.set_max_width(420.0);
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(22, 24, 34)) // #161822
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 45, 61))) // #2A2D3D
+                            .rounding(Rounding::same(20.0))
+                            .inner_margin(egui::Margin::same(24.0))
+                            .show(ui, |ui| {
+                                ui.set_width(card_w);
+                                ui.set_max_width(420.0);
+                                ui.vertical_centered(|ui| {
                                     ui.horizontal(|ui| {
                                         ui.spinner();
                                         ui.add_space(8.0);
@@ -9794,10 +9806,9 @@ impl eframe::App for AniLibertyApp {
                                         );
                                     });
                                 });
-                        });
-                    }
-                });
-            if !self.two_fa_checking_device {
+                            });
+                    });
+            } else {
                 self.render_2fa_modal(ctx);
             }
             self.sync_player_webview(ctx, frame, None);

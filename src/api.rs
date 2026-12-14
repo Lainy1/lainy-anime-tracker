@@ -14,7 +14,7 @@ use crate::models::{
     STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
-const USER_AGENT: &str = "LainyAnimeTracker/2.0.2";
+const USER_AGENT: &str = concat!("LainyAnimeTracker/", env!("CARGO_PKG_VERSION"));
 const SHIKIMORI_TIMEOUT_SECS: u64 = 12;
 const SEARCH_PROXY_URL: &str = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp";
 const ANILIBRIA_V3_BASE_URL: &str = "https://api.anilibria.tv";
