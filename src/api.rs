@@ -15,6 +15,8 @@ use crate::models::{
 };
 
 const USER_AGENT: &str = concat!("LainyAnimeTracker/", env!("CARGO_PKG_VERSION"));
+pub const SHIKIMORI_USER_AGENT: &str = "LainyAnimeTracker";
+pub const SHIKIMORI_OAUTH_REDIRECT_URI: &str = "urn:ietf:wg:oauth:2.0:oob";
 const SHIKIMORI_TIMEOUT_SECS: u64 = 12;
 const SEARCH_PROXY_URL: &str = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp";
 const ANILIBRIA_V3_BASE_URL: &str = "https://api.anilibria.tv";
@@ -126,7 +128,7 @@ fn shikimori_agent() -> ureq::Agent {
         .redirects(5)
         .timeout_connect(Duration::from_secs(SHIKIMORI_TIMEOUT_SECS))
         .timeout_read(Duration::from_secs(SHIKIMORI_TIMEOUT_SECS))
-        .user_agent(USER_AGENT)
+        .user_agent(SHIKIMORI_USER_AGENT)
         .build()
 }
 
@@ -165,7 +167,7 @@ fn get_json_text(url: &str) -> Result<String, String> {
 fn get_shikimori_json_once(url: &str) -> Result<String, String> {
     match shikimori_agent()
         .get(url)
-        .set("User-Agent", USER_AGENT)
+        .set("User-Agent", SHIKIMORI_USER_AGENT)
         .set("Accept", "application/json")
         .call()
     {
@@ -3358,13 +3360,9 @@ pub fn fetch_shikimori_calendar() -> Result<Vec<CalendarAnimeItem>, String> {
 
 // ===================== v2.0.0: Shikimori OAuth2 & user_rates sync =====================
 
-pub fn build_shikimori_oauth_authorize_url(client_id: &str, redirect_uri: &str) -> String {
+pub fn build_shikimori_oauth_authorize_url(client_id: &str, _redirect_uri: &str) -> String {
     let cid = percent_encode(client_id.trim());
-    let ruri = percent_encode(if redirect_uri.trim().is_empty() {
-        "urn:ietf:wg:oauth:2.0:oob"
-    } else {
-        redirect_uri.trim()
-    });
+    let ruri = percent_encode(SHIKIMORI_OAUTH_REDIRECT_URI);
     format!(
         "{SHIKIMORI_BASE_URL}/oauth/authorize?client_id={cid}&redirect_uri={ruri}&response_type=code&scope=user_rates"
     )
@@ -3403,7 +3401,7 @@ fn parse_shikimori_token_response(
     body: &str,
     client_id: &str,
     client_secret: &str,
-    redirect_uri: &str,
+    _redirect_uri: &str,
     prev_user_id: u64,
     prev_nickname: &str,
 ) -> Result<crate::storage::ShikimoriOAuthTokens, String> {
@@ -3431,11 +3429,7 @@ fn parse_shikimori_token_response(
     Ok(crate::storage::ShikimoriOAuthTokens {
         client_id: client_id.trim().to_string(),
         client_secret: client_secret.trim().to_string(),
-        redirect_uri: if redirect_uri.trim().is_empty() {
-            "urn:ietf:wg:oauth:2.0:oob".to_string()
-        } else {
-            redirect_uri.trim().to_string()
-        },
+        redirect_uri: SHIKIMORI_OAUTH_REDIRECT_URI.to_string(),
         shikimori_access_token: access_token,
         shikimori_refresh_token: refresh_token,
         expires_at_unix: now + expires_in,
@@ -3449,7 +3443,7 @@ pub fn fetch_shikimori_whoami(access_token: &str) -> Result<(u64, String), Strin
     let (status, body) = read_ureq_text_status(
         shikimori_agent()
             .get(&url)
-            .set("User-Agent", USER_AGENT)
+            .set("User-Agent", SHIKIMORI_USER_AGENT)
             .set("Accept", "application/json")
             .set("Authorization", &format!("Bearer {}", access_token.trim()))
             .call(),
@@ -3476,17 +3470,13 @@ pub fn fetch_shikimori_whoami(access_token: &str) -> Result<(u64, String), Strin
 pub fn exchange_shikimori_oauth_code(
     client_id: &str,
     client_secret: &str,
-    redirect_uri: &str,
+    _redirect_uri: &str,
     code: &str,
 ) -> Result<crate::storage::ShikimoriOAuthTokens, String> {
     let cid = client_id.trim();
     let csec = client_secret.trim();
     let code_clean = code.trim();
-    let ruri = if redirect_uri.trim().is_empty() {
-        "urn:ietf:wg:oauth:2.0:oob"
-    } else {
-        redirect_uri.trim()
-    };
+    let ruri = SHIKIMORI_OAUTH_REDIRECT_URI;
     if cid.is_empty() || csec.is_empty() {
         return Err("Укажите Client ID и Client Secret приложения Shikimori.".to_string());
     }
@@ -3497,7 +3487,7 @@ pub fn exchange_shikimori_oauth_code(
     let (status, body) = read_ureq_text_status(
         shikimori_agent()
             .post(&url)
-            .set("User-Agent", USER_AGENT)
+            .set("User-Agent", SHIKIMORI_USER_AGENT)
             .set("Accept", "application/json")
             .send_form(&[
                 ("grant_type", "authorization_code"),
@@ -3520,23 +3510,23 @@ pub fn exchange_shikimori_oauth_code(
 pub fn refresh_shikimori_oauth_token(
     tokens: &crate::storage::ShikimoriOAuthTokens,
 ) -> Result<crate::storage::ShikimoriOAuthTokens, String> {
-    if tokens.client_id.trim().is_empty()
-        || tokens.client_secret.trim().is_empty()
-        || tokens.shikimori_refresh_token.trim().is_empty()
-    {
+    let cid = tokens.client_id.trim();
+    let csec = tokens.client_secret.trim();
+    let rtok = tokens.shikimori_refresh_token.trim();
+    if cid.is_empty() || csec.is_empty() || rtok.is_empty() {
         return Err("Недостаточно данных для обновления токена Shikimori.".to_string());
     }
     let url = format!("{SHIKIMORI_BASE_URL}/oauth/token");
     let (status, body) = read_ureq_text_status(
         shikimori_agent()
             .post(&url)
-            .set("User-Agent", USER_AGENT)
+            .set("User-Agent", SHIKIMORI_USER_AGENT)
             .set("Accept", "application/json")
             .send_form(&[
                 ("grant_type", "refresh_token"),
-                ("client_id", tokens.client_id.trim()),
-                ("client_secret", tokens.client_secret.trim()),
-                ("refresh_token", tokens.shikimori_refresh_token.trim()),
+                ("client_id", cid),
+                ("client_secret", csec),
+                ("refresh_token", rtok),
             ]),
     )?;
     if status >= 400 {
@@ -3544,9 +3534,9 @@ pub fn refresh_shikimori_oauth_token(
     }
     let mut refreshed = parse_shikimori_token_response(
         &body,
-        &tokens.client_id,
-        &tokens.client_secret,
-        tokens.effective_redirect_uri(),
+        cid,
+        csec,
+        SHIKIMORI_OAUTH_REDIRECT_URI,
         tokens.user_id,
         &tokens.nickname,
     )?;
@@ -3599,7 +3589,7 @@ pub fn sync_shikimori_user_rate(
         read_ureq_text_status(
             shikimori_agent()
                 .post(&url)
-                .set("User-Agent", USER_AGENT)
+                .set("User-Agent", SHIKIMORI_USER_AGENT)
                 .set("Accept", "application/json")
                 .set("Content-Type", "application/json")
                 .set("Authorization", &format!("Bearer {}", access_token.trim()))
