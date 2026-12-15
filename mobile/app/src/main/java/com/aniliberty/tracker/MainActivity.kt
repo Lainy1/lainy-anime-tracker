@@ -406,7 +406,7 @@ class MainActivity : Activity() {
             detailContainer.setPadding(dp(14), dp(12), dp(14), dp(24))
             playerContainer.layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                defaultPlayerHeightPx.coerceAtLeast(dp(250))
+                defaultPlayerHeightPx.coerceAtLeast(dp(180))
             ).apply { topMargin = dp(8) }
             rootContainer.requestApplyInsets()
             detailWebView.evaluateJavascript("window.__lainySetPipMode && window.__lainySetPipMode(false);", null)
@@ -1459,14 +1459,32 @@ class MainActivity : Activity() {
         container.addView(playerHeaderRow)
 
         val playerWidthPx = (resources.displayMetrics.widthPixels - dp(28)).coerceAtLeast(dp(240))
-        val playerHeightPx = (playerWidthPx * 9 / 16 + dp(42)).coerceAtLeast(dp(250))
+        val playerHeightPx = (playerWidthPx * 9 / 16 + dp(42)).coerceAtLeast(dp(180))
         defaultPlayerHeightPx = playerHeightPx
         playerContainer = FrameLayout(this).apply {
+            setPadding(0, 0, 0, 0)
             background = roundedBg(Color.parseColor("#080A0F"), 8, Color.parseColor("#2A3244"))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 playerHeightPx
             ).apply { topMargin = dp(8) }
+        }
+        playerContainer.addOnLayoutChangeListener { v, left, _, right, _, _, _, _, _ ->
+            if (isInPipMode) return@addOnLayoutChangeListener
+            val actualW = right - left
+            if (actualW > 0) {
+                val targetH = (actualW * 9 / 16 + dp(42)).coerceAtLeast(dp(180))
+                if (v.layoutParams.height != targetH) {
+                    defaultPlayerHeightPx = targetH
+                    v.post {
+                        if (!isInPipMode && v.layoutParams.height != targetH) {
+                            val lp = v.layoutParams as? LinearLayout.LayoutParams ?: return@post
+                            lp.height = targetH
+                            v.layoutParams = lp
+                        }
+                    }
+                }
+            }
         }
 
         detailWebView = createPlayerWebView()
@@ -1707,16 +1725,50 @@ class MainActivity : Activity() {
         attemptLoad(YANDEX_REWARDED_AD_UNIT_ID, isRetry = false)
     }
 
+    private fun injectPlayerFitViewportAndCss(view: WebView?) {
+        view ?: return
+        val js = """
+            (function() {
+              var meta = document.querySelector('meta[name="viewport"]');
+              if (!meta) {
+                meta = document.createElement('meta');
+                meta.name = 'viewport';
+                if (document.head) document.head.appendChild(meta);
+              }
+              if (meta) {
+                meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no';
+              }
+              var isShell = !!(document.getElementById('topBar') && document.getElementById('stage'));
+              var style = document.getElementById('lainy-fit-style');
+              if (!style && document.head) {
+                style = document.createElement('style');
+                style.id = 'lainy-fit-style';
+                style.textContent = isShell
+                  ? 'html, body, .shell { margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; max-width: 100% !important; overflow: hidden !important; background: #080A0F !important; } #stage { position: relative !important; flex: 1 1 auto !important; min-width: 0 !important; min-height: 0 !important; width: 100% !important; overflow: hidden !important; } #kodikFrame, #hlsVideo { position: absolute !important; inset: 0 !important; width: 100% !important; height: 100% !important; max-width: 100% !important; max-height: 100% !important; border: 0 !important; }'
+                  : 'html, body { margin: 0 !important; padding: 0 !important; width: 100vw !important; height: 100vh !important; overflow: hidden !important; background: #000 !important; } iframe, video, #player, .player { position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; max-width: 100% !important; max-height: 100% !important; border: 0 !important; }';
+                document.head.appendChild(style);
+              }
+            })();
+        """.trimIndent()
+        view.evaluateJavascript(js, null)
+    }
+
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility", "AddJavascriptInterface")
     private fun createPlayerWebView(): WebView {
         return WebView(this).apply {
             setBackgroundColor(Color.parseColor("#080A0F"))
+            setPadding(0, 0, 0, 0)
+            setInitialScale(0)
+            isHorizontalScrollBarEnabled = false
+            isVerticalScrollBarEnabled = false
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 mediaPlaybackRequiresUserGesture = false
-                loadWithOverviewMode = true
                 useWideViewPort = true
+                loadWithOverviewMode = true
+                builtInZoomControls = false
+                displayZoomControls = false
                 allowContentAccess = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             }
@@ -1734,12 +1786,23 @@ class MainActivity : Activity() {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    if (url != null && url != "about:blank" && currentDetail != null) {
-                        pushSourcesToWebView()
+                    if (url != null && url != "about:blank") {
+                        injectPlayerFitViewportAndCss(view)
+                        if (currentDetail != null) {
+                            pushSourcesToWebView()
+                        }
                     }
                 }
             }
             webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    super.onProgressChanged(view, newProgress)
+                    val curUrl = view?.url
+                    if (newProgress >= 80 && curUrl != null && curUrl != "about:blank") {
+                        injectPlayerFitViewportAndCss(view)
+                    }
+                }
+
                 override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                     if (view == null) return
                     customVideoView?.let { rootContainer.removeView(it) }
@@ -2642,7 +2705,7 @@ class MainActivity : Activity() {
     background: #080A0F; color: #EEF3FF; overflow: hidden;
     font-family: sans-serif;
   }
-  .shell { display: flex; flex-direction: column; width: 100%; height: 100%; background: #080A0F; }
+  .shell { display: flex; flex-direction: column; width: 100%; height: 100%; background: #080A0F; overflow: hidden; }
   #topBar {
     height: 42px; flex: 0 0 42px; display: flex; align-items: center; gap: 5px;
     padding: 0 6px; background: #0E131F; border-bottom: 1px solid #1E2A44; overflow-x: auto;
@@ -2663,11 +2726,17 @@ class MainActivity : Activity() {
   }
   .nav-btn:disabled { opacity: 0.42; }
   #stage {
-    position: relative; flex: 1 1 auto; min-height: 0; width: 100%;
+    position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; width: 100%;
     background: #05070C; display: flex; align-items: center; justify-content: center; overflow: hidden;
   }
-  #hlsVideo { width: 100%; height: 100%; background: #000; object-fit: contain; outline: none; display: none; }
-  #kodikFrame { width: 100%; height: 100%; border: 0; display: none; background: #05070C; }
+  #hlsVideo {
+    position: absolute; inset: 0; width: 100%; height: 100%; max-width: 100%; max-height: 100%;
+    background: #000; object-fit: contain; outline: none; display: none;
+  }
+  #kodikFrame {
+    position: absolute; inset: 0; width: 100%; height: 100%; max-width: 100%; max-height: 100%;
+    border: 0; display: none; background: #05070C;
+  }
   #statusOverlay {
     position: absolute; inset: 0; z-index: 15; display: none;
     align-items: center; justify-content: center; flex-direction: column; gap: 10px;

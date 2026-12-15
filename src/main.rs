@@ -10107,6 +10107,30 @@ fn attach_kodik_referer_interceptor(wv: &wry::WebView) {
 const SUBFRAME_FULLSCREEN_INIT_JS: &str = r#"(function() {
   if (window.__lainyFsInit || window.top === window) return;
   window.__lainyFsInit = true;
+  function applySubframeFit() {
+    try {
+      var head = document.head || document.documentElement;
+      if (!head) return;
+      var meta = document.querySelector('meta[name="viewport"]');
+      if (!meta) {
+        meta = document.createElement('meta');
+        meta.name = 'viewport';
+        head.appendChild(meta);
+      }
+      meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no';
+      if (!document.getElementById('lainy-fit-style')) {
+        var style = document.createElement('style');
+        style.id = 'lainy-fit-style';
+        style.textContent = 'html, body { margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; max-width: 100% !important; overflow-x: hidden !important; box-sizing: border-box !important; } iframe, video, #player, .player { max-width: 100% !important; max-height: 100% !important; border: 0 !important; box-sizing: border-box !important; }';
+        head.appendChild(style);
+      }
+    } catch (_) {}
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', applySubframeFit, { once: true });
+  } else {
+    applySubframeFit();
+  }
   function notifyFs() {
     var isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
     try {
@@ -10668,6 +10692,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
 <html lang="ru">
 <head>
 <meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
 <meta name="referrer" content="origin" />
 <style>
   * {{ box-sizing: border-box; }}
@@ -10677,7 +10702,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
   }}
   .player-shell {{
-    display: flex; flex-direction: column; width: 100%; height: 100%; background: #080a0f;
+    display: flex; flex-direction: column; width: 100%; height: 100%; background: #080a0f; overflow: hidden;
   }}
   #topBar {{
     height: 42px; flex: 0 0 42px; display: flex; align-items: center; gap: 6px;
@@ -10721,15 +10746,17 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     opacity: 0.42; cursor: default;
   }}
   #stage {{
-    position: relative; flex: 1 1 auto; min-height: 0; width: 100%;
+    position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; width: 100%;
     background: #05070c; display: flex; align-items: center; justify-content: center;
     overflow: hidden;
   }}
   #hlsVideo {{
-    width: 100%; height: 100%; background: #000; object-fit: contain; outline: none; display: none;
+    position: absolute; inset: 0; width: 100%; height: 100%; max-width: 100%; max-height: 100%;
+    background: #000; object-fit: contain; outline: none; display: none;
   }}
   #kodikFrame {{
-    width: 100%; height: 100%; border: 0; display: none; background: #05070c;
+    position: absolute; inset: 0; width: 100%; height: 100%; max-width: 100%; max-height: 100%;
+    border: 0; display: none; background: #05070c;
   }}
   #statusOverlay {{
     position: absolute; inset: 0; z-index: 15; display: none;
