@@ -3,7 +3,7 @@ name: Dev Test Builds (APK & EXE)
 on:
   push:
     branches:
-      - dev
+      - main
 
 jobs:
   build-android-apk:
