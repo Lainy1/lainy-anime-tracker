@@ -1,4 +1,4 @@
-﻿use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const BASE_URL: &str = "https://aniliberty.top";
 pub const SHIKIMORI_BASE_URL: &str = "https://shikimori.io";
@@ -129,10 +129,55 @@ pub struct AnimeRelease {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct EpisodeTimeRange {
-    #[serde(default)]
+    #[serde(default, alias = "from")]
     pub start: Option<f64>,
-    #[serde(default)]
+    #[serde(default, alias = "end", alias = "to")]
     pub stop: Option<f64>,
+}
+
+impl EpisodeTimeRange {
+    pub fn as_valid_pair(&self) -> Option<(f64, f64)> {
+        let s = self.start?;
+        let e = self.stop?;
+        if s.is_finite() && e.is_finite() && s >= 0.0 && e > s + 2.0 {
+            Some((s, e))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum EpisodeSkipEntry {
+    Pair(Vec<f64>),
+    Range(EpisodeTimeRange),
+}
+
+impl EpisodeSkipEntry {
+    pub fn as_valid_pair(&self) -> Option<(f64, f64)> {
+        match self {
+            EpisodeSkipEntry::Pair(v) => {
+                if v.len() >= 2 {
+                    let s = v[0];
+                    let e = v[1];
+                    if s.is_finite() && e.is_finite() && s >= 0.0 && e > s + 2.0 {
+                        return Some((s, e));
+                    }
+                }
+                None
+            }
+            EpisodeSkipEntry::Range(r) => r.as_valid_pair(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct EpisodeSkips {
+    #[serde(default)]
+    pub opening: Option<EpisodeSkipEntry>,
+    #[serde(default)]
+    pub ending: Option<EpisodeSkipEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -151,6 +196,34 @@ pub struct AnimeEpisode {
     pub opening: Option<EpisodeTimeRange>,
     #[serde(default)]
     pub ending: Option<EpisodeTimeRange>,
+    #[serde(default)]
+    pub skips: Option<EpisodeSkips>,
+}
+
+impl AnimeEpisode {
+    pub fn effective_opening(&self) -> Option<(f64, f64)> {
+        self.opening
+            .as_ref()
+            .and_then(|r| r.as_valid_pair())
+            .or_else(|| {
+                self.skips
+                    .as_ref()
+                    .and_then(|sk| sk.opening.as_ref())
+                    .and_then(|e| e.as_valid_pair())
+            })
+    }
+
+    pub fn effective_ending(&self) -> Option<(f64, f64)> {
+        self.ending
+            .as_ref()
+            .and_then(|r| r.as_valid_pair())
+            .or_else(|| {
+                self.skips
+                    .as_ref()
+                    .and_then(|sk| sk.ending.as_ref())
+                    .and_then(|e| e.as_valid_pair())
+            })
+    }
 }
 
 impl AnimeRelease {

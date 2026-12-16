@@ -812,39 +812,97 @@ object FirebaseClient {
         }
     }
 
-    fun deletePromoCodeViaCloud(session2FAToken: String, code: String): AdminGrantResult {
+    fun deletePromoCodeViaCloud(
+        session: AuthSession,
+        code: String,
+        session2FAToken: String? = null
+    ): ApiResult<Pair<AuthSession, String>> {
         val clean = code.trim().uppercase()
-        if (clean.isEmpty()) return AdminGrantResult.Err("Введите промокод для удаления.")
+        if (clean.isEmpty()) return ApiResult.Err("Введите промокод для удаления.")
+        if (session.refreshToken.isBlank()) {
+            return ApiResult.Err("Сессия Firebase устарела. Перезайдите в аккаунт.")
+        }
+
+        // Refresh user's Firebase Auth idToken from current app session (no Telegram WebApp initData required)
+        var active = when (val r = refreshSession(session)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+
         val url = "$CLOUD_BACKEND_URL?route=api/promo/delete"
         val payload = JSONObject().apply {
-            put("session_2fa_token", session2FAToken)
             put("code", clean)
+            put("id_token", active.idToken)
+            put("uid", active.userId)
+            put("email", active.email.trim().lowercase())
+            put("client", "android")
+            put("platform", "android")
+            if (!session2FAToken.isNullOrBlank()) {
+                put("session_2fa_token", session2FAToken)
+            }
         }.toString()
-        val resp = when (
-            val r = executeHttp(
-                url,
-                "POST",
-                mapOf(
-                    "Content-Type" to "application/json",
-                    "X-2FA-Token" to session2FAToken
-                ),
-                payload
-            )
-        ) {
+
+        val headers = LinkedHashMap<String, String>().apply {
+            put("Content-Type", "application/json")
+            put("X-Firebase-Token", active.idToken)
+            put("X-User-Id", active.userId)
+            put("X-Client-Platform", "android")
+            put("X-App-Client", "android")
+            if (!session2FAToken.isNullOrBlank()) {
+                put("X-2FA-Token", session2FAToken)
+            }
+        }
+
+        val cloudResp = executeHttp(url, "POST", headers, payload)
+        if (cloudResp is ApiResult.Ok) {
+            val (status, body) = cloudResp.value
+            if (status < 400) {
+                try {
+                    val obj = JSONObject(body)
+                    if (obj.optBoolean("ok", false)) {
+                        val msg = obj.optString("message", "").trim().ifEmpty { "Промокод $clean удалён." }
+                        return ApiResult.Ok(active to msg)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            val lowerBody = body.lowercase()
+            val needsFirestoreFallback = status == 401 || status == 403 || status == 404 ||
+                lowerBody.contains("telegram") ||
+                lowerBody.contains("initdata") ||
+                lowerBody.contains("init_data") ||
+                lowerBody.contains("mini app") ||
+                lowerBody.contains("2fa")
+            if (!needsFirestoreFallback) {
+                return ApiResult.Err(extractCloudError(body, status))
+            }
+        }
+
+        // Direct Firestore REST fallback authenticated by Firebase user session (validated by firestore.rules)
+        val encodedCode = URLEncoder.encode(clean, "UTF-8")
+        val docUrl = "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents/promo_codes/$encodedCode"
+
+        val getRes = when (val r = authed(active, docUrl, "GET", null)) {
             is ApiResult.Ok -> r.value
-            is ApiResult.Err -> return AdminGrantResult.Err(r.message)
+            is ApiResult.Err -> return r
         }
-        val (status, body) = resp
-        if (status == 401) return AdminGrantResult.TokenExpired(extractCloudError(body, status))
-        if (status >= 400) return AdminGrantResult.Err(extractCloudError(body, status))
-        return try {
-            val obj = JSONObject(body)
-            if (!obj.optBoolean("ok", false)) return AdminGrantResult.Err(extractCloudError(body, status))
-            val msg = obj.optString("message", "").trim().ifEmpty { "Промокод $clean удалён." }
-            AdminGrantResult.Ok(msg)
-        } catch (e: Exception) {
-            AdminGrantResult.Err("Ошибка ответа сервера: ${e.message}")
+        active = getRes.first
+        if (getRes.second.first == 404) {
+            return ApiResult.Err("Промокод $clean не найден.")
         }
+        if (getRes.second.first >= 400) {
+            return ApiResult.Err(translateFirebaseError(getRes.second.second))
+        }
+
+        val delRes = when (val r = authed(active, docUrl, "DELETE", null)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        active = delRes.first
+        if (delRes.second.first >= 400) {
+            return ApiResult.Err(translateFirebaseError(delRes.second.second))
+        }
+        return ApiResult.Ok(active to "Промокод $clean удалён.")
     }
 
     /** Admin: find users/{uid} by `email` field via structured query. Returns uid or null. */
