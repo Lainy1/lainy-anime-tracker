@@ -1,4 +1,12 @@
-build-android-apk:
+name: Dev Test Builds (APK & EXE)
+
+on:
+  push:
+    branches:
+      - dev
+
+jobs:
+  build-android-apk:
     name: Build Test APK
     runs-on: ubuntu-latest
     defaults:
@@ -27,4 +35,24 @@ build-android-apk:
         with:
           name: test-apk-dev
           path: mobile/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 7
+
+  build-windows-exe:
+    name: Build Test EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Debug EXE
+        run: cargo build
+
+      - name: Upload Test EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-exe-dev
+          path: "**/target/debug/*.exe"
           retention-days: 7
