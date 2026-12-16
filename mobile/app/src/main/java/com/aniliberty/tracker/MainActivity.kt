@@ -404,10 +404,14 @@ class MainActivity : Activity() {
             detailWebView.evaluateJavascript("window.__lainySetPipMode && window.__lainySetPipMode(true);", null)
         } else {
             detailContainer.setPadding(dp(14), dp(12), dp(14), dp(24))
-            playerContainer.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                defaultPlayerHeightPx.coerceAtLeast(dp(180))
-            ).apply { topMargin = dp(8) }
+            val maxW = (resources.displayMetrics.widthPixels - dp(28)).coerceAtLeast(dp(240))
+            val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+            val h = defaultPlayerHeightPx.coerceAtLeast(dp(180))
+            val w = if (isLandscape) ((h - dp(42)).coerceAtLeast(dp(140)) * 16 / 9).coerceAtMost(maxW) else ViewGroup.LayoutParams.MATCH_PARENT
+            playerContainer.layoutParams = LinearLayout.LayoutParams(w, h).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(8)
+            }
             rootContainer.requestApplyInsets()
             detailWebView.evaluateJavascript("window.__lainySetPipMode && window.__lainySetPipMode(false);", null)
         }
@@ -1458,34 +1462,53 @@ class MainActivity : Activity() {
         playerHeaderRow.addView(playerOpenBrowserBtn)
         container.addView(playerHeaderRow)
 
-        val playerWidthPx = (resources.displayMetrics.widthPixels - dp(28)).coerceAtLeast(dp(240))
-        val playerHeightPx = (playerWidthPx * 9 / 16 + dp(42)).coerceAtLeast(dp(180))
-        defaultPlayerHeightPx = playerHeightPx
-        playerContainer = FrameLayout(this).apply {
-            setPadding(0, 0, 0, 0)
-            background = roundedBg(Color.parseColor("#080A0F"), 8, Color.parseColor("#2A3244"))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                playerHeightPx
-            ).apply { topMargin = dp(8) }
+        fun calcAdaptivePlayerSize(maxAvailWidthPx: Int): Pair<Int, Int> {
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val topBarPx = dp(42)
+        return if (isLandscape) {
+            val maxLandscapeH = (resources.displayMetrics.heightPixels * 0.72f).toInt().coerceAtLeast(dp(200))
+            val rawH = maxAvailWidthPx * 9 / 16 + topBarPx
+            val finalH = rawH.coerceIn(dp(200), maxLandscapeH)
+            val stageH = (finalH - topBarPx).coerceAtLeast(dp(140))
+            val finalW = (stageH * 16 / 9).coerceAtMost(maxAvailWidthPx)
+            finalW to finalH
+        } else {
+            val finalH = (maxAvailWidthPx * 9 / 16 + topBarPx).coerceAtLeast(dp(180))
+            maxAvailWidthPx to finalH
         }
-        playerContainer.addOnLayoutChangeListener { v, left, _, right, _, _, _, _, _ ->
-            if (isInPipMode) return@addOnLayoutChangeListener
-            val actualW = right - left
-            if (actualW > 0) {
-                val targetH = (actualW * 9 / 16 + dp(42)).coerceAtLeast(dp(180))
-                if (v.layoutParams.height != targetH) {
-                    defaultPlayerHeightPx = targetH
-                    v.post {
-                        if (!isInPipMode && v.layoutParams.height != targetH) {
-                            val lp = v.layoutParams as? LinearLayout.LayoutParams ?: return@post
-                            lp.height = targetH
-                            v.layoutParams = lp
-                        }
+    }
+
+    val maxPlayerWidthPx = (resources.displayMetrics.widthPixels - dp(28)).coerceAtLeast(dp(240))
+    val (initW, initH) = calcAdaptivePlayerSize(maxPlayerWidthPx)
+    defaultPlayerHeightPx = initH
+    playerContainer = FrameLayout(this).apply {
+        setPadding(0, 0, 0, 0)
+        background = roundedBg(Color.parseColor("#080A0F"), 8, Color.parseColor("#2A3244"))
+        layoutParams = LinearLayout.LayoutParams(initW, initH).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = dp(8)
+        }
+    }
+    playerContainer.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+        if (isInPipMode) return@addOnLayoutChangeListener
+        val parentW = (v.parent as? View)?.let { it.width - it.paddingLeft - it.paddingRight }
+            ?: (resources.displayMetrics.widthPixels - dp(28))
+        if (parentW > 0) {
+            val (targetW, targetH) = calcAdaptivePlayerSize(parentW)
+            if (v.layoutParams.width != targetW || v.layoutParams.height != targetH) {
+                defaultPlayerHeightPx = targetH
+                v.post {
+                    if (!isInPipMode && (v.layoutParams.width != targetW || v.layoutParams.height != targetH)) {
+                        val lp = v.layoutParams as? LinearLayout.LayoutParams ?: return@post
+                        lp.width = targetW
+                        lp.height = targetH
+                        lp.gravity = Gravity.CENTER_HORIZONTAL
+                        v.layoutParams = lp
                     }
                 }
             }
         }
+    }
 
         detailWebView = createPlayerWebView()
         playerContainer.addView(
@@ -1739,14 +1762,17 @@ class MainActivity : Activity() {
                 meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no';
               }
               var isShell = !!(document.getElementById('topBar') && document.getElementById('stage'));
+              var cssText = isShell
+                ? 'html, body, .shell { margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; max-width: 100% !important; overflow: hidden !important; background: #080A0F !important; } #stage { position: relative !important; flex: 1 1 auto !important; min-width: 0 !important; min-height: 0 !important; width: 100% !important; overflow: hidden !important; } #hlsVideo { position: absolute !important; inset: 0 !important; width: 100% !important; height: 100% !important; max-width: none !important; max-height: none !important; border: 0 !important; }'
+                : 'html, body { margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; background: #000 !important; } body > div, iframe, video, #player, .player, [id*="kodik"], [class*="kodik"] { width: 100% !important; height: 100% !important; max-width: none !important; max-height: none !important; border: 0 !important; }';
               var style = document.getElementById('lainy-fit-style');
               if (!style && document.head) {
                 style = document.createElement('style');
                 style.id = 'lainy-fit-style';
-                style.textContent = isShell
-                  ? 'html, body, .shell { margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; max-width: 100% !important; overflow: hidden !important; background: #080A0F !important; } #stage { position: relative !important; flex: 1 1 auto !important; min-width: 0 !important; min-height: 0 !important; width: 100% !important; overflow: hidden !important; } #kodikFrame, #hlsVideo { position: absolute !important; inset: 0 !important; width: 100% !important; height: 100% !important; max-width: 100% !important; max-height: 100% !important; border: 0 !important; }'
-                  : 'html, body { margin: 0 !important; padding: 0 !important; width: 100vw !important; height: 100vh !important; overflow: hidden !important; background: #000 !important; } iframe, video, #player, .player { position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; max-width: 100% !important; max-height: 100% !important; border: 0 !important; }';
                 document.head.appendChild(style);
+              }
+              if (style && style.textContent !== cssText) {
+                style.textContent = cssText;
               }
             })();
         """.trimIndent()
@@ -1823,10 +1849,21 @@ class MainActivity : Activity() {
                     hideCustomVideoView()
                 }
             }
+            var touchStartX = 0f
+            var touchStartY = 0f
             setOnTouchListener { v, event ->
-                when (event.action) {
-                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        touchStartX = event.x
+                        touchStartY = event.y
                         v.parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = kotlin.math.abs(event.x - touchStartX)
+                        val dy = kotlin.math.abs(event.y - touchStartY)
+                        if (dy > dx && dy > dp(6)) {
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                        }
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         v.parent?.requestDisallowInterceptTouchEvent(false)
@@ -2707,16 +2744,18 @@ class MainActivity : Activity() {
   }
   .shell { display: flex; flex-direction: column; width: 100%; height: 100%; background: #080A0F; overflow: hidden; }
   #topBar {
-    height: 42px; flex: 0 0 42px; display: flex; align-items: center; gap: 5px;
-    padding: 0 6px; background: #0E131F; border-bottom: 1px solid #1E2A44; overflow-x: auto;
+    height: 42px; flex: 0 0 42px; display: flex; flex-wrap: nowrap; align-items: center; gap: 5px;
+    padding: 0 6px; background: #0E131F; border-bottom: 1px solid #1E2A44;
+    overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; scrollbar-width: none;
   }
+  #topBar::-webkit-scrollbar { display: none; }
   select, button {
-    height: 30px; border-radius: 6px; font-size: 12px; outline: none; font-family: inherit;
+    height: 30px; border-radius: 6px; font-size: 12px; outline: none; font-family: inherit; flex-shrink: 0;
   }
   select {
     background: #161D2E; color: #EAF1FF; border: 1px solid #2C3B5C; padding: 0 6px;
   }
-  #voiceSelect { flex: 1 1 auto; min-width: 95px; max-width: 170px; }
+  #voiceSelect { flex: 0 0 auto; min-width: 110px; max-width: 175px; }
   #episodeSelect { min-width: 78px; max-width: 105px; }
   #qualitySelect { min-width: 62px; flex-shrink: 0; }
   #mirrorSelect { min-width: 112px; max-width: 158px; flex-shrink: 0; }
@@ -3468,6 +3507,7 @@ class MainActivity : Activity() {
     activeKodikSrc = embedUrl;
     const seq = ++kodikLoadSeq;
     kodikFrame.style.display = 'block';
+    fitKodikViewport();
     showStatus('Подключение к плееру Kodik (kodik.ydns.eu)...', false);
 
     kodikFrame.onload = () => {
@@ -3845,6 +3885,33 @@ class MainActivity : Activity() {
   });
 
   evaluateSelection();
+
+  function fitKodikViewport() {
+    try {
+      const stageEl = document.getElementById('stage');
+      if (!stageEl || !kodikFrame) return;
+      const sw = stageEl.clientWidth || 0;
+      const sh = stageEl.clientHeight || 0;
+      if (sw <= 0 || sh <= 0) return;
+      const baseW = 640;
+      const baseH = 360;
+      const scale = Math.min(sw / baseW, sh / baseH);
+      const frameW = Math.ceil(sw / scale);
+      const frameH = Math.ceil(sh / scale);
+      kodikFrame.style.setProperty('width', frameW + 'px', 'important');
+      kodikFrame.style.setProperty('height', frameH + 'px', 'important');
+      kodikFrame.style.setProperty('max-width', 'none', 'important');
+      kodikFrame.style.setProperty('max-height', 'none', 'important');
+      kodikFrame.style.setProperty('transform-origin', '0 0', 'important');
+      kodikFrame.style.setProperty('transform', 'scale(' + scale + ')', 'important');
+    } catch (_) {}
+  }
+  window.addEventListener('resize', fitKodikViewport);
+  const stageForObserver = document.getElementById('stage');
+  if (window.ResizeObserver && stageForObserver) {
+    new ResizeObserver(fitKodikViewport).observe(stageForObserver);
+  }
+  fitKodikViewport();
 </script>
 </body>
 </html>"""

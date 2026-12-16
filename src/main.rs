@@ -10107,6 +10107,30 @@ fn attach_kodik_referer_interceptor(wv: &wry::WebView) {
 const SUBFRAME_FULLSCREEN_INIT_JS: &str = r#"(function() {
   if (window.__lainyFsInit || window.top === window) return;
   window.__lainyFsInit = true;
+  var FIT_CSS = [
+    'html, body {',
+    '  margin: 0 !important;',
+    '  padding: 0 !important;',
+    '  width: 100% !important;',
+    '  height: 100% !important;',
+    '  max-width: none !important;',
+    '  max-height: none !important;',
+    '  overflow: hidden !important;',
+    '  background: #000 !important;',
+    '  box-sizing: border-box !important;',
+    '}',
+    'body > div, iframe, video, #player, .player, [id*="kodik"], [class*="kodik"] {',
+    '  width: 100% !important;',
+    '  height: 100% !important;',
+    '  max-width: none !important;',
+    '  max-height: none !important;',
+    '  min-width: 0 !important;',
+    '  min-height: 0 !important;',
+    '  border: 0 !important;',
+    '  box-sizing: border-box !important;',
+    '}'
+  ].join('\n');
+
   function applySubframeFit() {
     try {
       var head = document.head || document.documentElement;
@@ -10117,20 +10141,44 @@ const SUBFRAME_FULLSCREEN_INIT_JS: &str = r#"(function() {
         meta.name = 'viewport';
         head.appendChild(meta);
       }
-      meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no';
-      if (!document.getElementById('lainy-fit-style')) {
-        var style = document.createElement('style');
+      if (meta.content !== 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no') {
+        meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no';
+      }
+      var style = document.getElementById('lainy-fit-style');
+      if (!style) {
+        style = document.createElement('style');
         style.id = 'lainy-fit-style';
-        style.textContent = 'html, body { margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; max-width: 100% !important; overflow-x: hidden !important; box-sizing: border-box !important; } iframe, video, #player, .player { max-width: 100% !important; max-height: 100% !important; border: 0 !important; box-sizing: border-box !important; }';
         head.appendChild(style);
+      }
+      if (style.textContent !== FIT_CSS) {
+        style.textContent = FIT_CSS;
+      }
+      var nodes = document.querySelectorAll('iframe, video, #player, .player');
+      for (var i = 0; i < nodes.length; i++) {
+        if (nodes[i].hasAttribute('width')) nodes[i].removeAttribute('width');
+        if (nodes[i].hasAttribute('height')) nodes[i].removeAttribute('height');
+        nodes[i].style.setProperty('width', '100%', 'important');
+        nodes[i].style.setProperty('height', '100%', 'important');
       }
     } catch (_) {}
   }
+
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', applySubframeFit, { once: true });
   } else {
     applySubframeFit();
   }
+
+  try {
+    var obs = new MutationObserver(applySubframeFit);
+    obs.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['style', 'width', 'height', 'class']
+    });
+  } catch (_) {}
+
   function notifyFs() {
     var isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
     try {
@@ -10150,7 +10198,6 @@ const SUBFRAME_FULLSCREEN_INIT_JS: &str = r#"(function() {
     }
   }, true);
 })();"#;
-
 impl AniLibertyApp {
     fn build_player_state_json(&self) -> String {
         let (sh_id, is_meta_loading, preferred_dub, watched_eps) = match &self.screen {

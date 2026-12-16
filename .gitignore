@@ -25,3 +25,15 @@ server/yandex-cloud-telegram-bot/
 !.env.example
 serviceAccountKey.json
 *-firebase-adminsdk-*.json
+
+# IDE & Editor caches (root & mobile)
+.idea/
+**/.idea/
+.vscode/
+*.iml
+mobile/.cxx/
+mobile/captures/
+
+# Rust / PC build & debug artifacts
+**/target/
+*.rs.bk
