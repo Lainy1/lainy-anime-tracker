@@ -48,5 +48,10 @@ service cloud.firestore {
     match /payments/{paymentId} {
       allow read, write: if false;
     }
+
+    // Promo codes: allow authenticated admin session (Firebase Auth) to read/delete from Android client without Telegram initData.
+    match /promo_codes/{code} {
+      allow get, list, delete: if isAdmin();
+    }
   }
 }

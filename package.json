@@ -1,0 +1,12 @@
+{
+  "name": "lainy-anime-tracker-preview",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node dev-server.mjs",
+    "start": "node dev-server.mjs",
+    "build": "node --check dev-server.mjs",
+    "lint": "node --check dev-server.mjs"
+  }
+}

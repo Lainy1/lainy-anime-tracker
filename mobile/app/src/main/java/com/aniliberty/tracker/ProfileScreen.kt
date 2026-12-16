@@ -886,20 +886,44 @@ class ProfileScreen(
         // Unified "Выйти из аккаунта" button matching PC Danger style (#2B161E / #6E2838 / #F87171)
         logoutBtn = text("Выйти из аккаунта", 13.5f, "#F87171", true).apply {
             gravity = Gravity.CENTER
+            textAlignment = View.TEXT_ALIGNMENT_CENTER
+            isSingleLine = true
+            minHeight = dp(44)
             background = rounded(Color.parseColor("#2B161E"), 12, Color.parseColor("#6E2838"), 1)
             setPadding(dp(14), dp(12), dp(14), dp(12))
             setOnClickListener { onLogout() }
         }
-        content.addView(logoutBtn, lp(18))
+        content.addView(
+            logoutBtn,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(18)
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+        )
 
         // Mandatory RuStore "Удалить аккаунт" button directly below logout
-        deleteAccountBtn = text("🗑 Удалить аккаунт", 13f, "#FCA5A5", true).apply {
+        deleteAccountBtn = text("🗑 Удалить аккаунт", 13.5f, "#FCA5A5", true).apply {
             gravity = Gravity.CENTER
+            textAlignment = View.TEXT_ALIGNMENT_CENTER
+            isSingleLine = true
+            minHeight = dp(44)
             background = rounded(Color.parseColor("#1E0F16"), 12, Color.parseColor("#7F1D1D"), 1)
-            setPadding(dp(14), dp(11), dp(14), dp(11))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
             setOnClickListener { onDeleteAccount() }
         }
-        content.addView(deleteAccountBtn, lp(10))
+        content.addView(
+            deleteAccountBtn,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10)
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+        )
 
         // Privacy Policy link
         val privacyLinkBtn = text("🔒 Политика конфиденциальности", 12.5f, "#38BDF8", false).apply {
@@ -1769,47 +1793,42 @@ class ProfileScreen(
             background = rounded(Color.parseColor("#30121C"), 8, Color.parseColor("#DC2626"))
             setPadding(dp(12), dp(9), dp(12), dp(9))
             setOnClickListener {
+                val sess = getSession()
+                if (sess == null) {
+                    status.setTextColor(Color.parseColor("#E17878"))
+                    status.text = "Войдите в аккаунт для удаления промокода."
+                    return@setOnClickListener
+                }
+                if (!FirebaseClient.isAdminEmail(sess.email)) {
+                    status.setTextColor(Color.parseColor("#E17878"))
+                    status.text = "Доступ запрещён."
+                    return@setOnClickListener
+                }
                 val codeToDel = promoDelEdit.text?.toString()?.trim()?.uppercase().orEmpty()
                 if (codeToDel.isEmpty()) {
                     status.setTextColor(Color.parseColor("#E17878"))
                     status.text = "Введите промокод для удаления."
                     return@setOnClickListener
                 }
-                fun execDel(token: String) {
-                    status.setTextColor(Color.parseColor("#9AA5B8"))
-                    status.text = "Удаление промокода $codeToDel..."
-                    pool.execute {
-                        val res = FirebaseClient.deletePromoCodeViaCloud(token, codeToDel)
-                        postUiSafe {
-                            when (res) {
-                                is AdminGrantResult.Ok -> {
-                                    promoDelEdit.setText("")
-                                    status.setTextColor(Color.parseColor("#78E1A5"))
-                                    status.text = res.message
-                                }
-                                is AdminGrantResult.TokenExpired -> {
-                                    clearAdmin2FAToken()
-                                    requestAdmin2FA({ fresh -> execDel(fresh) }, {
-                                        status.setTextColor(Color.parseColor("#E17878"))
-                                        status.text = "Подтверждение 2FA отменено."
-                                    })
-                                }
-                                is AdminGrantResult.Err -> {
-                                    status.setTextColor(Color.parseColor("#E17878"))
-                                    status.text = res.message
-                                }
+                val optional2FaToken = getAdmin2FAToken()
+                status.setTextColor(Color.parseColor("#9AA5B8"))
+                status.text = "Удаление промокода $codeToDel..."
+                pool.execute {
+                    val res = FirebaseClient.deletePromoCodeViaCloud(sess, codeToDel, optional2FaToken)
+                    postUiSafe {
+                        when (res) {
+                            is ApiResult.Ok -> {
+                                setSession(res.value.first)
+                                promoDelEdit.setText("")
+                                status.setTextColor(Color.parseColor("#78E1A5"))
+                                status.text = res.value.second
+                            }
+                            is ApiResult.Err -> {
+                                status.setTextColor(Color.parseColor("#E17878"))
+                                status.text = res.message
                             }
                         }
                     }
-                }
-                val tok = getAdmin2FAToken()
-                if (tok.isNullOrBlank()) {
-                    requestAdmin2FA({ fresh -> execDel(fresh) }, {
-                        status.setTextColor(Color.parseColor("#E17878"))
-                        status.text = "Подтверждение 2FA отменено."
-                    })
-                } else {
-                    execDel(tok)
                 }
             }
         }

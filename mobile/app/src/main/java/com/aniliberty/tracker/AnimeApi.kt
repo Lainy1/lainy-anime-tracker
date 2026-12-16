@@ -1570,6 +1570,28 @@ object AnimeApi {
             val obj = JSONObject(body)
             val arr = obj.optJSONArray("episodes")
                 ?: return ApiResult.Err("У релиза AniLiberty нет доступных HLS-потоков")
+            fun parseSkipInterval(epObj: JSONObject, key: String): Pair<Double?, Double?> {
+                fun fromObj(o: JSONObject?): Pair<Double?, Double?>? {
+                    if (o == null) return null
+                    val start = o.optDoubleOrNull("start") ?: o.optDoubleOrNull("from")
+                    val stop = o.optDoubleOrNull("stop") ?: o.optDoubleOrNull("end") ?: o.optDoubleOrNull("to")
+                    return if (start != null && stop != null && stop > start) start to stop else null
+                }
+                fun fromArr(a: JSONArray?): Pair<Double?, Double?>? {
+                    if (a == null || a.length() < 2) return null
+                    val s = a.optDouble(0, Double.NaN).takeIf { !it.isNaN() && !it.isInfinite() && it >= 0.0 }
+                    val e = a.optDouble(1, Double.NaN).takeIf { !it.isNaN() && !it.isInfinite() && it > 0.0 }
+                    return if (s != null && e != null && e > s) s to e else null
+                }
+                fromObj(epObj.optJSONObject(key))?.let { return it }
+                fromArr(epObj.optJSONArray(key))?.let { return it }
+                val skipsObj = epObj.optJSONObject("skips")
+                if (skipsObj != null) {
+                    fromArr(skipsObj.optJSONArray(key))?.let { return it }
+                    fromObj(skipsObj.optJSONObject(key))?.let { return it }
+                }
+                return null to null
+            }
             val playable = ArrayList<AnimeEpisode>(arr.length())
             for (i in 0 until arr.length()) {
                 val epObj = arr.optJSONObject(i) ?: continue
@@ -1577,8 +1599,8 @@ object AnimeApi {
                 val hls720 = epObj.optStringOrNull("hls_720")
                 val hls1080 = epObj.optStringOrNull("hls_1080")
                 if (hls1080 != null || hls720 != null || hls480 != null) {
-                    val opObj = epObj.optJSONObject("opening")
-                    val edObj = epObj.optJSONObject("ending")
+                    val (opStart, opStop) = parseSkipInterval(epObj, "opening")
+                    val (edStart, edStop) = parseSkipInterval(epObj, "ending")
                     playable.add(
                         AnimeEpisode(
                             ordinal = epObj.optDoubleOrNull("ordinal"),
@@ -1586,10 +1608,10 @@ object AnimeApi {
                             hls480 = hls480,
                             hls720 = hls720,
                             hls1080 = hls1080,
-                            openingStart = opObj?.optDoubleOrNull("start"),
-                            openingStop = opObj?.optDoubleOrNull("stop"),
-                            endingStart = edObj?.optDoubleOrNull("start"),
-                            endingStop = edObj?.optDoubleOrNull("stop")
+                            openingStart = opStart,
+                            openingStop = opStop,
+                            endingStart = edStart,
+                            endingStop = edStop
                         )
                     )
                 }
