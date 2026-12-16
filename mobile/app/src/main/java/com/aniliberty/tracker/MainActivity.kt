@@ -2696,17 +2696,22 @@ class MainActivity : Activity() {
             ?: shId?.let { AnimeApi.kodikWidgetUrl(it) }
 
         val watchedEpsArr = JSONArray()
-        var knownTotalEps = maxOf(
-            currentDetail?.episodesTotal ?: 0,
-            currentDetail?.episodesAired ?: 0,
+        val detailEpisodesTotal: Int = currentDetail?.episodesTotal ?: 0
+        val kodikEpisodesMax: Int = kodikCatalog?.translations?.maxOfOrNull { it.episodesCount } ?: 0
+        var knownTotalEps: Int = maxOf(
+            detailEpisodesTotal,
             alEpisodes.size,
-            kodikCatalog?.translations?.maxOfOrNull { it.episodesCount } ?: 0
+            kodikEpisodesMax
         )
         currentDetail?.let { rel ->
             val idx = findWatchedIndex(rel)
             if (idx >= 0) {
                 watched[idx].watchedEpisodes.forEach { watchedEpsArr.put(it) }
-                knownTotalEps = maxOf(knownTotalEps, watched[idx].effectiveTotalEpisodes())
+                knownTotalEps = maxOf(
+                    knownTotalEps,
+                    watched[idx].effectiveTotalEpisodes(),
+                    watched[idx].knownReleasedEpisodes
+                )
             }
         }
 
