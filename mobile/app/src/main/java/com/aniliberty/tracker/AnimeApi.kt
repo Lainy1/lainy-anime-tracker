@@ -55,9 +55,21 @@ object AnimeApi {
     const val KODIK_WIDGET_BASE_URL = "https://kodik.ydns.eu"
     private const val KODIK_GET_PLAYER_API_URL = "https://v1.kod-api.com/get-player"
     private const val KODIK_ADD_PLAYER_TOKEN = "447d179e875efe44217f20d1ee2146be"
+    const val KODIK_BROWSER_USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6478.122 Mobile Safari/537.36"
 
     fun kodikWidgetUrl(numericId: Long): String =
         "$KODIK_WIDGET_BASE_URL/?shikimoriID=$numericId&noEmbed"
+
+    fun isAnyKodikHost(host: String?): Boolean {
+        val h = host?.trim()?.lowercase()?.substringBefore(':') ?: return false
+        return h == "kodik.ydns.eu" || h.endsWith(".kodik.ydns.eu") ||
+            h == "kodikplayer.com" || h.endsWith(".kodikplayer.com") ||
+            h == "kodik.cc" || h.endsWith(".kodik.cc") ||
+            h == "kodik.info" || h.endsWith(".kodik.info") ||
+            h == "kodik.biz" || h.endsWith(".kodik.biz") ||
+            h == "aniqit.com" || h.endsWith(".aniqit.com")
+    }
     const val SHIKIMORI_TIMEOUT_MSG =
         "Не удалось подключиться к Shikimori (таймаут сети / ошибка DNS на shikimori.io и резервном прокси). Проверьте интернет или включите VPN/обход блокировок"
     const val SHIKIMORI_RATE_LIMIT_MSG =
@@ -1067,6 +1079,8 @@ object AnimeApi {
             for (m in optRegex.findAll(block)) {
                 val tag = m.groupValues[1]
                 val innerText = stripHtmlTags(m.groupValues[2])
+                val translationId = (extractHtmlAttr(tag, "value") ?: extractHtmlAttr(tag, "data-translation-id"))
+                    ?.trim()?.takeIf { it.isNotEmpty() }
                 val mid = (extractHtmlAttr(tag, "data-media-id") ?: extractHtmlAttr(tag, "data-id"))
                     ?.trim()?.takeIf { it.isNotEmpty() } ?: continue
                 val mhash = (extractHtmlAttr(tag, "data-media-hash") ?: extractHtmlAttr(tag, "data-hash"))
@@ -1075,6 +1089,10 @@ object AnimeApi {
                     ?: if (defaultIsMovie) "video" else "serial"
                 val trType = extractHtmlAttr(tag, "data-translation-type")?.lowercase() ?: ""
                 val isSub = trType.contains("sub")
+                val optEps = extractOptionEpisodesCount(innerText)
+                if (optEps != null && optEps > maxEpisodes) {
+                    maxEpisodes = optEps
+                }
                 val rawTitle = extractHtmlAttr(tag, "data-title")?.trim()?.takeIf { it.isNotEmpty() } ?: innerText
                 var title = rawTitle.ifBlank { "Озвучка #$mid" }
                 if (isSub && !title.lowercase().contains("субтит")) {
@@ -1088,7 +1106,8 @@ object AnimeApi {
                     KodikTranslation(
                         title = title,
                         embedUrl = embedUrl,
-                        episodesCount = if (isMovie) 1 else maxEpisodes,
+                        translationId = translationId,
+                        episodesCount = if (isMovie) 1 else (optEps ?: maxEpisodes),
                         isSubtitles = isSub,
                         isMovie = isMovie,
                         isFallbackFindPlayer = false
@@ -1097,6 +1116,12 @@ object AnimeApi {
             }
         }
         return translations to maxEpisodes
+    }
+
+    private fun extractOptionEpisodesCount(text: String): Int? {
+        val m = Regex("""(\d{1,4})\s*(?:эп|сер|ep)""", RegexOption.IGNORE_CASE).find(text)
+        val n = m?.groupValues?.getOrNull(1)?.toIntOrNull()
+        return if (n != null && n in 1..4999) n else null
     }
 
     private fun extractFirstIframeSrc(html: String): String? {
@@ -1474,6 +1499,7 @@ object AnimeApi {
                 KodikTranslation(
                     title = title,
                     embedUrl = embedUrl,
+                    translationId = if (trId > 0L) trId.toString() else null,
                     episodesCount = episodesCount,
                     isSubtitles = isSub,
                     isMovie = isMovie,
@@ -1530,21 +1556,61 @@ object AnimeApi {
         year: Int? = null
     ): ApiResult<KodikCatalog> = fetchKodikCatalogWithTitles(shikimoriId.toString(), titleOrig, titleRu, year)
 
+    private fun extractUrlOrigin(url: String): String {
+        val trimmed = url.trim()
+        val schemeIdx = trimmed.indexOf("://")
+        if (schemeIdx > 0) {
+            val afterScheme = schemeIdx + 3
+            val end = trimmed.indexOfAny(charArrayOf('/', '?', '#'), startIndex = afterScheme)
+            return if (end > 0) trimmed.substring(0, end) else trimmed
+        }
+        return "https://kodikplayer.com"
+    }
+
+    private fun fetchKodikEmbedHtml(embedUrl: String): String? {
+        return try {
+            val conn = (URL(embedUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 6_000
+                readTimeout = 6_000
+                setRequestProperty("User-Agent", KODIK_BROWSER_USER_AGENT)
+                setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                setRequestProperty("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+                setRequestProperty("Referer", "https://shikimori.io/")
+                setRequestProperty("Origin", "https://shikimori.io")
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            conn.disconnect()
+            if (code !in 200..299 || body.isBlank()) {
+                Log.w("LainyPlayer", "fetchKodikEmbedHtml HTTP $code url=$embedUrl")
+                return null
+            }
+            body
+        } catch (e: Exception) {
+            Log.w("LainyPlayer", "fetchKodikEmbedHtml error=${e.message} url=$embedUrl")
+            null
+        }
+    }
+
     /**
      * Resolves a direct Kodik player iframe URL (`https://kodikplayer.com/serial/...` or `/video/...`)
-     * so Kodik's `window.parent.postMessage` reaches our host shell directly instead of getting swallowed
-     * by the double-iframe wrapper on `kodik.ydns.eu`.
+     * using the exact same scheme/headers as the PC client so `window.parent.postMessage` reaches our
+     * player shell directly instead of getting swallowed by the double-iframe wrapper on `kodik.ydns.eu`.
      */
     private fun resolveDirectKodikEmbedUrl(numericId: Long): String? {
-        val apiUrl = "$KODIK_GET_PLAYER_API_URL?token=$KODIK_ADD_PLAYER_TOKEN&shikimoriID=$numericId&url=${URLEncoder.encode("$KODIK_WIDGET_BASE_URL/", "UTF-8")}&title=Kodik"
+        if (numericId <= 0L) return null
+        val apiUrl = "$KODIK_GET_PLAYER_API_URL?token=$KODIK_ADD_PLAYER_TOKEN&shikimoriID=$numericId&url=$KODIK_WIDGET_BASE_URL/&title=Kodik"
         return try {
             val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 6_000
-                readTimeout = 8_000
+                instanceFollowRedirects = true
+                connectTimeout = SHIKIMORI_TIMEOUT_MS
+                readTimeout = SHIKIMORI_TIMEOUT_MS
                 setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("Referer", "$KODIK_WIDGET_BASE_URL/")
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -1561,10 +1627,8 @@ object AnimeApi {
             }
             val rawLink = json.optString("link", "").trim()
             if (rawLink.isEmpty()) return null
-            val normalized = when {
-                rawLink.startsWith("//") -> "https:$rawLink"
-                rawLink.startsWith("http://") || rawLink.startsWith("https://") -> rawLink
-                else -> "https://$rawLink"
+            val normalized = normalizeKodikUrl(rawLink).let { link ->
+                if (link.startsWith("http://") || link.startsWith("https://")) link else "https://$link"
             }
             Log.i("LainyPlayer", "resolveDirectKodikEmbedUrl shiki=$numericId -> $normalized")
             normalized
@@ -1575,8 +1639,9 @@ object AnimeApi {
     }
 
     /**
-     * Returns direct Kodik player URL via `v1.kod-api.com/get-player` (falling back to `kodik.ydns.eu`
-     * only if direct resolution fails) so `kodik_player_*` postMessage events reach the player shell.
+     * Resolves the direct Kodik player URL via `v1.kod-api.com/get-player`, parses studio translations
+     * (with `translationId` and direct embed URLs) just like the PC client, and falls back to
+     * `"Kodik (Все озвучки)"` if HTML parsing is unavailable.
      */
     fun fetchKodikCatalogWithTitles(
         shikimoriIdRaw: String,
@@ -1591,15 +1656,39 @@ object AnimeApi {
         }
         val widgetUrl = kodikWidgetUrl(numericId)
         val directUrl = resolveDirectKodikEmbedUrl(numericId)
+        if (!directUrl.isNullOrBlank()) {
+            val html = fetchKodikEmbedHtml(directUrl)
+            if (!html.isNullOrBlank() && !isKodikBlockedHtml(html)) {
+                val hostOrigin = extractUrlOrigin(directUrl)
+                val (translations, maxEps) = parseKodikTranslationsHtml(html, hostOrigin)
+                if (translations.isNotEmpty()) {
+                    Log.i(
+                        "LainyPlayer",
+                        "fetchKodikCatalog shiki=$numericId direct=true translations=${translations.size} maxEps=$maxEps embedUrl=$directUrl"
+                    )
+                    return ApiResult.Ok(
+                        KodikCatalog(
+                            browserUrl = directUrl,
+                            translations = translations
+                        )
+                    )
+                }
+            }
+        }
         val embedUrl = directUrl ?: widgetUrl
         val isMovie = embedUrl.contains("/video/", ignoreCase = true)
+        Log.i(
+            "LainyPlayer",
+            "fetchKodikCatalog shiki=$numericId direct=${directUrl != null} translations=0 embedUrl=$embedUrl"
+        )
         return ApiResult.Ok(
             KodikCatalog(
-                browserUrl = widgetUrl,
+                browserUrl = embedUrl,
                 translations = listOf(
                     KodikTranslation(
                         title = "Kodik (Все озвучки)",
                         embedUrl = embedUrl,
+                        translationId = null,
                         isMovie = isMovie,
                         isFallbackFindPlayer = true
                     )

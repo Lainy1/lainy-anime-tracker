@@ -1415,6 +1415,8 @@ pub fn clean_markup(input: &str) -> String {
 pub struct KodikTranslation {
     pub title: String,
     pub embed_url: String,
+    #[serde(default)]
+    pub translation_id: Option<String>,
     pub episodes_count: u32,
     pub is_subtitles: bool,
     pub is_movie: bool,
@@ -1604,6 +1606,11 @@ pub fn parse_kodik_translations_html(html: &str, host_origin: &str) -> (Vec<Kodi
             let inner_text = strip_html_tags(&block[after_tag..close_opt]);
             idx = (close_opt + "</option>".len()).min(block.len());
 
+            let translation_id = extract_attr(tag, "value")
+                .or_else(|| extract_attr(tag, "data-translation-id"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
             let media_id = extract_attr(tag, "data-media-id")
                 .or_else(|| extract_attr(tag, "data-id"))
                 .map(|s| s.trim().to_string())
@@ -1632,6 +1639,11 @@ pub fn parse_kodik_translations_html(html: &str, host_origin: &str) -> (Vec<Kodi
                 .to_lowercase();
             let is_subtitles = tr_type.contains("sub");
 
+            let opt_eps = extract_option_episodes_count(&inner_text);
+            if let Some(n) = opt_eps {
+                max_episodes = max_episodes.max(n);
+            }
+
             let raw_title = extract_attr(tag, "data-title")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -1655,7 +1667,12 @@ pub fn parse_kodik_translations_html(html: &str, host_origin: &str) -> (Vec<Kodi
             translations.push(KodikTranslation {
                 title,
                 embed_url,
-                episodes_count: if is_movie { 1 } else { max_episodes },
+                translation_id,
+                episodes_count: if is_movie {
+                    1
+                } else {
+                    opt_eps.unwrap_or(max_episodes)
+                },
                 is_subtitles,
                 is_movie,
                 is_fallback_find_player: false,
@@ -1664,6 +1681,31 @@ pub fn parse_kodik_translations_html(html: &str, host_origin: &str) -> (Vec<Kodi
     }
 
     (translations, max_episodes)
+}
+
+fn extract_option_episodes_count(text: &str) -> Option<u32> {
+    let lower = text.to_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let after = lower[i..].trim_start();
+            if after.starts_with("эп") || after.starts_with("сер") || after.starts_with("ep") {
+                if let Ok(n) = lower[start..i].parse::<u32>() {
+                    if n > 0 && n < 5000 {
+                        return Some(n);
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 fn extract_first_iframe_src(html: &str) -> Option<String> {
@@ -1746,6 +1788,7 @@ pub fn default_kodik_catalog(shikimori_id: u64) -> KodikCatalog {
         translations: vec![KodikTranslation {
             title: "Kodik (Все озвучки)".to_string(),
             embed_url: url,
+            translation_id: None,
             episodes_count: 0,
             is_subtitles: false,
             is_movie: false,
@@ -2268,6 +2311,7 @@ fn kodik_items_to_translations(
         translations.push(KodikTranslation {
             title,
             embed_url,
+            translation_id: (tr_id > 0).then(|| tr_id.to_string()),
             episodes_count,
             is_subtitles,
             is_movie,
@@ -2377,8 +2421,58 @@ pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
     fetch_kodik_catalog_with_titles(&shikimori_id.to_string(), None, None, None)
 }
 
+const KODIK_BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+fn extract_url_origin(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some(pos) = trimmed.find("://") {
+        let after_scheme = pos + 3;
+        let end = trimmed[after_scheme..]
+            .find(['/', '?', '#'])
+            .map(|rel| after_scheme + rel)
+            .unwrap_or(trimmed.len());
+        return trimmed[..end].to_string();
+    }
+    "https://kodikplayer.com".to_string()
+}
+
+fn fetch_kodik_embed_html(embed_url: &str) -> Option<String> {
+    let kodik_agent = ureq::AgentBuilder::new()
+        .redirects(5)
+        .timeout_connect(Duration::from_secs(6))
+        .timeout_read(Duration::from_secs(6))
+        .user_agent(KODIK_BROWSER_USER_AGENT)
+        .build();
+    let resp = kodik_agent
+        .get(embed_url)
+        .set(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .set("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+        .set("Referer", "https://shikimori.io/")
+        .set("Origin", "https://shikimori.io")
+        .call()
+        .ok()?;
+    if resp.status() < 200 || resp.status() >= 300 {
+        return None;
+    }
+    let mut body = String::new();
+    resp.into_reader()
+        .take(2 * 1024 * 1024)
+        .read_to_string(&mut body)
+        .ok()?;
+    if body.is_empty() {
+        None
+    } else {
+        Some(body)
+    }
+}
+
 /// Resolves the direct Kodik player URL via `v1.kod-api.com/get-player` so `postMessage` events
-/// reach the host shell directly; falls back to `kodik.ydns.eu` if the API lookup fails.
+/// reach the host shell directly, parses available studio translations (with `translation_id` and
+/// direct embed URLs), and falls back to `"Kodik (Все озвучки)"` if parsing is unavailable.
 pub fn fetch_kodik_catalog_with_titles(
     shikimori_id_raw: &str,
     _title_orig: Option<&str>,
@@ -2392,10 +2486,31 @@ pub fn fetch_kodik_catalog_with_titles(
     }
     let widget_url = kodik_widget_url(numeric_id);
     let direct_url = resolve_direct_kodik_embed_url(numeric_id);
+    if let Some(ref d_url) = direct_url {
+        if let Some(html) = fetch_kodik_embed_html(d_url) {
+            if !is_kodik_blocked_html(&html) {
+                let host_origin = extract_url_origin(d_url);
+                let (translations, max_eps) = parse_kodik_translations_html(&html, &host_origin);
+                if !translations.is_empty() {
+                    println!(
+                        "[LainyPlayer] fetch_kodik_catalog shikimori_id={} direct=true translations={} max_eps={} embed_url={}",
+                        numeric_id,
+                        translations.len(),
+                        max_eps,
+                        d_url
+                    );
+                    return Ok(KodikCatalog {
+                        browser_url: d_url.clone(),
+                        translations,
+                    });
+                }
+            }
+        }
+    }
     let embed_url = direct_url.clone().unwrap_or_else(|| widget_url.clone());
     let is_movie = embed_url.contains("/video/");
     println!(
-        "[LainyPlayer] fetch_kodik_catalog shikimori_id={} direct={} embed_url={}",
+        "[LainyPlayer] fetch_kodik_catalog shikimori_id={} direct={} translations=0 embed_url={}",
         numeric_id,
         direct_url.is_some(),
         embed_url
@@ -2405,6 +2520,7 @@ pub fn fetch_kodik_catalog_with_titles(
         translations: vec![KodikTranslation {
             title: "Kodik (Все озвучки)".to_string(),
             embed_url,
+            translation_id: None,
             episodes_count: 0,
             is_subtitles: false,
             is_movie,
@@ -3669,15 +3785,18 @@ mod tests {
         assert_eq!(max_ep, 12);
         assert_eq!(trs.len(), 2);
         assert_eq!(trs[0].title, "AniDUB");
+        assert_eq!(trs[0].translation_id.as_deref(), Some("610"));
         assert_eq!(trs[0].embed_url, "https://kodikplayer.com/serial/111/aaa111/720p");
         assert_eq!(trs[0].episodes_count, 12);
         assert!(!trs[0].is_subtitles);
         assert!(!trs[0].is_movie);
         assert_eq!(trs[1].title, "Crunchyroll (Субтитры)");
+        assert_eq!(trs[1].translation_id.as_deref(), Some("611"));
         assert!(trs[1].is_subtitles);
 
         let serialized = serde_json::to_value(&trs[0]).unwrap();
         assert!(serialized.get("embedUrl").is_some());
+        assert!(serialized.get("translationId").is_some());
         assert!(serialized.get("episodesCount").is_some());
 
         let movie_html = r#"
@@ -3689,6 +3808,7 @@ mod tests {
         let (mtrs, _) = super::parse_kodik_translations_html(movie_html, "https://kodik.biz/");
         assert_eq!(mtrs.len(), 1);
         assert_eq!(mtrs[0].title, "Студийная Банда & Co");
+        assert_eq!(mtrs[0].translation_id.as_deref(), Some("700"));
         assert_eq!(mtrs[0].embed_url, "https://kodik.biz/video/333/ccc333/720p");
         assert!(mtrs[0].is_movie);
         assert_eq!(mtrs[0].episodes_count, 1);
