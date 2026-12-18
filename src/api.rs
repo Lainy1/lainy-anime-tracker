@@ -1242,7 +1242,7 @@ fn parse_anilibria_v3_episodes(body: &str) -> Result<Vec<AnimeEpisode>, String> 
             Some(format!("{host_prefix}/{s}"))
         }
     };
-    let parse_skip = |skips: Option<&serde_json::Value>, key: &str| -> Option<crate::models::SkipSegment> {
+    let parse_skip = |skips: Option<&serde_json::Value>, key: &str| -> Option<crate::models::EpisodeTimeRange> {
         let arr = skips?.get(key)?.as_array()?;
         if arr.len() < 2 {
             return None;
@@ -1250,7 +1250,7 @@ fn parse_anilibria_v3_episodes(body: &str) -> Result<Vec<AnimeEpisode>, String> 
         let s = arr[0].as_f64()?;
         let e = arr[1].as_f64()?;
         if e > s {
-            Some(crate::models::SkipSegment {
+            Some(crate::models::EpisodeTimeRange {
                 start: Some(s),
                 stop: Some(e),
             })
@@ -1293,7 +1293,7 @@ fn parse_anilibria_v3_episodes(body: &str) -> Result<Vec<AnimeEpisode>, String> 
             .filter(|s| !s.is_empty());
         let skips = item.get("skips");
         episodes.push(AnimeEpisode {
-            ordinal,
+            ordinal: ordinal.map(|v| v as f32),
             name,
             hls_480,
             hls_720,
