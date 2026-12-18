@@ -85,8 +85,9 @@ object ProfileStore {
                 nickname = safeStr("nickname", ""),
                 avatarB64 = safeStr("avatar", ""),
                 tier = safeStr("tier", "free"),
-                expiresAt = safeLong("expires", 0L),
+                expiresAt = normalizeTimestampMs(safeLong("expires", 0L)),
                 permanent = safeBool("permanent", false),
+                isPremium = safeBool("is_premium", false),
                 grantedBy = safeStr("granted_by", ""),
                 hideWatchingStatus = safeBool("hide_watching_status", false),
                 notifyNewEpisodes = safeBool("notify_new_episodes", false),
@@ -106,9 +107,10 @@ object ProfileStore {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("nickname", pr.nickname)
             .putString("avatar", pr.avatarB64)
-            .putString("tier", pr.effectiveTier())
-            .putLong("expires", pr.expiresAt)
+            .putString("tier", pr.tier)
+            .putLong("expires", pr.expiresAtMs())
             .putBoolean("permanent", pr.permanent)
+            .putBoolean("is_premium", pr.isPremium)
             .putString("granted_by", pr.grantedBy)
             .putBoolean("hide_watching_status", pr.hideWatchingStatus)
             .putBoolean("notify_new_episodes", pr.notifyNewEpisodes)
@@ -348,7 +350,8 @@ class ProfileScreen(
     private val pickAvatar: () -> Unit,
     private val getAdmin2FAToken: () -> String?,
     private val clearAdmin2FAToken: () -> Unit,
-    private val requestAdmin2FA: (onVerified: (String) -> Unit, onCancelled: () -> Unit) -> Unit
+    private val requestAdmin2FA: (onVerified: (String) -> Unit, onCancelled: () -> Unit) -> Unit,
+    private val onProfileSyncFinished: ((UserProfile) -> Unit)? = null
 ) {
     companion object {
         const val MINIAPP_URL = "https://lainy1.github.io/lainy-anime-tracker/miniapp/"
@@ -1039,8 +1042,8 @@ class ProfileScreen(
             .start()
     }
 
-    private fun fmtDate(sec: Long): String =
-        SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date(sec * 1000L))
+    private fun fmtDate(rawTs: Long): String =
+        SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date(normalizeTimestampMs(rawTs)))
 
     /** Re-reads profile + session into the widgets. */
     fun refreshViews() {
@@ -1049,9 +1052,10 @@ class ProfileScreen(
         val pr = getProfile()
         val bmp = ProfileStore.decodeAvatar(pr.avatarB64)
         if (bmp != null) avatarView.setImageBitmap(bmp) else avatarView.setImageResource(R.drawable.ic_header_logo)
-        val isPrem = pr.isActive()
-        val pal = accentPaletteFor(pr.effectiveAccentTheme())
-        avatarFrameBox.setFrameStyle(pr.effectiveAvatarFrame(), isPrem, pal.primary)
+        val nowMs = System.currentTimeMillis()
+        val isPrem = pr.isActive(nowMs)
+        val pal = accentPaletteFor(pr.effectiveAccentTheme(nowMs))
+        avatarFrameBox.setFrameStyle(pr.effectiveAvatarFrame(nowMs), isPrem, pal.primary)
         streakBadgeText.text = "🔥 Ударный режим: ${pr.watchStreakDays} дн."
         renderCosmeticsPickers(pr, isPrem)
         if (!nickEdit.hasFocus()) nickEdit.setText(pr.nickname)
@@ -1061,12 +1065,13 @@ class ProfileScreen(
             updatingHideSwitch = false
         }
         emailText.text = if (s != null) "Почта: ${s.email}" else "Вы не вошли в аккаунт — войдите, чтобы сохранять профиль в облаке"
-        tierText.text = "Тариф: ${pr.tierLabel()}"
-        val now = nowUnix()
+        tierText.text = "Тариф: ${pr.tierLabel(nowMs)}"
+        val expMs = pr.expiresAtMs()
         expiryText.text = when {
-            !pr.isActive(now) -> "Подписка не активна. Premium отключает рекламу перед сериями."
+            !isPrem -> "Подписка не активна. Premium отключает рекламу перед сериями."
             pr.permanent -> "Действует: навсегда"
-            else -> "Действует до ${fmtDate(pr.expiresAt)} • осталось дней: ${pr.daysLeft(now)}"
+            expMs <= 0L -> "Подписка активна • реклама отключена"
+            else -> "Действует до ${fmtDate(expMs)} • осталось дней: ${pr.daysLeft(nowMs)}"
         }
         val isAdmin = s?.email?.trim()?.lowercase() == ADMIN_EMAIL
         if (isAdmin && adminBox == null) {
@@ -1481,7 +1486,7 @@ class ProfileScreen(
             activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
             payStatus.setTextColor(Color.parseColor("#94A3B8"))
             payStatus.text = "Открыта страница оплаты Mini App. Статус обновится автоматически."
-            pollBaseExpiry = if (before.isActive()) before.expiresAt else 0L
+            pollBaseExpiry = if (before.isActive()) before.expiresAtMs() else 0L
             pollBaseTier = before.effectiveTier()
             startPolling()
         } catch (_: Exception) {
@@ -1522,6 +1527,7 @@ class ProfileScreen(
     fun refresh(manual: Boolean) {
         val s = getSession() ?: run {
             if (manual) toast("Войдите в аккаунт")
+            onProfileSyncFinished?.invoke(getProfile())
             return
         }
         pool.execute {
@@ -1538,9 +1544,10 @@ class ProfileScreen(
                             avatarB64 = remote.avatarB64.ifBlank { local.avatarB64 }
                         )
                         onProfileChanged(merged)
+                        onProfileSyncFinished?.invoke(merged)
                         refreshViews()
                         val paid = merged.isActive() && (
-                            merged.permanent || merged.expiresAt > pollBaseExpiry + 60 || merged.effectiveTier() != pollBaseTier
+                            merged.permanent || merged.isPremium || merged.expiresAtMs() > pollBaseExpiry + 60_000L || merged.effectiveTier() != pollBaseTier
                             )
                         if (polling && paid) {
                             stopPolling()
@@ -1551,9 +1558,12 @@ class ProfileScreen(
                             payStatus.text = if (merged.isActive()) "Профиль обновлён." else "Оплата пока не найдена."
                         }
                     }
-                    is ApiResult.Err -> if (manual) {
-                        payStatus.setTextColor(Color.parseColor("#E17878"))
-                        payStatus.text = res.message
+                    is ApiResult.Err -> {
+                        onProfileSyncFinished?.invoke(getProfile())
+                        if (manual) {
+                            payStatus.setTextColor(Color.parseColor("#E17878"))
+                            payStatus.text = res.message
+                        }
                     }
                 }
             }

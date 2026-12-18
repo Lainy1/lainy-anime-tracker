@@ -26,6 +26,54 @@ pub fn status_label(status: &str) -> &'static str {
     }
 }
 
+/// Normalizes a Unix timestamp (seconds or milliseconds) into milliseconds.
+/// Values below `10_000_000_000` (10 digits, i.e. Unix seconds) are multiplied by `1000`.
+pub fn normalize_timestamp_ms(raw: u64) -> u64 {
+    if raw == 0 {
+        0
+    } else if raw < 10_000_000_000 {
+        raw.saturating_mul(1000)
+    } else {
+        raw
+    }
+}
+
+/// Normalizes a Unix timestamp (seconds or milliseconds) into seconds.
+pub fn normalize_timestamp_secs(raw: u64) -> u64 {
+    if raw >= 10_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    }
+}
+
+/// Current UTC timestamp in milliseconds since Unix epoch.
+pub fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Unified Premium check: active if `is_premium == true`, OR `subscription_permanent == true`,
+/// OR (`subscription_tier` is non-empty and not `"free"`, AND normalized `expires_at_ms > now_ms`).
+pub fn is_subscription_premium(
+    is_premium: bool,
+    permanent: bool,
+    tier: &str,
+    expires_at: u64,
+    now_ms: u64,
+) -> bool {
+    if is_premium || permanent {
+        return true;
+    }
+    let t = tier.trim().to_lowercase();
+    if t.is_empty() || t == "free" {
+        return false;
+    }
+    normalize_timestamp_ms(expires_at) > normalize_timestamp_ms(now_ms)
+}
+
 fn default_status() -> String {
     STATUS_WATCHED.to_string()
 }
@@ -342,25 +390,25 @@ pub struct WatchedEntry {
     pub source: AnimeSource,
     #[serde(default)]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub english_title: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub year: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episodes_total: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub age_rating: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poster_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumb_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shikimori_id: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub genres: Vec<String>,
     #[serde(default = "default_status", deserialize_with = "deserialize_status")]
     pub status: String,
@@ -374,11 +422,11 @@ pub struct WatchedEntry {
     pub duration_sec: u32,
     #[serde(default)]
     pub last_watched_at: u64,
-    #[serde(default, deserialize_with = "deserialize_rating")]
+    #[serde(default, deserialize_with = "deserialize_rating", skip_serializing_if = "Option::is_none")]
     pub rating: Option<u8>,
-    #[serde(default, deserialize_with = "deserialize_string_default")]
+    #[serde(default, deserialize_with = "deserialize_string_default", skip_serializing_if = "String::is_empty")]
     pub note: String,
-    #[serde(default, deserialize_with = "deserialize_string_default")]
+    #[serde(default, deserialize_with = "deserialize_string_default", skip_serializing_if = "String::is_empty")]
     pub preferred_dub: String,
     #[serde(default)]
     pub total_episodes: u32,
@@ -386,7 +434,7 @@ pub struct WatchedEntry {
     pub known_released_episodes: u32,
     #[serde(default)]
     pub has_new_episode: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watched_episodes: Vec<u32>,
 }
 
@@ -446,7 +494,7 @@ impl WatchedEntry {
             release_type: r.type_label().map(str::to_string),
             episodes_total: r.episodes_total,
             age_rating: r.age_rating.as_ref().and_then(|a| a.label.clone()),
-            description: r.description.clone(),
+            description: None,
             poster_url: r.poster_full_url(),
             thumb_url: r.poster_thumb_url(),
             shikimori_id: r.effective_shikimori_id(),
@@ -493,7 +541,7 @@ impl From<&WatchedEntry> for AnimeRelease {
             age_rating: w.age_rating.as_ref().map(|l| AgeRating {
                 label: Some(l.clone()),
             }),
-            description: w.description.clone(),
+            description: None,
             poster: if norm_poster.is_some() || norm_thumb.is_some() {
                 Some(Poster {
                     src: norm_poster.clone(),

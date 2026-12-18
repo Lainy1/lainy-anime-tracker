@@ -1,6 +1,7 @@
-﻿use std::fs;
+use std::fs;
 use std::io::Read;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -804,6 +805,8 @@ pub struct ProfileData {
     #[serde(default)]
     pub permanent: bool,
     #[serde(default)]
+    pub is_premium: bool,
+    #[serde(default)]
     pub hide_watching_status: bool,
     #[serde(default)]
     pub notify_new_episodes: bool,
@@ -822,19 +825,30 @@ pub struct ProfileData {
 }
 
 impl ProfileData {
-    /// Effective active tier: "premium" / "special" or "free" when absent/expired.
-    pub fn effective_tier(&self) -> &'static str {
-        let t = self.tier.trim().to_lowercase();
-        let active = self.permanent || self.expires_at > now_unix();
-        match t.as_str() {
-            "premium" if active => "premium",
-            "special" if active => "special",
-            _ => "free",
-        }
+    pub fn expires_at_ms(&self) -> u64 {
+        crate::models::normalize_timestamp_ms(self.expires_at)
     }
 
     pub fn is_premium_active(&self) -> bool {
-        self.effective_tier() != "free"
+        crate::models::is_subscription_premium(
+            self.is_premium,
+            self.permanent,
+            &self.tier,
+            self.expires_at,
+            crate::models::now_unix_ms(),
+        )
+    }
+
+    /// Effective active tier: "premium" / "special" or "free" when absent/expired.
+    pub fn effective_tier(&self) -> &'static str {
+        if !self.is_premium_active() {
+            return "free";
+        }
+        let t = self.tier.trim().to_lowercase();
+        match t.as_str() {
+            "special" => "special",
+            _ => "premium",
+        }
     }
 
     pub fn tier_label(&self) -> &'static str {
@@ -849,8 +863,12 @@ impl ProfileData {
         if !self.is_premium_active() || self.permanent {
             return None;
         }
-        let left = self.expires_at.saturating_sub(now_unix());
-        Some(left.div_ceil(86400))
+        let exp_ms = self.expires_at_ms();
+        if exp_ms == 0 {
+            return None;
+        }
+        let left_ms = exp_ms.saturating_sub(crate::models::now_unix_ms());
+        Some(left_ms.div_ceil(86_400_000))
     }
 
     pub fn effective_accent_theme(&self) -> &str {
@@ -988,10 +1006,27 @@ fn fv_string(fields: &serde_json::Value, key: &str) -> Option<String> {
 }
 
 fn fv_int(fields: &serde_json::Value, key: &str) -> Option<u64> {
-    let v = fields.get(key)?.get("integerValue")?;
-    v.as_str()
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| v.as_u64())
+    let field = fields.get(key)?;
+    if let Some(v) = field.get("integerValue") {
+        if let Some(n) = v
+            .as_str()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| v.as_u64())
+        {
+            return Some(n);
+        }
+    }
+    if let Some(v) = field.get("doubleValue") {
+        if let Some(f) = v.as_f64().filter(|f| f.is_finite() && *f >= 0.0) {
+            return Some(f as u64);
+        }
+    }
+    if let Some(v) = field.get("stringValue") {
+        if let Some(n) = v.as_str().and_then(|s| s.trim().parse::<u64>().ok()) {
+            return Some(n);
+        }
+    }
+    None
 }
 
 fn fv_bool(fields: &serde_json::Value, key: &str) -> Option<bool> {
@@ -1003,8 +1038,11 @@ fn parse_profile_fields(fields: &serde_json::Value) -> ProfileData {
         nickname: fv_string(fields, "nickname").unwrap_or_default(),
         avatar: fv_string(fields, "avatar").unwrap_or_default(),
         tier: fv_string(fields, "subscription_tier").unwrap_or_default(),
-        expires_at: fv_int(fields, "subscription_expires_at").unwrap_or(0),
+        expires_at: crate::models::normalize_timestamp_ms(
+            fv_int(fields, "subscription_expires_at").unwrap_or(0),
+        ),
         permanent: fv_bool(fields, "subscription_permanent").unwrap_or(false),
+        is_premium: fv_bool(fields, "is_premium").unwrap_or(false),
         hide_watching_status: fv_bool(fields, "hide_watching_status").unwrap_or(false),
         notify_new_episodes: fv_bool(fields, "notify_new_episodes").unwrap_or(false),
         telegram_id: fv_int(fields, "telegram_id").unwrap_or(0),
@@ -1574,14 +1612,48 @@ fn build_watching_items(entries: &[WatchedEntry]) -> Vec<FriendWatchingItem> {
         .collect()
 }
 
-pub fn push_public_status(
-    config: &FirebaseConfig,
+pub const LAST_SEEN_THROTTLE_SECS: u64 = 300;
+
+static LAST_SEEN_PUSHED_AT: AtomicU64 = AtomicU64::new(0);
+
+pub fn reset_last_seen_throttle() {
+    LAST_SEEN_PUSHED_AT.store(0, Ordering::Relaxed);
+}
+
+fn try_claim_last_seen(now: u64) -> Option<u64> {
+    loop {
+        let prev = LAST_SEEN_PUSHED_AT.load(Ordering::Acquire);
+        if prev > 0 && now.saturating_sub(prev) < LAST_SEEN_THROTTLE_SECS {
+            return None;
+        }
+        if LAST_SEEN_PUSHED_AT
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Some(prev);
+        }
+    }
+}
+
+fn rollback_last_seen(claimed_now: u64, prev: u64) {
+    let _ = LAST_SEEN_PUSHED_AT.compare_exchange(
+        claimed_now,
+        prev,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
+
+fn build_public_status_fields(
     session: &AuthSession,
     profile: &ProfileData,
     entries: &[WatchedEntry],
     explicit_current: Option<CurrentWatchingInfo>,
-) -> Result<AuthSession, String> {
-    let now = now_unix();
+    now: u64,
+    include_last_seen: bool,
+    mask: &mut Vec<&'static str>,
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+) {
     let watching_items = build_watching_items(entries);
 
     let current = if profile.hide_watching_status {
@@ -1602,22 +1674,32 @@ pub fn push_public_status(
     };
 
     let nick = profile.nickname.trim();
-    let mut mask = vec![
+    for key in [
         "email",
         "is_premium",
-        "last_seen",
         "hide_watching_status",
         "current_watching",
         "watching_list",
-    ];
-    let mut fields = serde_json::Map::new();
+    ] {
+        if !mask.contains(&key) {
+            mask.push(key);
+        }
+    }
+    if include_last_seen && !mask.contains(&"last_seen") {
+        mask.push("last_seen");
+    }
+
     fields.insert(
         "email".into(),
         json!({ "stringValue": session.email.trim().to_lowercase() }),
     );
     if !nick.is_empty() {
-        mask.push("nickname");
-        mask.push("nickname_lower");
+        if !mask.contains(&"nickname") {
+            mask.push("nickname");
+        }
+        if !mask.contains(&"nickname_lower") {
+            mask.push("nickname_lower");
+        }
         fields.insert("nickname".into(), json!({ "stringValue": nick }));
         fields.insert(
             "nickname_lower".into(),
@@ -1628,7 +1710,9 @@ pub fn push_public_status(
         "is_premium".into(),
         json!({ "booleanValue": profile.is_premium_active() }),
     );
-    fields.insert("last_seen".into(), json!({ "integerValue": now.to_string() }));
+    if include_last_seen {
+        fields.insert("last_seen".into(), json!({ "integerValue": now.to_string() }));
+    }
     fields.insert(
         "hide_watching_status".into(),
         json!({ "booleanValue": profile.hide_watching_status }),
@@ -1678,6 +1762,48 @@ pub fn push_public_status(
         "watching_list".into(),
         json!({ "arrayValue": { "values": arr_vals } }),
     );
+}
+
+pub fn push_cloud_watched_and_status(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    profile: &ProfileData,
+    entries: &[WatchedEntry],
+    updated_at: u64,
+    explicit_current: Option<CurrentWatchingInfo>,
+) -> Result<(AuthSession, u64), String> {
+    if !config.is_configured() {
+        return Err("Firebase не настроен.".to_string());
+    }
+    let now = now_unix();
+    let ts = if updated_at > 0 { updated_at } else { now };
+    let claimed_last_seen_prev = try_claim_last_seen(now);
+    let include_last_seen = claimed_last_seen_prev.is_some();
+    let watched_json = match serde_json::to_string(entries) {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(prev) = claimed_last_seen_prev {
+                rollback_last_seen(now, prev);
+            }
+            return Err(format!("Ошибка сериализации списка: {e}"));
+        }
+    };
+
+    let mut mask = vec!["watched_json", "updated_at"];
+    let mut fields = serde_json::Map::new();
+    fields.insert("watched_json".into(), json!({ "stringValue": watched_json }));
+    fields.insert("updated_at".into(), json!({ "integerValue": ts.to_string() }));
+
+    build_public_status_fields(
+        session,
+        profile,
+        entries,
+        explicit_current,
+        now,
+        include_last_seen,
+        &mut mask,
+        &mut fields,
+    );
 
     let query = mask
         .iter()
@@ -1686,8 +1812,71 @@ pub fn push_public_status(
         .join("&");
     let url = format!("{}?{}", firestore_doc_url(config, &session.user_id), query);
     let payload = json!({ "fields": serde_json::Value::Object(fields) }).to_string();
-    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    let (active, status, body) = match authed_call(config, session, "PATCH", &url, Some(&payload)) {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(prev) = claimed_last_seen_prev {
+                rollback_last_seen(now, prev);
+            }
+            return Err(err);
+        }
+    };
     if status >= 400 {
+        if let Some(prev) = claimed_last_seen_prev {
+            rollback_last_seen(now, prev);
+        }
+        return Err(translate_firebase_error(&body));
+    }
+    Ok((active, ts))
+}
+
+pub fn push_public_status(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    profile: &ProfileData,
+    entries: &[WatchedEntry],
+    explicit_current: Option<CurrentWatchingInfo>,
+) -> Result<AuthSession, String> {
+    let now = now_unix();
+    let claimed_last_seen_prev = try_claim_last_seen(now);
+    let include_last_seen = claimed_last_seen_prev.is_some();
+    if explicit_current.is_none() && !include_last_seen {
+        return Ok(session.clone());
+    }
+
+    let mut mask = Vec::new();
+    let mut fields = serde_json::Map::new();
+    build_public_status_fields(
+        session,
+        profile,
+        entries,
+        explicit_current,
+        now,
+        include_last_seen,
+        &mut mask,
+        &mut fields,
+    );
+
+    let query = mask
+        .iter()
+        .map(|m| format!("updateMask.fieldPaths={m}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let url = format!("{}?{}", firestore_doc_url(config, &session.user_id), query);
+    let payload = json!({ "fields": serde_json::Value::Object(fields) }).to_string();
+    let (active, status, body) = match authed_call(config, session, "PATCH", &url, Some(&payload)) {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(prev) = claimed_last_seen_prev {
+                rollback_last_seen(now, prev);
+            }
+            return Err(err);
+        }
+    };
+    if status >= 400 {
+        if let Some(prev) = claimed_last_seen_prev {
+            rollback_last_seen(now, prev);
+        }
         return Err(translate_firebase_error(&body));
     }
     Ok(active)

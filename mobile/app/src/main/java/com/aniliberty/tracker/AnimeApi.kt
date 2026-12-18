@@ -728,16 +728,25 @@ object AnimeApi {
         englishTitle: String?,
         expectedYear: Int? = null
     ): AnimeRelease? {
-        val queries = listOfNotNull(
-            title.trim().takeIf { it.isNotEmpty() },
-            englishTitle?.trim()?.takeIf { it.isNotEmpty() }
-        )
+        val queries = ArrayList<String>()
+        fun addUnique(raw: String?) {
+            val t = raw?.trim().orEmpty()
+            if (t.isNotEmpty() && queries.none { it.equals(t, ignoreCase = true) }) {
+                queries.add(t)
+            }
+        }
+        addUnique(title)
+        addUnique(englishTitle)
+        addUnique(buildBaseFranchiseTitle(title))
+        if (!englishTitle.isNullOrBlank()) addUnique(buildBaseFranchiseTitle(englishTitle))
+
         for (q in queries) {
             val encoded = URLEncoder.encode(q, "UTF-8").replace("+", "%20")
             val items = (searchAniLiberty(encoded) as? ApiResult.Ok)?.value ?: continue
             var bestItem: AnimeRelease? = null
             var bestScore = 0
             for (item in items) {
+                if (item.id <= 0L) continue
                 val score = bestScoreForCandidate(q, item.mainTitle, item.englishTitle, emptyList(), expectedYear, item.year)
                 if (score >= 500 && score > bestScore) {
                     bestScore = score
@@ -1548,6 +1557,84 @@ object AnimeApi {
         )
     }
 
+    private fun parseAniLibriaV3Episodes(body: String): ApiResult<List<AnimeEpisode>> {
+        return try {
+            val root = JSONObject(body)
+            val player = root.optJSONObject("player")
+                ?: return ApiResult.Err("В ответе AniLibria v3 нет блока player")
+            val rawHost = player.optString("host", "").trim().trimEnd('/').ifEmpty { "cache.libria.fun" }
+            val hostPrefix = if (rawHost.startsWith("http://") || rawHost.startsWith("https://")) {
+                rawHost
+            } else {
+                "https://$rawHost"
+            }
+            fun normHls(raw: String?): String? {
+                val s = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+                return when {
+                    s.startsWith("http://") || s.startsWith("https://") -> s
+                    s.startsWith("/") -> "$hostPrefix$s"
+                    else -> "$hostPrefix/$s"
+                }
+            }
+            fun parseSkipArr(skipsObj: JSONObject?, key: String): Pair<Double?, Double?> {
+                val arr = skipsObj?.optJSONArray(key) ?: return null to null
+                if (arr.length() < 2) return null to null
+                val s = arr.optDouble(0, Double.NaN).takeIf { !it.isNaN() && !it.isInfinite() && it >= 0.0 }
+                val e = arr.optDouble(1, Double.NaN).takeIf { !it.isNaN() && !it.isInfinite() && it > 0.0 }
+                return if (s != null && e != null && e > s) s to e else null to null
+            }
+
+            val items = ArrayList<JSONObject>()
+            val listObj = player.optJSONObject("list")
+            if (listObj != null) {
+                val keys = listObj.keys()
+                while (keys.hasNext()) {
+                    listObj.optJSONObject(keys.next())?.let { items.add(it) }
+                }
+            } else {
+                val listArr = player.optJSONArray("list")
+                if (listArr != null) {
+                    for (i in 0 until listArr.length()) {
+                        listArr.optJSONObject(i)?.let { items.add(it) }
+                    }
+                }
+            }
+
+            val playable = ArrayList<AnimeEpisode>(items.size)
+            for (epObj in items) {
+                val hls = epObj.optJSONObject("hls")
+                val hls1080 = normHls(hls?.optStringOrNull("fhd"))
+                val hls720 = normHls(hls?.optStringOrNull("hd"))
+                val hls480 = normHls(hls?.optStringOrNull("sd"))
+                if (hls1080 == null && hls720 == null && hls480 == null) continue
+                val skipsObj = epObj.optJSONObject("skips")
+                val (opStart, opStop) = parseSkipArr(skipsObj, "opening")
+                val (edStart, edStop) = parseSkipArr(skipsObj, "ending")
+                playable.add(
+                    AnimeEpisode(
+                        ordinal = epObj.optDoubleOrNull("episode") ?: epObj.optDoubleOrNull("ordinal"),
+                        name = epObj.optStringOrNull("name"),
+                        hls480 = hls480,
+                        hls720 = hls720,
+                        hls1080 = hls1080,
+                        openingStart = opStart,
+                        openingStop = opStop,
+                        endingStart = edStart,
+                        endingStop = edStop
+                    )
+                )
+            }
+            playable.sortBy { it.ordinal ?: 0.0 }
+            if (playable.isEmpty()) {
+                ApiResult.Err("У релиза AniLibria v3 нет доступных HLS-потоков")
+            } else {
+                ApiResult.Ok(playable)
+            }
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка разбора AniLibria v3: ${e.message}")
+        }
+    }
+
     fun fetchAniLibertyEpisodes(
         title: String,
         englishTitle: String?,
@@ -1562,68 +1649,79 @@ object AnimeApi {
         }
 
         val url = "$BASE_URL/api/v1/anime/releases/$alId"
-        val body = when (val r = getJsonText(url)) {
-            is ApiResult.Ok -> r.value
-            is ApiResult.Err -> return r
+        val primaryRes: ApiResult<List<AnimeEpisode>> = when (val r = getJsonText(url)) {
+            is ApiResult.Err -> r
+            is ApiResult.Ok -> try {
+                val obj = JSONObject(r.value)
+                val arr = obj.optJSONArray("episodes")
+                if (arr == null) {
+                    ApiResult.Err("У релиза AniLiberty нет доступных HLS-потоков")
+                } else {
+                    fun parseSkipInterval(epObj: JSONObject, key: String): Pair<Double?, Double?> {
+                        fun fromObj(o: JSONObject?): Pair<Double?, Double?>? {
+                            if (o == null) return null
+                            val start = o.optDoubleOrNull("start") ?: o.optDoubleOrNull("from")
+                            val stop = o.optDoubleOrNull("stop") ?: o.optDoubleOrNull("end") ?: o.optDoubleOrNull("to")
+                            return if (start != null && stop != null && stop > start) start to stop else null
+                        }
+                        fun fromArr(a: JSONArray?): Pair<Double?, Double?>? {
+                            if (a == null || a.length() < 2) return null
+                            val s = a.optDouble(0, Double.NaN).takeIf { !it.isNaN() && !it.isInfinite() && it >= 0.0 }
+                            val e = a.optDouble(1, Double.NaN).takeIf { !it.isNaN() && !it.isInfinite() && it > 0.0 }
+                            return if (s != null && e != null && e > s) s to e else null
+                        }
+                        fromObj(epObj.optJSONObject(key))?.let { return it }
+                        fromArr(epObj.optJSONArray(key))?.let { return it }
+                        val skipsObj = epObj.optJSONObject("skips")
+                        if (skipsObj != null) {
+                            fromArr(skipsObj.optJSONArray(key))?.let { return it }
+                            fromObj(skipsObj.optJSONObject(key))?.let { return it }
+                        }
+                        return null to null
+                    }
+                    val playable = ArrayList<AnimeEpisode>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val epObj = arr.optJSONObject(i) ?: continue
+                        val hls480 = epObj.optStringOrNull("hls_480")
+                        val hls720 = epObj.optStringOrNull("hls_720")
+                        val hls1080 = epObj.optStringOrNull("hls_1080")
+                        if (hls1080 != null || hls720 != null || hls480 != null) {
+                            val (opStart, opStop) = parseSkipInterval(epObj, "opening")
+                            val (edStart, edStop) = parseSkipInterval(epObj, "ending")
+                            playable.add(
+                                AnimeEpisode(
+                                    ordinal = epObj.optDoubleOrNull("ordinal"),
+                                    name = epObj.optStringOrNull("name"),
+                                    hls480 = hls480,
+                                    hls720 = hls720,
+                                    hls1080 = hls1080,
+                                    openingStart = opStart,
+                                    openingStop = opStop,
+                                    endingStart = edStart,
+                                    endingStop = edStop
+                                )
+                            )
+                        }
+                    }
+                    if (playable.isEmpty()) {
+                        ApiResult.Err("У релиза AniLiberty нет доступных HLS-потоков")
+                    } else {
+                        ApiResult.Ok(playable)
+                    }
+                }
+            } catch (e: Exception) {
+                ApiResult.Err("Ошибка разбора серий AniLiberty: ${e.message}")
+            }
         }
-        return try {
-            val obj = JSONObject(body)
-            val arr = obj.optJSONArray("episodes")
-                ?: return ApiResult.Err("У релиза AniLiberty нет доступных HLS-потоков")
-            fun parseSkipInterval(epObj: JSONObject, key: String): Pair<Double?, Double?> {
-                fun fromObj(o: JSONObject?): Pair<Double?, Double?>? {
-                    if (o == null) return null
-                    val start = o.optDoubleOrNull("start") ?: o.optDoubleOrNull("from")
-                    val stop = o.optDoubleOrNull("stop") ?: o.optDoubleOrNull("end") ?: o.optDoubleOrNull("to")
-                    return if (start != null && stop != null && stop > start) start to stop else null
-                }
-                fun fromArr(a: JSONArray?): Pair<Double?, Double?>? {
-                    if (a == null || a.length() < 2) return null
-                    val s = a.optDouble(0, Double.NaN).takeIf { !it.isNaN() && !it.isInfinite() && it >= 0.0 }
-                    val e = a.optDouble(1, Double.NaN).takeIf { !it.isNaN() && !it.isInfinite() && it > 0.0 }
-                    return if (s != null && e != null && e > s) s to e else null
-                }
-                fromObj(epObj.optJSONObject(key))?.let { return it }
-                fromArr(epObj.optJSONArray(key))?.let { return it }
-                val skipsObj = epObj.optJSONObject("skips")
-                if (skipsObj != null) {
-                    fromArr(skipsObj.optJSONArray(key))?.let { return it }
-                    fromObj(skipsObj.optJSONObject(key))?.let { return it }
-                }
-                return null to null
-            }
-            val playable = ArrayList<AnimeEpisode>(arr.length())
-            for (i in 0 until arr.length()) {
-                val epObj = arr.optJSONObject(i) ?: continue
-                val hls480 = epObj.optStringOrNull("hls_480")
-                val hls720 = epObj.optStringOrNull("hls_720")
-                val hls1080 = epObj.optStringOrNull("hls_1080")
-                if (hls1080 != null || hls720 != null || hls480 != null) {
-                    val (opStart, opStop) = parseSkipInterval(epObj, "opening")
-                    val (edStart, edStop) = parseSkipInterval(epObj, "ending")
-                    playable.add(
-                        AnimeEpisode(
-                            ordinal = epObj.optDoubleOrNull("ordinal"),
-                            name = epObj.optStringOrNull("name"),
-                            hls480 = hls480,
-                            hls720 = hls720,
-                            hls1080 = hls1080,
-                            openingStart = opStart,
-                            openingStop = opStop,
-                            endingStart = edStart,
-                            endingStop = edStop
-                        )
-                    )
-                }
-            }
-            if (playable.isEmpty()) {
-                ApiResult.Err("У релиза AniLiberty нет доступных HLS-потоков")
-            } else {
-                ApiResult.Ok(playable)
-            }
-        } catch (e: Exception) {
-            ApiResult.Err("Ошибка разбора серий AniLiberty: ${e.message}")
+        if (primaryRes is ApiResult.Ok) return primaryRes
+
+        val v3Url = "$ANILIBRIA_V3_BASE_URL/v3/title?id=$alId"
+        val v3Res = getJsonText(v3Url)
+        if (v3Res is ApiResult.Ok) {
+            val parsed = parseAniLibriaV3Episodes(v3Res.value)
+            if (parsed is ApiResult.Ok) return parsed
         }
+        return primaryRes
     }
 
     fun parseDirectLookup(query: String): DirectLookup? {

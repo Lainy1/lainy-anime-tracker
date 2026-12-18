@@ -46,11 +46,6 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         installCrashHandler()
-        try {
-            initMobileAdsSafely(this)
-        } catch (t: Throwable) {
-            Log.e(TAG, "Safe MobileAds.initialize wrapper caught error", t)
-        }
     }
 
     private fun isThirdPartyAdSdkBackgroundCrash(thread: Thread, throwable: Throwable): Boolean {
