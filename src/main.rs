@@ -38,6 +38,114 @@ const TELEGRAM_BOT_USERNAME: &str = "lainy_pay_bot";
 const PLAYER_VAST_TAG_URL: &str = "https://lainy1.github.io/lainy-anime-tracker/vast.xml";
 const CLOUD_PLAYBACK_SYNC_INTERVAL_SECS: u64 = 180;
 
+pub(crate) fn debug_log_path() -> std::path::PathBuf {
+    storage::data_dir().join("lainy_debug.log")
+}
+
+#[cfg(target_os = "windows")]
+fn local_timestamp_ms() -> String {
+    #[repr(C)]
+    struct SystemTimeWin {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+    let mut st = SystemTimeWin {
+        w_year: 0,
+        w_month: 0,
+        w_day_of_week: 0,
+        w_day: 0,
+        w_hour: 0,
+        w_minute: 0,
+        w_second: 0,
+        w_milliseconds: 0,
+    };
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        st.w_year, st.w_month, st.w_day, st.w_hour, st.w_minute, st.w_second, st.w_milliseconds
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+fn local_timestamp_ms() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let days = (total_secs / 86_400) as i64;
+    let rem = total_secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        year, m, d, hh, mm, ss, millis
+    )
+}
+
+pub(crate) fn debug_log(line: &str) {
+    static LOG_FILE: std::sync::OnceLock<Mutex<Option<fs::File>>> = std::sync::OnceLock::new();
+    let formatted = format!("[{}] {}", local_timestamp_ms(), line);
+    println!("{formatted}");
+
+    let mutex = LOG_FILE.get_or_init(|| {
+        let path = debug_log_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let should_truncate = fs::metadata(&path)
+            .map(|m| m.len() > 5 * 1024 * 1024)
+            .unwrap_or(false);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(!should_truncate)
+            .truncate(should_truncate)
+            .open(&path)
+            .ok();
+        Mutex::new(file)
+    });
+
+    if let Ok(mut guard) = mutex.lock() {
+        if guard.is_none() {
+            let path = debug_log_path();
+            *guard = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(true)
+                .open(&path)
+                .ok();
+        }
+        if let Some(ref mut file) = *guard {
+            let _ = writeln!(file, "{formatted}");
+            let _ = file.flush();
+        }
+    }
+}
+
 fn ease_out_cubic(t: f32) -> f32 {
     let x = 1.0 - t.clamp(0.0, 1.0);
     1.0 - x * x * x
@@ -1186,7 +1294,7 @@ impl AniLibertyApp {
                                     } else {
                                         0.0
                                     };
-                                    println!(
+                                    debug_log(&format!(
                                         "[LainyPlayer] event=timecode source={} anime_id={} episode={} sec={} duration={} percent={:.1}% timecode={} immediate={}",
                                         ev.source.as_deref().unwrap_or("unknown"),
                                         active_anime_id,
@@ -1196,7 +1304,7 @@ impl AniLibertyApp {
                                         pct,
                                         format_timecode(ev.time),
                                         ev.immediate
-                                    );
+                                    ));
                                     self.last_player_ep = ev.episode;
                                     self.last_player_pos_sec = ev.time;
                                     if ev.duration > 0 {
@@ -1218,7 +1326,7 @@ impl AniLibertyApp {
                                     } else {
                                         0.0
                                     };
-                                    println!(
+                                    debug_log(&format!(
                                         "[LainyPlayer] event=watched_95 source={} anime_id={} episode={} sec={} duration={} percent={:.1}%",
                                         ev.source.as_deref().unwrap_or("unknown"),
                                         active_anime_id,
@@ -1226,7 +1334,7 @@ impl AniLibertyApp {
                                         ev.time,
                                         ev.duration,
                                         pct
-                                    );
+                                    ));
                                     if ev.episode > 0 {
                                         self.last_player_ep = ev.episode;
                                         if ev.time > 0 {
@@ -1252,7 +1360,7 @@ impl AniLibertyApp {
                                     } else {
                                         100.0
                                     };
-                                    println!(
+                                    debug_log(&format!(
                                         "[LainyPlayer] event=ended source={} anime_id={} episode={} sec={} duration={} percent={:.1}%",
                                         ev.source.as_deref().unwrap_or("unknown"),
                                         active_anime_id,
@@ -1260,7 +1368,7 @@ impl AniLibertyApp {
                                         ev.time,
                                         ev.duration,
                                         pct
-                                    );
+                                    ));
                                     self.last_player_ep = ev.episode;
                                     self.last_player_pos_sec = 0;
                                     if ev.duration > 0 {
@@ -1282,7 +1390,7 @@ impl AniLibertyApp {
                                     } else {
                                         0.0
                                     };
-                                    println!(
+                                    debug_log(&format!(
                                         "[LainyPlayer] event=op_skip source={} anime_id={} episode={} sec={} to_sec={} duration={} percent={:.1}%",
                                         ev.source.as_deref().unwrap_or("unknown"),
                                         active_anime_id,
@@ -1291,7 +1399,7 @@ impl AniLibertyApp {
                                         ev.to_sec,
                                         ev.duration,
                                         pct
-                                    );
+                                    ));
                                 }
                                 "auto_next" => {
                                     let pct = if ev.duration > 0 {
@@ -1299,7 +1407,7 @@ impl AniLibertyApp {
                                     } else {
                                         100.0
                                     };
-                                    println!(
+                                    debug_log(&format!(
                                         "[LainyPlayer] event=auto_next source={} anime_id={} episode={} next_episode={} sec={} duration={} percent={:.1}%",
                                         ev.source.as_deref().unwrap_or("unknown"),
                                         active_anime_id,
@@ -1308,14 +1416,22 @@ impl AniLibertyApp {
                                         ev.time,
                                         ev.duration,
                                         pct
-                                    );
+                                    ));
                                 }
                                 "debug_log" => {
                                     if let Some(m) = ev.message.as_deref() {
-                                        println!("[LainyPlayerJS] {m}");
+                                        if m.starts_with("[Lainy") {
+                                            debug_log(m);
+                                        } else {
+                                            debug_log(&format!("[LainyPlayerJS] {m}"));
+                                        }
                                     }
                                 }
                                 "episode_change" => {
+                                    debug_log(&format!(
+                                        "[LainyPlayer] event=episode_change anime_id={} episode={} voice={:?}",
+                                        active_anime_id, ev.episode, ev.voice
+                                    ));
                                     if let Some(voice_name) =
                                         ev.voice.clone().filter(|v| !v.trim().is_empty())
                                     {
@@ -1335,12 +1451,21 @@ impl AniLibertyApp {
                                     );
                                 }
                                 "voice_change" => {
+                                    debug_log(&format!(
+                                        "[LainyPlayer] event=voice_change anime_id={} episode={} sec={} duration={} voice={:?} save_dub={}",
+                                        active_anime_id,
+                                        ev.episode,
+                                        ev.time,
+                                        ev.duration,
+                                        ev.voice,
+                                        ev.save_dub
+                                    ));
                                     if ev.save_dub {
                                         if let Some(voice_name) = ev.voice.clone().filter(|v| !v.trim().is_empty()) {
                                             self.set_entry_preferred_dub(ctx, voice_name);
                                         }
                                     }
-                                    if ev.episode > 0 {
+                                    if ev.episode > 0 && ev.time > 0 {
                                         self.record_player_progress(
                                             ctx,
                                             ev.episode,
@@ -1369,7 +1494,7 @@ impl AniLibertyApp {
                             }
                         }
                         Err(e) => {
-                            println!("[LainyPlayer] IPC JSON parse error: {e} payload={other}");
+                            debug_log(&format!("[LainyPlayer] IPC JSON parse error: {e} payload={other}"));
                         }
                     }
                 }
@@ -1506,7 +1631,7 @@ impl AniLibertyApp {
                     firebase::save_profile_cache(&self.profile);
                     self.profile_busy = false;
                     let eff_prem = self.profile.is_premium_active();
-                    println!(
+                    debug_log(&format!(
                         "[LainyPremium] PC profile applied: profile_loaded=true is_premium={} tier='{}' permanent={} expires_at_ms={} effectivePremium={} adsAllowed={}",
                         self.profile.is_premium,
                         self.profile.tier,
@@ -1514,7 +1639,7 @@ impl AniLibertyApp {
                         self.profile.expires_at_ms(),
                         eff_prem,
                         self.profile_loaded && !eff_prem,
-                    );
+                    ));
                     if eff_prem {
                         self.payment_poll_until = None;
                         self.payment_next_poll = None;
@@ -1535,10 +1660,10 @@ impl AniLibertyApp {
                 ProfileMsg::Loaded(Err(err)) => {
                     self.profile_busy = false;
                     // Strictly keep profile_loaded=false on error so Yandex Ads NEVER initialize/render before real Firestore load!
-                    println!(
+                    debug_log(&format!(
                         "[LainyPremium] PC profile load FAILED: err='{}' -> keeping profile_loaded={} adsAllowed=false",
                         err, self.profile_loaded
-                    );
+                    ));
                     if self.show_profile_window {
                         self.profile_notice = Some((err, true));
                     }
@@ -2005,6 +2130,7 @@ impl AniLibertyApp {
 
                     match cloud_entries {
                         Some(items) if !items.is_empty() => {
+                            let count = items.len();
                             self.watched = storage::sanitize_and_dedup_watched(items);
                             let _ = storage::save_watched(&self.watched);
                             self.sync_note_buffer_from_watched();
@@ -2018,16 +2144,25 @@ impl AniLibertyApp {
                             let hhmm = local_hh_mm();
                             self.last_sync_hhmm = Some(hhmm.clone());
                             self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
+                            debug_log(&format!(
+                                "[LainySync] pull_success items={} cloud_updated_at={}",
+                                count, cloud_updated_at
+                            ));
                             self.start_ongoing_check(ctx);
                         }
                         _ => {
                             if !self.watched.is_empty() {
+                                debug_log(&format!(
+                                    "[LainySync] pull_empty -> pushing local items={}",
+                                    self.watched.len()
+                                ));
                                 self.is_dirty = true;
                                 self.push_cloud_async(ctx);
                             } else {
                                 let hhmm = local_hh_mm();
                                 self.last_sync_hhmm = Some(hhmm.clone());
                                 self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
+                                debug_log("[LainySync] pull_empty local_empty");
                             }
                         }
                     }
@@ -2041,6 +2176,7 @@ impl AniLibertyApp {
                     let _ = firebase::save_session(&session);
                     self.session = Some(session);
                     self.refresh_profile_async(ctx);
+                    let count = cloud_entries.len();
                     self.watched = storage::sanitize_and_dedup_watched(cloud_entries);
                     let _ = storage::save_watched(&self.watched);
                     self.sync_note_buffer_from_watched();
@@ -2054,6 +2190,10 @@ impl AniLibertyApp {
                     let hhmm = local_hh_mm();
                     self.last_sync_hhmm = Some(hhmm.clone());
                     self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
+                    debug_log(&format!(
+                        "[LainySync] auto_sync_pulled items={} cloud_updated_at={}",
+                        count, cloud_updated_at
+                    ));
                     self.start_ongoing_check(ctx);
                 }
                 FirebaseMsg::AutoSyncUpToDate(session) => {
@@ -2063,6 +2203,10 @@ impl AniLibertyApp {
                     let hhmm = local_hh_mm();
                     self.last_sync_hhmm = Some(hhmm.clone());
                     self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
+                    debug_log(&format!(
+                        "[LainySync] auto_sync_up_to_date local_updated_at={}",
+                        self.local_updated_at
+                    ));
                 }
                 FirebaseMsg::SyncPushSuccess { session, pushed_at } => {
                     self.cloud_busy = false;
@@ -2080,6 +2224,10 @@ impl AniLibertyApp {
                     let hhmm = local_hh_mm();
                     self.last_sync_hhmm = Some(hhmm.clone());
                     self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
+                    debug_log(&format!(
+                        "[LainySync] push_success pushed_at={} local_updated_at={} remaining_dirty={}",
+                        pushed_at, self.local_updated_at, self.is_dirty
+                    ));
                     if self.pending_cloud_flush_after_busy && self.is_dirty {
                         self.pending_cloud_flush_after_busy = false;
                         self.flush_cloud_progress_if_dirty(ctx);
@@ -2088,6 +2236,7 @@ impl AniLibertyApp {
                 FirebaseMsg::SyncError(err) => {
                     self.cloud_busy = false;
                     let clean_err = firebase::sanitize_error_text(&err);
+                    debug_log(&format!("[LainySync] sync_error err='{clean_err}'"));
                     self.cloud_status = Some(format!("Офлайн ({clean_err})"));
                     // Never log out on temporary network error: retry token refresh & sync in background.
                     if firebase::is_network_error(&clean_err) && self.session.is_some() {
@@ -2581,7 +2730,8 @@ impl AniLibertyApp {
                 .or_else(|| (title_key != tc_key).then(|| storage::load_local_playback_timecode(&title_key)).flatten());
             if let Some(local) = local_tc {
                 if local.episode > 0
-                    && (local.updated_at > self.watched[idx].last_watched_at
+                    && (resume_ep == 0
+                        || local.updated_at > self.watched[idx].last_watched_at
                         || (local.episode == resume_ep && local.sec > pos))
                 {
                     resume_ep = local.episode;
@@ -2619,6 +2769,21 @@ impl AniLibertyApp {
                 }
             }
         }
+
+        let pref_dub = self
+            .find_watched_index(&release)
+            .map(|i| self.watched[i].preferred_dub.as_str())
+            .unwrap_or("");
+        debug_log(&format!(
+            "[LainyPlayer] open_detail anime_id={} shikimori_id={:?} title='{}' resume_ep={:?} resume_sec={} timecode={} preferred_dub='{}'",
+            release.id,
+            release.effective_shikimori_id(),
+            release.display_title(),
+            self.pending_resume_episode,
+            self.pending_resume_sec,
+            format_timecode(self.pending_resume_sec),
+            pref_dub
+        ));
 
         self.detail_anim_at = Instant::now();
         self.screen = Screen::Detail(release);
@@ -3300,6 +3465,12 @@ impl AniLibertyApp {
         self.cloud_busy = true;
         self.last_cloud_progress_write = Some(Instant::now());
         self.cloud_status = Some("Сохранение в облако...".to_string());
+        debug_log(&format!(
+            "[LainySync] push_start entries={} push_ts={} has_current_watching={}",
+            entries.len(),
+            push_ts,
+            explicit_current.is_some()
+        ));
 
         thread::spawn(move || {
             match firebase::push_cloud_watched_and_status(
@@ -11664,7 +11835,8 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   let activeKind = null;
   let userSelectedVoice = false;
   let currentEpisode = Math.max(1, Number(state.initialEpisode) || 1);
-  let pendingSeekSec = Math.max(0, parseTimeSec(state.initialTimeSec) || 0);
+  let pendingSeekSec = Math.max(0, Math.floor(parseTimeSec(state.initialTimeSec) || 0));
+  let resumeSeekCompleted = pendingSeekSec <= 2;
   let selectedQuality = 1080;
   let hlsInstance = null;
   let lastProgressMs = 0;
@@ -11678,8 +11850,13 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   let kodikReportedMaxEp = 0;
   let pendingKodikSeekSec = 0;
   let pendingKodikSeekAttempts = 0;
+  let pendingKodikSeekSentAfterPlay = false;
   let lastKodikSeekSentMs = 0;
+  let kodikPlayStarted = false;
+  let kodikLoadStartedMs = 0;
   let pendingKodikAutoPlay = false;
+  let pendingAlSeekSec = 0;
+  let alSeekCleanup = null;
   let kodikEndedForEp = -1;
   let alEndedForEp = -1;
   let kodikLoadSeq = 0;
@@ -11841,21 +12018,112 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     return false;
   }}
 
-  function tryPendingKodikSeek(force) {{
+  function getEffectiveResumeSec(explicitOverride) {{
+    if (explicitOverride !== null && explicitOverride !== undefined) {{
+      const parsed = parseTimeSec(explicitOverride);
+      return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+    }}
+    if (!resumeSeekCompleted && pendingSeekSec > 2) {{
+      return Math.floor(pendingSeekSec);
+    }}
+    if (activeKind === 'kodik' && pendingKodikSeekSec > 2) {{
+      return Math.floor(pendingKodikSeekSec);
+    }}
+    if (activeKind === 'al' && pendingAlSeekSec > 2) {{
+      return Math.floor(pendingAlSeekSec);
+    }}
+    return 0;
+  }}
+
+  function getCurrentPreservableSec() {{
+    if (activeKind === 'al') {{
+      const t = Math.floor(Number(video.currentTime) || 0);
+      if (t > 2) return t;
+    }}
+    if (activeKind === 'kodik') {{
+      const t = Math.floor(Number(kodikCurrentTimeSec) || 0);
+      if (t > 2) return t;
+    }}
+    if (!resumeSeekCompleted && pendingSeekSec > 2) return Math.floor(pendingSeekSec);
+    if (pendingKodikSeekSec > 2) return Math.floor(pendingKodikSeekSec);
+    if (pendingAlSeekSec > 2) return Math.floor(pendingAlSeekSec);
+    return 0;
+  }}
+
+  function markResumeCompleted(sourceKind, trigger, curSec, durSec) {{
+    const target = Math.floor(pendingKodikSeekSec || pendingAlSeekSec || pendingSeekSec || 0);
+    pendingKodikSeekSec = 0;
+    pendingAlSeekSec = 0;
+    pendingSeekSec = 0;
+    resumeSeekCompleted = true;
+    logPlayer(
+      '[LainyPlayer] resume_seek_confirmed source=' + sourceKind
+      + ' trigger=' + (trigger || 'unknown')
+      + ' ep=' + currentEpisode
+      + ' resumeTime=' + target
+      + ' currentTime=' + Math.floor(Number(curSec) || 0)
+      + ' duration=' + Math.floor(Number(durSec) || 0)
+    );
+  }}
+
+  function tryPendingKodikSeek(trigger, force) {{
     if (activeKind !== 'kodik' || pendingKodikSeekSec <= 2) return false;
-    if (kodikDurationSec > 0 && pendingKodikSeekSec >= kodikDurationSec - 2) {{
+    // Ignore short pre-roll ad bumpers (< 120s) inside Kodik so saved resumeTime is not cleared early
+    if (kodikDurationSec >= 120 && pendingKodikSeekSec >= kodikDurationSec - 2) {{
+      logPlayer(
+        '[LainyPlayer] resume_skip_near_end source=kodik trigger=' + (trigger || 'unknown')
+        + ' ep=' + currentEpisode
+        + ' resumeTime=' + Math.floor(pendingKodikSeekSec)
+        + ' currentTime=' + Math.floor(kodikCurrentTimeSec || 0)
+        + ' duration=' + Math.floor(kodikDurationSec)
+      );
       pendingKodikSeekSec = 0;
+      pendingSeekSec = 0;
+      resumeSeekCompleted = true;
+      return false;
+    }}
+    if (kodikDurationSec > 0 && kodikDurationSec < 120 && pendingKodikSeekSec >= kodikDurationSec - 2) {{
+      logPlayer(
+        '[LainyPlayer] resume_wait_ad_bumper source=kodik trigger=' + (trigger || 'unknown')
+        + ' ep=' + currentEpisode
+        + ' resumeTime=' + Math.floor(pendingKodikSeekSec)
+        + ' shortDuration=' + Math.floor(kodikDurationSec)
+      );
       return false;
     }}
     const now = Date.now();
-    if (!force && (now - lastKodikSeekSentMs < 800 || pendingKodikSeekAttempts >= 8)) {{
-      if (pendingKodikSeekAttempts >= 8) pendingKodikSeekSec = 0;
+    if (!force && (now - lastKodikSeekSentMs < 900 || pendingKodikSeekAttempts >= 6)) {{
+      if (kodikPlayStarted && pendingKodikSeekAttempts >= 6) {{
+        logPlayer(
+          '[LainyPlayer] resume_seek_give_up source=kodik trigger=' + (trigger || 'unknown')
+          + ' ep=' + currentEpisode
+          + ' resumeTime=' + Math.floor(pendingKodikSeekSec)
+          + ' currentTime=' + Math.floor(kodikCurrentTimeSec || 0)
+          + ' attempts=' + pendingKodikSeekAttempts
+        );
+        pendingKodikSeekSec = 0;
+        pendingSeekSec = 0;
+        resumeSeekCompleted = true;
+      }}
       return false;
     }}
-    const ok = sendKodikCommand('seek', {{ seconds: Math.floor(pendingKodikSeekSec) }});
+    const targetSec = Math.floor(pendingKodikSeekSec);
+    const ok = sendKodikCommand('seek', {{ seconds: targetSec }});
     if (ok) {{
       lastKodikSeekSentMs = now;
-      pendingKodikSeekAttempts += 1;
+      if (kodikPlayStarted) {{
+        pendingKodikSeekAttempts += 1;
+        pendingKodikSeekSentAfterPlay = true;
+      }}
+      logPlayer(
+        '[LainyPlayer] resume_seek_sent source=kodik trigger=' + (trigger || 'unknown')
+        + ' ep=' + currentEpisode
+        + ' resumeTime=' + targetSec
+        + ' currentTime=' + Math.floor(kodikCurrentTimeSec || 0)
+        + ' duration=' + Math.floor(kodikDurationSec || 0)
+        + ' playStarted=' + kodikPlayStarted
+        + ' attempt=' + pendingKodikSeekAttempts
+      );
     }}
     return ok;
   }}
@@ -12071,7 +12339,8 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       showNotice('Зеркало Kodik: ' + activeKodikMirror);
       const v = voices.find(item => item.id === activeVoiceId);
       if (v && v.kind === 'kodik') {{
-        playKodik(v, true);
+        const preservedSec = getCurrentPreservableSec();
+        playKodik(v, true, {{ resumeTime: preservedSec }});
       }}
     }});
   }}
@@ -12191,6 +12460,11 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
         window.ipc?.postMessage(JSON.stringify(payload));
       }}
     }} catch (_) {{}}
+  }}
+
+  function logPlayer(msg) {{
+    console.log(msg);
+    sendIpc({{ type: 'debug_log', message: String(msg || '') }});
   }}
 
   function showNotice(msg) {{
@@ -12482,14 +12756,14 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
         sendIpc({{
           type: 'voice_change',
           episode: currentEpisode,
-          time: Math.max(0, Math.floor(kodikCurrentTimeSec || 0)),
+          time: getCurrentPreservableSec(),
           duration: Math.max(0, Math.floor(kodikDurationSec || 0)),
           voice: dubToSave,
           save_dub: true,
           browser_url: kodikActiveEmbedUrl || activeKodikSrc || ''
         }});
       }}
-      console.log('[LainyPlayer] kodik_translation_sync id=' + (kodikActiveTranslationId || '') + ' title=' + (kodikActiveTranslationTitle || '') + ' url=' + (kodikActiveEmbedUrl || '') + ' activeVoiceId=' + (activeVoiceId || ''));
+      logPlayer('[LainyPlayer] kodik_translation_sync id=' + (kodikActiveTranslationId || '') + ' title=' + (kodikActiveTranslationTitle || '') + ' url=' + (kodikActiveEmbedUrl || '') + ' activeVoiceId=' + (activeVoiceId || '') + ' resumeTime=' + Math.floor(pendingKodikSeekSec || pendingSeekSec || 0));
     }}
   }}
 
@@ -12656,6 +12930,11 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   }}
 
   function stopHlsVideo() {{
+    if (alSeekCleanup) {{
+      try {{ alSeekCleanup(); }} catch (_) {{}}
+      alSeekCleanup = null;
+    }}
+    pendingAlSeekSec = 0;
     destroyHls();
     try {{
       video.pause();
@@ -12675,7 +12954,9 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     activeKodikSrc = '';
     pendingKodikSeekSec = 0;
     pendingKodikSeekAttempts = 0;
+    pendingKodikSeekSentAfterPlay = false;
     lastKodikSeekSentMs = 0;
+    kodikPlayStarted = false;
     pendingKodikAutoPlay = false;
   }}
 
@@ -12719,48 +13000,98 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (activeStreamKey === streamKey) return;
     activeStreamKey = streamKey;
 
-    const rawSeek = resumeTimeOverride !== null && resumeTimeOverride !== undefined
-      ? parseTimeSec(resumeTimeOverride)
-      : pendingSeekSec;
-    const seekSec = Number.isFinite(rawSeek) && rawSeek > 0 ? rawSeek : 0;
-    pendingSeekSec = 0;
+    const seekSec = getEffectiveResumeSec(resumeTimeOverride);
+    if (resumeTimeOverride === 0) {{
+      pendingSeekSec = 0;
+      resumeSeekCompleted = true;
+    }} else if (seekSec > 2) {{
+      pendingSeekSec = seekSec;
+      resumeSeekCompleted = false;
+    }}
+    pendingAlSeekSec = seekSec > 2 ? seekSec : 0;
     alEndedForEp = -1;
+    lastProgressMs = Date.now();
 
+    if (alSeekCleanup) {{
+      try {{ alSeekCleanup(); }} catch (_) {{}}
+      alSeekCleanup = null;
+    }}
     destroyHls();
+    updateTimecodeBadge(seekSec, 0);
+    logPlayer(
+      '[LainyPlayer] playAniLiberty ep=' + currentEpisode
+      + ' resumeTime=' + seekSec
+      + ' pendingSeekSec=' + pendingSeekSec
+      + ' quality=' + selectedQuality
+    );
+
     let didSeek = false;
     function cleanupSeekListeners() {{
-      video.removeEventListener('loadedmetadata', applySeek);
-      video.removeEventListener('loadeddata', applySeek);
-      video.removeEventListener('canplay', applySeek);
+      video.removeEventListener('loadedmetadata', onLoadedMetadata);
+      video.removeEventListener('loadeddata', onLoadedData);
+      video.removeEventListener('canplay', onCanPlay);
+      if (alSeekCleanup === cleanupSeekListeners) alSeekCleanup = null;
     }}
-    function applySeek() {{
-      if (didSeek || seekSec <= 2) {{
+    function applySeek(triggerName) {{
+      if (didSeek || pendingAlSeekSec <= 2) {{
         cleanupSeekListeners();
         return;
       }}
       if (video.readyState < 1) return;
       try {{
+        const target = Math.floor(pendingAlSeekSec);
         const dur = getVideoDurationSec();
-        if (dur <= 0 || seekSec < dur - 2) {{
-          video.currentTime = seekSec;
+        if (dur > 0 && target >= dur - 2) {{
+          logPlayer(
+            '[LainyPlayer] resume_skip_near_end source=al trigger=' + triggerName
+            + ' ep=' + currentEpisode
+            + ' resumeTime=' + target
+            + ' duration=' + Math.floor(dur)
+          );
+          didSeek = true;
+          pendingAlSeekSec = 0;
+          pendingSeekSec = 0;
+          resumeSeekCompleted = true;
+          cleanupSeekListeners();
+          return;
         }}
+        const beforeSec = Number(video.currentTime) || 0;
+        if (Math.abs(beforeSec - target) > 2) {{
+          video.currentTime = target;
+        }}
+        const afterSec = Number(video.currentTime) || 0;
+        logPlayer(
+          '[LainyPlayer] resume_seek_sent source=al trigger=' + triggerName
+          + ' ep=' + currentEpisode
+          + ' resumeTime=' + target
+          + ' currentTimeBefore=' + Math.floor(beforeSec)
+          + ' currentTime=' + Math.floor(afterSec)
+          + ' duration=' + Math.floor(dur)
+        );
         didSeek = true;
+        pendingAlSeekSec = 0;
+        pendingSeekSec = 0;
+        resumeSeekCompleted = true;
         cleanupSeekListeners();
       }} catch (_) {{}}
     }}
+    function onLoadedMetadata() {{ applySeek('loadedmetadata'); }}
+    function onLoadedData() {{ applySeek('loadeddata'); }}
+    function onCanPlay() {{ applySeek('canplay'); }}
 
     if (seekSec > 2) {{
-      video.addEventListener('loadedmetadata', applySeek);
-      video.addEventListener('loadeddata', applySeek);
-      video.addEventListener('canplay', applySeek);
+      alSeekCleanup = cleanupSeekListeners;
+      video.addEventListener('loadedmetadata', onLoadedMetadata);
+      video.addEventListener('loadeddata', onLoadedData);
+      video.addEventListener('canplay', onCanPlay);
     }}
 
     if (window.Hls && Hls.isSupported()) {{
-      hlsInstance = new Hls();
+      hlsInstance = new Hls(seekSec > 2 ? {{ startPosition: seekSec }} : {{}});
       hlsInstance.loadSource(url);
       hlsInstance.attachMedia(video);
       hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {{
-        applySeek();
+        applySeek('MANIFEST_PARSED');
         if (shouldAutoPlay !== false) {{
           video.play().catch(() => {{}});
         }}
@@ -12816,10 +13147,14 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     qualitySelect.style.display = 'none';
     if (mirrorSelect) mirrorSelect.style.display = 'none';
 
-    const rawSeek = options.resumeTime !== null && options.resumeTime !== undefined
-      ? parseTimeSec(options.resumeTime)
-      : pendingSeekSec;
-    const seekSec = Number.isFinite(rawSeek) && rawSeek > 0 ? Math.floor(rawSeek) : 0;
+    const seekSec = getEffectiveResumeSec(options.resumeTime);
+    if (options.resumeTime === 0) {{
+      pendingSeekSec = 0;
+      resumeSeekCompleted = true;
+    }} else if (seekSec > 2) {{
+      pendingSeekSec = seekSec;
+      resumeSeekCompleted = false;
+    }}
 
     const embedUrl = buildKodikEmbedUrl(voiceObj, currentEpisode, activeKodikMirror, {{
       startFrom: seekSec,
@@ -12829,20 +13164,30 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (!forceReload && activeKodikSrc === embedUrl && kodikFrame.style.display === 'block') {{
       return;
     }}
-    pendingSeekSec = 0;
     activeKodikSrc = embedUrl;
     kodikCurrentTimeSec = 0;
     kodikDurationSec = 0;
     kodikEndedForEp = -1;
     pendingKodikSeekSec = seekSec > 2 ? seekSec : 0;
     pendingKodikSeekAttempts = 0;
+    pendingKodikSeekSentAfterPlay = false;
     lastKodikSeekSentMs = 0;
+    kodikPlayStarted = false;
+    kodikLoadStartedMs = Date.now();
+    lastKodikReportMs = Date.now();
     pendingKodikAutoPlay = !!options.autoPlay;
     const seq = ++kodikLoadSeq;
     kodikFrame.style.display = 'block';
     updateTimecodeBadge(seekSec, 0);
     showStatus('Подключение к плееру Kodik...', false);
-    console.log('[LainyPlayer] playKodik ep=' + currentEpisode + ' voice=' + (voiceObj ? voiceObj.label : '') + ' trId=' + (kodikActiveTranslationId || (voiceObj && voiceObj.translationId) || '') + ' seek=' + seekSec + ' url=' + embedUrl);
+    logPlayer(
+      '[LainyPlayer] playKodik ep=' + currentEpisode
+      + ' voice=' + (voiceObj ? voiceObj.label : '')
+      + ' trId=' + (kodikActiveTranslationId || (voiceObj && voiceObj.translationId) || '')
+      + ' resumeTime=' + seekSec
+      + ' pendingSeekSec=' + pendingSeekSec
+      + ' url=' + embedUrl
+    );
 
     kodikFrame.onload = () => {{
       if (seq === kodikLoadSeq && activeKind === 'kodik') {{
@@ -12857,8 +13202,8 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
         if (pendingKodikSeekSec > 2) {{
           const targetSeek = pendingKodikSeekSec;
           setTimeout(() => {{
-            if (seq === kodikLoadSeq && activeKind === 'kodik' && pendingKodikSeekSec === targetSeek) {{
-              tryPendingKodikSeek(true);
+            if (seq === kodikLoadSeq && activeKind === 'kodik' && pendingKodikSeekSec === targetSeek && !pendingKodikSeekSentAfterPlay) {{
+              tryPendingKodikSeek('iframe_onload', true);
             }}
           }}, 1200);
         }}
@@ -12901,10 +13246,11 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
         ? buildKodikEmbedUrl(v, currentEpisode)
         : (pickHlsUrl(pickAlEpisodeObject(currentEpisode), selectedQuality) || state.kodikBrowserUrl || '');
       const saveDub = !v.isFallback && !isGenericFallbackVoiceLabel(v.label);
+      const preservedForIpc = getEffectiveResumeSec(options.resumeTime);
       sendIpc({{
         type: 'voice_change',
         episode: currentEpisode,
-        time: 0,
+        time: preservedForIpc,
         voice: saveDub ? v.label : null,
         save_dub: saveDub,
         browser_url: browserUrl
@@ -12988,6 +13334,12 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (!nextState || nextState.token !== state.token) return;
     const prevVoice = getActiveVoice();
     state = nextState;
+    if (!hasPlaybackActivity && !resumeSeekCompleted && pendingSeekSec <= 2) {{
+      const nextInitSeek = Math.max(0, Math.floor(parseTimeSec(state.initialTimeSec) || 0));
+      if (nextInitSeek > 2) {{
+        pendingSeekSec = nextInitSeek;
+      }}
+    }}
     if (Array.isArray(state.watchedEpisodes)) {{
       state.watchedEpisodes.forEach(ep => {{
         const n = Number(ep);
@@ -13019,6 +13371,14 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     const prefNow = !userSelectedVoice ? findVoiceByPreferredDub(state.preferredDub) : null;
     const activeStillExists = !!(activeVoiceId && voices.some(v => v.id === activeVoiceId));
     if (!activeStillExists || (!hasPlaybackActivity && prefNow && activeVoiceId !== prefNow.id)) {{
+      logPlayer(
+        '[LainyPlayer] sources_update_reselect ep=' + currentEpisode
+        + ' activeVoiceId=' + (activeVoiceId || '')
+        + ' prefNow=' + (prefNow ? prefNow.label : '')
+        + ' resumeTime=' + getEffectiveResumeSec(undefined)
+        + ' loadingKodik=' + !!state.loadingKodik
+        + ' loadingAl=' + !!state.loadingAl
+      );
       evaluateSelection();
     }} else {{
       renderVoiceSelect();
@@ -13028,6 +13388,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
 
   voiceSelect.addEventListener('change', () => {{
     if (voiceSelect.value && voiceSelect.value !== '__loading_kodik__') {{
+      const preservedSec = getCurrentPreservableSec();
       userSelectedVoice = true;
       const v = voices.find(item => item.id === voiceSelect.value);
       if (v) {{
@@ -13046,10 +13407,18 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
           state.preferredDub = v.label;
         }}
       }}
-      pendingSeekSec = 0;
+      if (preservedSec > 2) {{
+        pendingSeekSec = preservedSec;
+        resumeSeekCompleted = false;
+      }}
+      logPlayer(
+        '[LainyPlayer] voice_select_change ep=' + currentEpisode
+        + ' voice=' + (v ? v.label : '')
+        + ' resumeTime=' + preservedSec
+      );
       cancelAutoNextCountdown(false);
       hideSkipSegmentBtn();
-      activateVoice(voiceSelect.value, {{ userAction: true, forceReload: true }});
+      activateVoice(voiceSelect.value, {{ userAction: true, forceReload: true, resumeTime: preservedSec }});
     }}
   }});
 
@@ -13060,9 +13429,13 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (clamped === currentEpisode) return;
     currentEpisode = clamped;
     pendingSeekSec = 0;
+    resumeSeekCompleted = true;
     pendingKodikSeekSec = 0;
     pendingKodikSeekAttempts = 0;
+    pendingKodikSeekSentAfterPlay = false;
     lastKodikSeekSentMs = 0;
+    kodikPlayStarted = false;
+    pendingAlSeekSec = 0;
     kodikCurrentTimeSec = 0;
     kodikDurationSec = 0;
     kodikEndedForEp = -1;
@@ -13092,7 +13465,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     const bUrl = v && v.kind === 'kodik'
       ? buildKodikEmbedUrl(v, currentEpisode, activeKodikMirror, {{ autoPlay: options.autoPlay !== false }})
       : (pickHlsUrl(pickAlEpisodeObject(currentEpisode), selectedQuality) || state.kodikBrowserUrl || '');
-    console.log('[LainyPlayer] switchEpisode ep=' + currentEpisode + ' voice=' + (effectiveVoiceLabel || (v ? v.label : '')) + ' trId=' + (kodikActiveTranslationId || (v && v.translationId) || '') + ' url=' + bUrl);
+    logPlayer('[LainyPlayer] switchEpisode ep=' + currentEpisode + ' voice=' + (effectiveVoiceLabel || (v ? v.label : '')) + ' trId=' + (kodikActiveTranslationId || (v && v.translationId) || '') + ' url=' + bUrl);
     sendIpc({{
       type: 'episode_change',
       episode: currentEpisode,
@@ -13121,7 +13494,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (q === 1080 || q === 720 || q === 480) {{
       selectedQuality = q;
       if (activeKind === 'al') {{
-        const curSec = Math.max(0, Math.floor(video.currentTime || 0));
+        const curSec = getCurrentPreservableSec();
         const shouldPlay = !video.paused && !video.ended;
         activeStreamKey = '';
         playAniLiberty(curSec, shouldPlay);
@@ -13131,11 +13504,12 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
 
   retryBtn.addEventListener('click', () => {{
     const v = getActiveVoice();
+    const preservedSec = getCurrentPreservableSec();
     if (v && v.kind === 'kodik') {{
-      playKodik(v, true, {{ resumeTime: kodikCurrentTimeSec, autoPlay: true }});
+      playKodik(v, true, {{ resumeTime: preservedSec, autoPlay: true }});
     }} else if (v && v.kind === 'al') {{
       activeStreamKey = '';
-      playAniLiberty(Math.floor(video.currentTime || 0), true);
+      playAniLiberty(preservedSec, true);
     }}
   }});
 
@@ -13180,6 +13554,9 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     const now = Date.now();
     const t = Number(video.currentTime) || 0;
     const dur = getVideoDurationSec();
+    if (pendingAlSeekSec > 2 && t < 10) {{
+      return;
+    }}
     updateTimecodeBadge(t, dur);
     if (t > 0) hasPlaybackActivity = true;
     if (now - lastProgressMs >= 3000) {{
@@ -13396,17 +13773,32 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       }}
     }} else if (key === 'kodik_player_play' || key === 'kodik_player_video_started') {{
       pendingKodikAutoPlay = false;
+      const wasPlayStarted = kodikPlayStarted;
+      kodikPlayStarted = true;
       if (pendingKodikSeekSec > 2 && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {{
-        pendingKodikSeekAttempts = 0;
-        tryPendingKodikSeek(true);
+        if (!wasPlayStarted) {{
+          pendingKodikSeekAttempts = 0;
+        }}
+        if (!pendingKodikSeekSentAfterPlay || (Date.now() - lastKodikSeekSentMs >= 600)) {{
+          const seqAtPlay = kodikLoadSeq;
+          const targetAtPlay = pendingKodikSeekSec;
+          tryPendingKodikSeek(key, true);
+          if (!wasPlayStarted) {{
+            setTimeout(() => {{
+              if (seqAtPlay === kodikLoadSeq && activeKind === 'kodik' && pendingKodikSeekSec === targetAtPlay && kodikCurrentTimeSec < targetAtPlay - 5) {{
+                tryPendingKodikSeek(key + '_followup', true);
+              }}
+            }}, 550);
+          }}
+        }}
       }}
     }} else if (key === 'kodik_player_duration_update') {{
       const dur = parseTimeSec(msg.value && typeof msg.value === 'object' ? (msg.value.duration ?? msg.value.seconds) : msg.value);
       if (Number.isFinite(dur) && dur > 0) {{
         kodikDurationSec = dur;
         updateTimecodeBadge(kodikCurrentTimeSec, kodikDurationSec);
-        if (pendingKodikSeekSec > 2 && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {{
-          tryPendingKodikSeek(false);
+        if (pendingKodikSeekSec > 2 && kodikPlayStarted && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {{
+          tryPendingKodikSeek('kodik_player_duration_update', false);
         }}
         checkWatchedThreshold(currentEpisode, kodikCurrentTimeSec, kodikDurationSec);
       }}
@@ -13423,24 +13815,36 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       if (Number.isFinite(epNum) && epNum > 0) {{
         if (epNum > kodikReportedMaxEp) kodikReportedMaxEp = epNum;
         if (epNum !== currentEpisode) {{
-          currentEpisode = epNum;
-          kodikCurrentTimeSec = 0;
-          kodikDurationSec = 0;
-          kodikEndedForEp = -1;
-          pendingKodikSeekSec = 0;
-          pendingKodikSeekAttempts = 0;
-          autoSkippedOpEp = -1;
-          autoSkippedKodikOpEp = -1;
-          nextEpCancelledForEp = -1;
-          hideSkipSegmentBtn();
-          cancelAutoNextCountdown(false);
-          hasPlaybackActivity = true;
-          updateTimecodeBadge(0, 0);
-          fetchAniSkipTimes(state.shikimoriId, currentEpisode);
-          renderEpisodeSelect();
-          sendIpc({{ type: 'progress', source: 'kodik', episode: currentEpisode, time: 0, duration: 0, immediate: true }});
+          const isEarlySpuriousEp1 = !hasPlaybackActivity && !kodikPlayStarted && epNum === 1 && currentEpisode > 1 && (Date.now() - kodikLoadStartedMs < 2500);
+          if (isEarlySpuriousEp1) {{
+            logPlayer('[LainyPlayer] kodik_current_episode_ignored_early epReported=' + epNum + ' expectedEp=' + currentEpisode + ' resumeTime=' + Math.floor(pendingKodikSeekSec || pendingSeekSec || 0));
+          }} else {{
+            logPlayer('[LainyPlayer] kodik_current_episode_changed from=' + currentEpisode + ' to=' + epNum + ' prevResumeTime=' + Math.floor(pendingKodikSeekSec || 0));
+            currentEpisode = epNum;
+            kodikCurrentTimeSec = 0;
+            kodikDurationSec = 0;
+            kodikEndedForEp = -1;
+            pendingSeekSec = 0;
+            resumeSeekCompleted = true;
+            pendingKodikSeekSec = 0;
+            pendingKodikSeekAttempts = 0;
+            pendingKodikSeekSentAfterPlay = false;
+            autoSkippedOpEp = -1;
+            autoSkippedKodikOpEp = -1;
+            nextEpCancelledForEp = -1;
+            hideSkipSegmentBtn();
+            cancelAutoNextCountdown(false);
+            hasPlaybackActivity = true;
+            updateTimecodeBadge(0, 0);
+            fetchAniSkipTimes(state.shikimoriId, currentEpisode);
+            renderEpisodeSelect();
+            sendIpc({{ type: 'progress', source: 'kodik', episode: currentEpisode, time: 0, duration: 0, immediate: true }});
+          }}
         }} else {{
           renderEpisodeSelect();
+          if (pendingKodikSeekSec > 2 && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {{
+            tryPendingKodikSeek('kodik_player_current_episode', true);
+          }}
         }}
       }}
     }} else if (key === 'kodik_player_time_update' || key === 'kodik_player_time') {{
@@ -13453,12 +13857,22 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       if (!Number.isFinite(sec)) return;
       if (pendingKodikSeekSec > 2) {{
         if (sec >= pendingKodikSeekSec - 5) {{
-          pendingKodikSeekSec = 0;
-        }} else if (sec < 10) {{
-          const sent = tryPendingKodikSeek(false);
-          if (sent && sec < 2) return;
+          markResumeCompleted('kodik', key, sec, kodikDurationSec);
+        }} else if (sec < 12) {{
+          kodikPlayStarted = true;
+          tryPendingKodikSeek(key, false);
+          kodikCurrentTimeSec = sec;
+          if (pendingKodikSeekSec > 2) return;
         }} else {{
+          logPlayer(
+            '[LainyPlayer] resume_seek_abandoned source=kodik trigger=' + key
+            + ' ep=' + currentEpisode
+            + ' resumeTime=' + Math.floor(pendingKodikSeekSec)
+            + ' currentTime=' + Math.floor(sec)
+          );
           pendingKodikSeekSec = 0;
+          pendingSeekSec = 0;
+          resumeSeekCompleted = true;
         }}
       }}
       kodikCurrentTimeSec = sec;
@@ -13487,7 +13901,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
         kodikCurrentTimeSec = sec;
         updateTimecodeBadge(kodikCurrentTimeSec, kodikDurationSec);
         if (pendingKodikSeekSec > 2 && sec >= pendingKodikSeekSec - 5) {{
-          pendingKodikSeekSec = 0;
+          markResumeCompleted('kodik', 'kodik_player_seek', sec, kodikDurationSec);
         }}
         if (sec > 0) hasPlaybackActivity = true;
         checkWatchedThreshold(currentEpisode, sec, kodikDurationSec);
@@ -13569,6 +13983,14 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     }}
   }});
 
+  logPlayer(
+    '[LainyPlayer] init ep=' + currentEpisode
+    + ' resumeTime=' + Math.floor(pendingSeekSec || 0)
+    + ' initialTime=' + Math.floor(state.initialTimeSec || 0)
+    + ' preferredDub=' + String(state.preferredDub || '')
+    + ' loadingAl=' + Boolean(state.loadingAl)
+    + ' loadingKodik=' + Boolean(state.loadingKodik)
+  );
   evaluateSelection();
   if (HAS_LOCAL_SERVER && (state.loadingAl || state.loadingKodik)) {{
     fetch('/state?t=' + encodeURIComponent(String(state.token)) + '&_=' + Date.now())
@@ -13990,6 +14412,11 @@ fn configure_theme(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result<()> {
+    debug_log(&format!(
+        "[LainyPlayer] === Session started v{} log_path={} ===",
+        APP_VERSION_NUM,
+        debug_log_path().display()
+    ));
     let user_data_dir = webview2_user_data_dir();
     let _ = std::fs::create_dir_all(&user_data_dir);
     std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &user_data_dir);

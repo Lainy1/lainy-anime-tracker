@@ -1173,10 +1173,10 @@ pub fn fetch_profile(
     let url = firestore_doc_url(config, &session.user_id);
     let (active, status, body) = authed_call(config, session, "GET", &url, None)?;
     if status == 404 {
-        println!(
+        crate::debug_log(&format!(
             "[LainyPremium] fetch_profile uid={} status=404 (default free) effectivePremium=false",
             session.user_id
-        );
+        ));
         return Ok((active, ProfileData::default()));
     }
     if status >= 400 {
@@ -1212,7 +1212,7 @@ pub fn fetch_profile(
         profile.expires_at,
         now_ms,
     );
-    println!(
+    crate::debug_log(&format!(
         "[LainyPremium] fetch_profile uid={} raw_is_premium={} parsed_is_premium={} raw_tier={} parsed_tier='{}' raw_permanent={} parsed_permanent={} raw_expires_at={} parsed_expires_at_ms={} now_ms={} effectivePremium={}",
         session.user_id,
         raw_is_prem,
@@ -1225,7 +1225,7 @@ pub fn fetch_profile(
         profile.expires_at_ms(),
         now_ms,
         effective_premium,
-    );
+    ));
     Ok((active, profile))
 }
 
