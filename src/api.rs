@@ -2492,13 +2492,13 @@ pub fn fetch_kodik_catalog_with_titles(
                 let host_origin = extract_url_origin(d_url);
                 let (translations, max_eps) = parse_kodik_translations_html(&html, &host_origin);
                 if !translations.is_empty() {
-                    println!(
+                    crate::debug_log(&format!(
                         "[LainyPlayer] fetch_kodik_catalog shikimori_id={} direct=true translations={} max_eps={} embed_url={}",
                         numeric_id,
                         translations.len(),
                         max_eps,
                         d_url
-                    );
+                    ));
                     return Ok(KodikCatalog {
                         browser_url: d_url.clone(),
                         translations,
@@ -2509,12 +2509,12 @@ pub fn fetch_kodik_catalog_with_titles(
     }
     let embed_url = direct_url.clone().unwrap_or_else(|| widget_url.clone());
     let is_movie = embed_url.contains("/video/");
-    println!(
+    crate::debug_log(&format!(
         "[LainyPlayer] fetch_kodik_catalog shikimori_id={} direct={} translations=0 embed_url={}",
         numeric_id,
         direct_url.is_some(),
         embed_url
-    );
+    ));
     Ok(KodikCatalog {
         browser_url: embed_url.clone(),
         translations: vec![KodikTranslation {
