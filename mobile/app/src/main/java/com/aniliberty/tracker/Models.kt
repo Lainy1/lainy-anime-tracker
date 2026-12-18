@@ -267,6 +267,7 @@ data class AnimeEpisode(
 data class KodikTranslation(
     val title: String,
     val embedUrl: String,
+    val translationId: String? = null,
     val episodesCount: Int = 0,
     val isSubtitles: Boolean = false,
     val isMovie: Boolean = false,

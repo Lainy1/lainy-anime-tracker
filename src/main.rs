@@ -2480,7 +2480,7 @@ impl AniLibertyApp {
             Screen::Home => return,
         };
         let clean_dub = dub.trim().to_string();
-        if clean_dub.is_empty() {
+        if clean_dub.is_empty() || clean_dub.to_lowercase() == "kodik (все озвучки)" {
             return;
         }
         let idx = if let Some(i) = self.find_watched_index(&release) {
@@ -10648,6 +10648,103 @@ const SUBFRAME_FULLSCREEN_INIT_JS: &str = r#"(function() {
     }
   }, true);
 
+  // Report active Kodik translation/URL from inside Kodik subframes so auto_next keeps the chosen dub
+  var lastKodikStateSig = '';
+  var kodikStateTimer = null;
+  function isKodikLikeFrame() {
+    try {
+      var h = (window.location && window.location.hostname || '').toLowerCase();
+      if (h.indexOf('kodik') !== -1 || h.indexOf('aniqit') !== -1) return true;
+      return !!document.querySelector('.serial-translations-box select, .movie-translations-box select, .translations-box select');
+    } catch (_) {
+      return false;
+    }
+  }
+  function reportKodikFrameState(force) {
+    if (!isKodikLikeFrame()) return;
+    try {
+      var href = String(window.location.href || '');
+      var baseUrl = href.split('?')[0].split('#')[0];
+      var origin = window.location.origin || 'https://kodikplayer.com';
+      var sel = document.querySelector('.serial-translations-box select, .movie-translations-box select, .translations-box select');
+      var trId = '';
+      var trTitle = '';
+      var trEmbedUrl = '';
+      var list = [];
+      if (sel && sel.options && sel.options.length > 0) {
+        var idx = sel.selectedIndex >= 0 ? sel.selectedIndex : 0;
+        var activeOpt = sel.options[idx] || sel.querySelector('option[selected]');
+        for (var i = 0; i < sel.options.length && i < 60; i++) {
+          var opt = sel.options[i];
+          var oid = String(opt.value || opt.getAttribute('data-translation-id') || '').trim();
+          var mid = String(opt.getAttribute('data-media-id') || opt.getAttribute('data-id') || '').trim();
+          var mhash = String(opt.getAttribute('data-media-hash') || opt.getAttribute('data-hash') || '').trim();
+          var mtype = String(opt.getAttribute('data-media-type') || (sel.closest('.movie-translations-box') ? 'video' : 'serial')).trim();
+          var ttype = String(opt.getAttribute('data-translation-type') || '').toLowerCase();
+          var isSub = ttype.indexOf('sub') !== -1;
+          var otitle = String(opt.getAttribute('data-title') || opt.textContent || '').replace(/\s+/g, ' ').trim();
+          if (isSub && otitle && otitle.toLowerCase().indexOf('субтит') === -1) {
+            otitle = otitle + ' (Субтитры)';
+          }
+          var oembed = (mid && mhash) ? (origin.replace(/\/+$/, '') + '/' + mtype + '/' + mid + '/' + mhash + '/720p') : '';
+          list.push({
+            id: oid,
+            title: otitle,
+            embedUrl: oembed,
+            isMovie: mtype === 'video',
+            isSubtitles: isSub
+          });
+          if (opt === activeOpt) {
+            trId = oid;
+            trTitle = otitle;
+            trEmbedUrl = oembed;
+          }
+        }
+      }
+      if (!trEmbedUrl && (baseUrl.indexOf('/serial/') !== -1 || baseUrl.indexOf('/video/') !== -1 || baseUrl.indexOf('/seria/') !== -1)) {
+        trEmbedUrl = baseUrl;
+      }
+      if (!trId) {
+        try {
+          var usp = new URLSearchParams(window.location.search || '');
+          trId = String(usp.get('translation_id') || '').trim();
+        } catch (_) {}
+      }
+      var payload = {
+        url: href,
+        baseUrl: baseUrl,
+        translationId: trId,
+        translationTitle: trTitle,
+        embedUrl: trEmbedUrl,
+        translations: list
+      };
+      var sig = JSON.stringify([payload.baseUrl, payload.translationId, payload.translationTitle, payload.embedUrl, list.length]);
+      if (!force && sig === lastKodikStateSig) return;
+      lastKodikStateSig = sig;
+      window.top.postMessage({ __lainyKodikState: payload }, '*');
+    } catch (_) {}
+  }
+  function scheduleKodikStateReport() {
+    if (kodikStateTimer) return;
+    kodikStateTimer = setTimeout(function() {
+      kodikStateTimer = null;
+      reportKodikFrameState(false);
+    }, 120);
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function() { reportKodikFrameState(true); }, { once: true });
+  } else {
+    reportKodikFrameState(true);
+  }
+  window.addEventListener('load', function() { reportKodikFrameState(true); });
+  document.addEventListener('change', scheduleKodikStateReport, true);
+  setTimeout(function() { reportKodikFrameState(false); }, 400);
+  setTimeout(function() { reportKodikFrameState(false); }, 1400);
+  try {
+    var trObs = new MutationObserver(scheduleKodikStateReport);
+    trObs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['selected', 'value', 'class'] });
+  } catch (_) {}
+
   // Bidirectional Kodik postMessage relay for nested wrapper frames (e.g. kodik.ydns.eu -> kodikplayer.com)
   window.addEventListener('message', function(e) {
     try {
@@ -10657,6 +10754,10 @@ const SUBFRAME_FULLSCREEN_INIT_JS: &str = r#"(function() {
         try { msg = JSON.parse(msg); } catch (_) { return; }
       }
       if (!msg || typeof msg !== 'object') return;
+      if (msg.__lainyKodikState && window.parent !== window.top) {
+        window.top.postMessage(msg, '*');
+        return;
+      }
       var k = typeof msg.key === 'string' ? msg.key : '';
       if (k === 'kodik_player_api') {
         var frames = document.querySelectorAll('iframe');
@@ -11448,7 +11549,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   </div>
   <div id="stage">
     <video id="hlsVideo" controls playsinline></video>
-    <iframe id="kodikFrame" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="no-referrer-when-downgrade"></iframe>
+    <iframe id="kodikFrame" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="origin"></iframe>
     <button id="skipSegmentBtn" type="button">Пропустить опенинг ⏭</button>
     <div id="nextEpOverlay">
       <span id="nextEpLabel">Следующая серия через 5...</span>
@@ -11571,6 +11672,9 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   let kodikCurrentTimeSec = 0;
   let kodikDurationSec = 0;
   let kodikActiveTranslationId = null;
+  let kodikActiveTranslationTitle = '';
+  let kodikActiveEmbedUrl = '';
+  let kodikDiscoveredTranslations = [];
   let kodikReportedMaxEp = 0;
   let pendingKodikSeekSec = 0;
   let pendingKodikSeekAttempts = 0;
@@ -11744,8 +11848,8 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       return false;
     }}
     const now = Date.now();
-    if (!force && (now - lastKodikSeekSentMs < 800 || pendingKodikSeekAttempts >= 5)) {{
-      if (pendingKodikSeekAttempts >= 5) pendingKodikSeekSec = 0;
+    if (!force && (now - lastKodikSeekSentMs < 800 || pendingKodikSeekAttempts >= 8)) {{
+      if (pendingKodikSeekAttempts >= 8) pendingKodikSeekSec = 0;
       return false;
     }}
     const ok = sendKodikCommand('seek', {{ seconds: Math.floor(pendingKodikSeekSec) }});
@@ -12045,7 +12149,11 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   nextEpNowBtn.addEventListener('click', () => {{
     const nextNum = getNextEpisodeNumber();
     cancelAutoNextCountdown(false);
-    if (nextNum !== null) switchEpisode(nextNum, {{ autoPlay: true }});
+    if (nextNum !== null) {{
+      const curT = activeKind === 'al' ? Math.max(0, Math.floor(Number(video.currentTime) || 0)) : Math.max(0, Math.floor(kodikCurrentTimeSec || 0));
+      const curD = activeKind === 'al' ? Math.max(0, Math.floor(getVideoDurationSec())) : Math.max(0, Math.floor(kodikDurationSec || 0));
+      triggerAutoNextEpisode(nextNum, curT, curD, activeKind || 'unknown');
+    }}
   }});
 
   skipSegmentBtn.addEventListener('click', () => {{
@@ -12124,23 +12232,28 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
         lbl = lbl + ' (Kodik)';
       }}
       const normUrl = rewriteKodikMirror(tr.embedUrl, activeKodikMirror);
+      const trId = tr.translationId !== undefined && tr.translationId !== null && String(tr.translationId).trim() !== ''
+        ? String(tr.translationId).trim()
+        : null;
       list.push({{
-        id: 'kodik:' + idx + ':' + tr.embedUrl,
+        id: 'kodik:' + (trId ? ('tr:' + trId + ':') : (idx + ':')) + tr.embedUrl,
         kind: 'kodik',
         label: lbl,
         embedUrl: normUrl,
+        translationId: trId,
         fallbackEmbedUrl: fallbackFindUrl || normUrl,
         episodesCount: Number(tr.episodesCount) || 0,
         isMovie: !!tr.isMovie,
         isFallback: !!tr.isFallbackFindPlayer
       }});
     }});
-    if (shId > 0 && !list.some(v => v.kind === 'kodik' && (v.isFallback || v.label === 'Kodik (Все озвучки)'))) {{
+    if (shId > 0 && !st.loadingKodik && !list.some(v => v.kind === 'kodik' && (v.isFallback || v.label === 'Kodik (Все озвучки)'))) {{
       list.push({{
         id: 'kodik:all:' + shId,
         kind: 'kodik',
         label: 'Kodik (Все озвучки)',
         embedUrl: fallbackFindUrl,
+        translationId: null,
         fallbackEmbedUrl: mirrorFindUrl,
         episodesCount: 0,
         isMovie: false,
@@ -12159,23 +12272,225 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     return list;
   }}
 
+  function canonicalKodikBaseUrl(rawUrl) {{
+    let s = rewriteKodikMirror(rawUrl || '', activeKodikMirror);
+    if (!s) return '';
+    const q = s.indexOf('?');
+    if (q >= 0) s = s.slice(0, q);
+    const h = s.indexOf('#');
+    if (h >= 0) s = s.slice(0, h);
+    return s.replace(/\/+$/, '');
+  }}
+
+  function isDirectKodikMediaUrl(rawUrl) {{
+    const low = canonicalKodikBaseUrl(rawUrl).toLowerCase();
+    return low.indexOf('/serial/') !== -1 || low.indexOf('/video/') !== -1 || low.indexOf('/seria/') !== -1;
+  }}
+
+  function isGenericFallbackVoiceLabel(lbl) {{
+    const s = String(lbl || '').trim().toLowerCase();
+    return !s || s === 'kodik (все озвучки)' || s === 'kodik';
+  }}
+
+  function normalizeDubKey(raw) {{
+    return String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s*\(субтитры\)\s*/g, '')
+      .replace(/\s*\(kodik\)\s*/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }}
+
   function findVoiceByPreferredDub(pref) {{
     const p = (pref || '').trim().toLowerCase();
-    if (!p) return null;
-    let found = voices.find(v => v.label.trim().toLowerCase() === p);
+    if (!p || isGenericFallbackVoiceLabel(p)) return null;
+    let found = voices.find(v => !v.isFallback && v.label.trim().toLowerCase() === p);
     if (found) return found;
     if ((p.indexOf('anilibria') !== -1 || p.indexOf('aniliberty') !== -1) && p.indexOf('kodik') === -1) {{
       found = voices.find(v => v.kind === 'al');
       if (found) return found;
     }}
-    const basePref = p.replace(/\s*\(субтитры\)\s*/g, '').replace(/\s*\(kodik\)\s*/g, '').trim();
+    const basePref = normalizeDubKey(p);
     if (basePref) {{
       found = voices.find(v => {{
-        const vl = v.label.trim().toLowerCase();
+        if (v.isFallback) return false;
+        const vl = normalizeDubKey(v.label);
         return vl === basePref || vl.indexOf(basePref) === 0 || basePref.indexOf(vl) === 0;
       }});
     }}
     return found || null;
+  }}
+
+  function findMatchingKodikVoice(trId, trTitle, trEmbedUrl) {{
+    const cleanId = trId !== undefined && trId !== null ? String(trId).trim() : '';
+    if (cleanId) {{
+      const byId = voices.find(v => v.kind === 'kodik' && !v.isFallback && v.translationId && String(v.translationId) === cleanId);
+      if (byId) return byId;
+    }}
+    const baseTarget = canonicalKodikBaseUrl(trEmbedUrl);
+    if (baseTarget && isDirectKodikMediaUrl(baseTarget)) {{
+      const byUrl = voices.find(v => v.kind === 'kodik' && !v.isFallback && canonicalKodikBaseUrl(v.embedUrl) === baseTarget);
+      if (byUrl) return byUrl;
+    }}
+    const cleanTitle = String(trTitle || '').trim();
+    if (cleanTitle && !isGenericFallbackVoiceLabel(cleanTitle)) {{
+      const tLow = cleanTitle.toLowerCase();
+      let byTitle = voices.find(v => v.kind === 'kodik' && !v.isFallback && v.label.trim().toLowerCase() === tLow);
+      if (byTitle) return byTitle;
+      const tKey = normalizeDubKey(cleanTitle);
+      if (tKey) {{
+        byTitle = voices.find(v => v.kind === 'kodik' && !v.isFallback && normalizeDubKey(v.label) === tKey);
+        if (byTitle) return byTitle;
+      }}
+    }}
+    return null;
+  }}
+
+  function findDiscoveredKodikTranslation(trId, trTitle, trEmbedUrl) {{
+    const list = Array.isArray(kodikDiscoveredTranslations) ? kodikDiscoveredTranslations : [];
+    if (list.length === 0) return null;
+    const cleanId = trId !== undefined && trId !== null ? String(trId).trim() : '';
+    if (cleanId) {{
+      const byId = list.find(t => t && t.id && String(t.id) === cleanId);
+      if (byId) return byId;
+    }}
+    const baseTarget = canonicalKodikBaseUrl(trEmbedUrl);
+    if (baseTarget && isDirectKodikMediaUrl(baseTarget)) {{
+      const byUrl = list.find(t => t && canonicalKodikBaseUrl(t.embedUrl) === baseTarget);
+      if (byUrl) return byUrl;
+    }}
+    const cleanTitle = String(trTitle || '').trim();
+    if (cleanTitle && !isGenericFallbackVoiceLabel(cleanTitle)) {{
+      const tKey = normalizeDubKey(cleanTitle);
+      const byTitle = list.find(t => t && t.title && (t.title.trim().toLowerCase() === cleanTitle.toLowerCase() || (tKey && normalizeDubKey(t.title) === tKey)));
+      if (byTitle) return byTitle;
+    }}
+    return null;
+  }}
+
+  function resolveEffectiveKodikVoice(voiceObj) {{
+    let baseUrl = voiceObj ? (voiceObj.embedUrl || '') : '';
+    let trId = (voiceObj && !voiceObj.isFallback && voiceObj.translationId)
+      ? String(voiceObj.translationId).trim()
+      : (kodikActiveTranslationId ? String(kodikActiveTranslationId).trim() : '');
+    let trTitle = (voiceObj && !voiceObj.isFallback)
+      ? voiceObj.label
+      : (!isGenericFallbackVoiceLabel(kodikActiveTranslationTitle) ? kodikActiveTranslationTitle : '');
+    let isMovie = !!(voiceObj && voiceObj.isMovie);
+    let isFallback = !!(voiceObj && voiceObj.isFallback);
+
+    const matchedVoice = findMatchingKodikVoice(trId, trTitle, kodikActiveEmbedUrl);
+    if (matchedVoice && (isFallback || (trId && voiceObj && voiceObj.translationId && String(voiceObj.translationId) !== trId))) {{
+      baseUrl = matchedVoice.embedUrl || baseUrl;
+      trId = matchedVoice.translationId || trId;
+      trTitle = matchedVoice.label || trTitle;
+      isMovie = !!matchedVoice.isMovie;
+      isFallback = false;
+    }} else if (isFallback || (trId && voiceObj && voiceObj.translationId && String(voiceObj.translationId) !== trId)) {{
+      const disc = findDiscoveredKodikTranslation(trId, trTitle, kodikActiveEmbedUrl);
+      if (disc && isDirectKodikMediaUrl(disc.embedUrl)) {{
+        baseUrl = disc.embedUrl;
+        trId = disc.id || trId;
+        trTitle = disc.title || trTitle;
+        isMovie = !!disc.isMovie || baseUrl.toLowerCase().indexOf('/video/') !== -1;
+        isFallback = false;
+      }} else if (isDirectKodikMediaUrl(kodikActiveEmbedUrl)) {{
+        baseUrl = kodikActiveEmbedUrl;
+        isMovie = baseUrl.toLowerCase().indexOf('/video/') !== -1;
+        isFallback = false;
+      }}
+    }}
+    return {{ baseUrl, translationId: trId || null, translationTitle: trTitle, isMovie, isFallback }};
+  }}
+
+  function extractKodikTranslationFromPayload(val) {{
+    if (!val || typeof val !== 'object') return null;
+    const trObj = (val.translation && typeof val.translation === 'object') ? val.translation : null;
+    const rawId = val.translation_id ?? val.translationId ?? (trObj ? (trObj.id ?? trObj.translation_id) : null);
+    const trId = (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') ? String(rawId).trim() : '';
+    const rawTitle = (trObj && (trObj.title || trObj.name))
+      || val.translation_title
+      || val.translationTitle
+      || (typeof val.translation === 'string' ? val.translation : '')
+      || '';
+    const trTitle = String(rawTitle || '').trim();
+    let trEmbedUrl = '';
+    const rawLink = val.link || val.url || val.embed_url || val.embedUrl || (trObj && (trObj.link || trObj.url)) || '';
+    if (rawLink && isDirectKodikMediaUrl(String(rawLink))) {{
+      trEmbedUrl = canonicalKodikBaseUrl(String(rawLink));
+    }} else if (val.media_id && val.media_hash) {{
+      const mtype = String(val.media_type || 'serial').trim() || 'serial';
+      trEmbedUrl = 'https://kodikplayer.com/' + mtype + '/' + String(val.media_id).trim() + '/' + String(val.media_hash).trim() + '/720p';
+    }}
+    if (!trId && !trTitle && !trEmbedUrl) return null;
+    return {{ trId, trTitle, trEmbedUrl }};
+  }}
+
+  function syncKodikTranslationSelection(trId, trTitle, trEmbedUrl, discoveredList) {{
+    if (Array.isArray(discoveredList) && discoveredList.length > 0) {{
+      kodikDiscoveredTranslations = discoveredList.filter(t => t && (t.id || t.embedUrl || t.title));
+    }}
+    if (activeKind !== 'kodik') return;
+    const cleanId = trId !== undefined && trId !== null ? String(trId).trim() : '';
+    const cleanTitle = String(trTitle || '').trim();
+    const cleanUrl = isDirectKodikMediaUrl(trEmbedUrl) ? canonicalKodikBaseUrl(trEmbedUrl) : '';
+    let changed = false;
+
+    if (cleanId && kodikActiveTranslationId !== cleanId) {{
+      kodikActiveTranslationId = cleanId;
+      changed = true;
+    }}
+    if (cleanTitle && !isGenericFallbackVoiceLabel(cleanTitle) && kodikActiveTranslationTitle !== cleanTitle) {{
+      kodikActiveTranslationTitle = cleanTitle;
+      changed = true;
+    }}
+    if (cleanUrl && kodikActiveEmbedUrl !== cleanUrl) {{
+      kodikActiveEmbedUrl = cleanUrl;
+      changed = true;
+    }}
+
+    const matchedVoice = findMatchingKodikVoice(kodikActiveTranslationId, kodikActiveTranslationTitle, kodikActiveEmbedUrl);
+    if (matchedVoice) {{
+      if (matchedVoice.translationId) kodikActiveTranslationId = matchedVoice.translationId;
+      if (!isGenericFallbackVoiceLabel(matchedVoice.label)) kodikActiveTranslationTitle = matchedVoice.label;
+      if (isDirectKodikMediaUrl(matchedVoice.embedUrl)) kodikActiveEmbedUrl = canonicalKodikBaseUrl(matchedVoice.embedUrl);
+      if (activeVoiceId !== matchedVoice.id) {{
+        activeVoiceId = matchedVoice.id;
+        userSelectedVoice = true;
+        state.preferredDub = matchedVoice.label;
+        renderVoiceSelect();
+        renderEpisodeSelect();
+        changed = true;
+      }}
+    }} else if (kodikActiveTranslationId || kodikActiveTranslationTitle) {{
+      const disc = findDiscoveredKodikTranslation(kodikActiveTranslationId, kodikActiveTranslationTitle, kodikActiveEmbedUrl);
+      if (disc) {{
+        if (disc.id) kodikActiveTranslationId = String(disc.id).trim();
+        if (disc.title && !isGenericFallbackVoiceLabel(disc.title)) kodikActiveTranslationTitle = disc.title;
+        if (isDirectKodikMediaUrl(disc.embedUrl)) kodikActiveEmbedUrl = canonicalKodikBaseUrl(disc.embedUrl);
+      }}
+    }}
+
+    if (changed) {{
+      const dubToSave = (matchedVoice && !matchedVoice.isFallback)
+        ? matchedVoice.label
+        : (!isGenericFallbackVoiceLabel(kodikActiveTranslationTitle) ? kodikActiveTranslationTitle : '');
+      if (dubToSave && state.preferredDub !== dubToSave) {{
+        state.preferredDub = dubToSave;
+        userSelectedVoice = true;
+        sendIpc({{
+          type: 'voice_change',
+          episode: currentEpisode,
+          time: Math.max(0, Math.floor(kodikCurrentTimeSec || 0)),
+          duration: Math.max(0, Math.floor(kodikDurationSec || 0)),
+          voice: dubToSave,
+          save_dub: true,
+          browser_url: kodikActiveEmbedUrl || activeKodikSrc || ''
+        }});
+      }}
+      console.log('[LainyPlayer] kodik_translation_sync id=' + (kodikActiveTranslationId || '') + ' title=' + (kodikActiveTranslationTitle || '') + ' url=' + (kodikActiveEmbedUrl || '') + ' activeVoiceId=' + (activeVoiceId || ''));
+    }}
   }}
 
   function getActiveVoice() {{
@@ -12460,7 +12775,8 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
 
   function buildKodikEmbedUrl(voiceObj, epNum, mirrorHost, opts) {{
     const options = opts || {{}};
-    let base = rewriteKodikMirror(voiceObj.embedUrl || '', mirrorHost || activeKodikMirror);
+    const eff = resolveEffectiveKodikVoice(voiceObj);
+    let base = rewriteKodikMirror(eff.baseUrl || '', mirrorHost || activeKodikMirror);
     if (!base) return '';
     const isYdns = base.toLowerCase().indexOf('kodik.ydns.eu') !== -1;
     const qIdx = base.indexOf('?');
@@ -12469,18 +12785,18 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       keptParts = base.slice(qIdx + 1).split('&').filter(p => {{
         if (!p) return false;
         const k = p.split('=')[0].toLowerCase();
-        return k !== 'episode' && k !== 'start_from' && k !== 'auto_play' && k !== 'autoplay' && k !== 'translation_id';
+        return k !== 'episode' && k !== 'start_from' && k !== 'auto_play' && k !== 'autoplay' && k !== 'translation_id' && k !== 'hide_selectors';
       }});
       base = base.slice(0, qIdx);
     }}
-    if (!voiceObj.isMovie) {{
+    if (!eff.isMovie) {{
       keptParts.push('episode=' + encodeURIComponent(String(epNum)));
-      if (!isYdns && !voiceObj.isFallback && !keptParts.some(p => p.toLowerCase().indexOf('season=') === 0)) {{
+      if (!isYdns && !eff.isFallback && !keptParts.some(p => p.toLowerCase().indexOf('season=') === 0)) {{
         keptParts.push('season=1');
       }}
     }}
-    if (kodikActiveTranslationId && (voiceObj.isFallback || isYdns)) {{
-      keptParts.push('translation_id=' + encodeURIComponent(String(kodikActiveTranslationId)));
+    if (eff.translationId) {{
+      keptParts.push('translation_id=' + encodeURIComponent(String(eff.translationId)));
     }}
     const startSec = Math.max(0, Math.floor(Number(options.startFrom) || 0));
     if (startSec > 2) {{
@@ -12488,9 +12804,6 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     }}
     if (options.autoPlay) {{
       keptParts.push('auto_play=true');
-    }}
-    if (!voiceObj.isFallback && !isYdns && !keptParts.some(p => p.toLowerCase().indexOf('hide_selectors=') === 0)) {{
-      keptParts.push('hide_selectors=true');
     }}
     return keptParts.length ? (base + '?' + keptParts.join('&')) : base;
   }}
@@ -12507,7 +12820,6 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       ? parseTimeSec(options.resumeTime)
       : pendingSeekSec;
     const seekSec = Number.isFinite(rawSeek) && rawSeek > 0 ? Math.floor(rawSeek) : 0;
-    pendingSeekSec = 0;
 
     const embedUrl = buildKodikEmbedUrl(voiceObj, currentEpisode, activeKodikMirror, {{
       startFrom: seekSec,
@@ -12517,6 +12829,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (!forceReload && activeKodikSrc === embedUrl && kodikFrame.style.display === 'block') {{
       return;
     }}
+    pendingSeekSec = 0;
     activeKodikSrc = embedUrl;
     kodikCurrentTimeSec = 0;
     kodikDurationSec = 0;
@@ -12529,6 +12842,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     kodikFrame.style.display = 'block';
     updateTimecodeBadge(seekSec, 0);
     showStatus('Подключение к плееру Kodik...', false);
+    console.log('[LainyPlayer] playKodik ep=' + currentEpisode + ' voice=' + (voiceObj ? voiceObj.label : '') + ' trId=' + (kodikActiveTranslationId || (voiceObj && voiceObj.translationId) || '') + ' seek=' + seekSec + ' url=' + embedUrl);
 
     kodikFrame.onload = () => {{
       if (seq === kodikLoadSeq && activeKind === 'kodik') {{
@@ -12563,6 +12877,18 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (!v) return;
     activeVoiceId = v.id;
     activeKind = v.kind;
+    if (v.kind === 'kodik') {{
+      if (!v.isFallback) {{
+        if (v.translationId) kodikActiveTranslationId = String(v.translationId).trim();
+        else if (options.userAction) kodikActiveTranslationId = null;
+        kodikActiveTranslationTitle = v.label;
+        kodikActiveEmbedUrl = isDirectKodikMediaUrl(v.embedUrl) ? canonicalKodikBaseUrl(v.embedUrl) : '';
+      }} else if (options.userAction) {{
+        kodikActiveTranslationId = null;
+        kodikActiveTranslationTitle = '';
+        kodikActiveEmbedUrl = '';
+      }}
+    }}
     renderVoiceSelect();
     renderEpisodeSelect();
     if (v.kind === 'al') {{
@@ -12574,12 +12900,13 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       const browserUrl = v.kind === 'kodik'
         ? buildKodikEmbedUrl(v, currentEpisode)
         : (pickHlsUrl(pickAlEpisodeObject(currentEpisode), selectedQuality) || state.kodikBrowserUrl || '');
+      const saveDub = !v.isFallback && !isGenericFallbackVoiceLabel(v.label);
       sendIpc({{
         type: 'voice_change',
         episode: currentEpisode,
         time: 0,
-        voice: v.label,
-        save_dub: true,
+        voice: saveDub ? v.label : null,
+        save_dub: saveDub,
         browser_url: browserUrl
       }});
     }}
@@ -12599,7 +12926,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       return;
     }}
 
-    if (!userSelectedVoice && !preferredWaitExpired && (state.preferredDub || '').trim() && (state.loadingAl || state.loadingKodik)) {{
+    if (!userSelectedVoice && !preferredWaitExpired && (state.preferredDub || '').trim() && !isGenericFallbackVoiceLabel(state.preferredDub) && (state.loadingAl || state.loadingKodik)) {{
       const elapsed = Date.now() - openedAtMs;
       const waitMs = Math.max(0, 2500 - elapsed);
       if (waitMs > 0) {{
@@ -12627,6 +12954,10 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     }}
 
     const hasShikimoriId = Number(state.shikimoriId) > 0;
+    if (hasShikimoriId && state.loadingKodik && !activeVoiceId) {{
+      showStatus('Загрузка плеера Kodik...', false);
+      return;
+    }}
     if (!hasShikimoriId) {{
       if (state.loadingKodik) {{
         showStatus('Поиск Shikimori ID и озвучек...', false);
@@ -12655,6 +12986,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
 
   window.__lainyUpdateSources = function(nextState) {{
     if (!nextState || nextState.token !== state.token) return;
+    const prevVoice = getActiveVoice();
     state = nextState;
     if (Array.isArray(state.watchedEpisodes)) {{
       state.watchedEpisodes.forEach(ep => {{
@@ -12664,6 +12996,25 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     }}
     if (isAdsBlocked() && adActive && adFinishFn) adFinishFn();
     voices = buildVoices(state);
+    if (activeVoiceId && !voices.some(v => v.id === activeVoiceId) && prevVoice) {{
+      let rematched = null;
+      if (prevVoice.kind === 'al') {{
+        rematched = voices.find(v => v.kind === 'al') || null;
+      }} else if (prevVoice.kind === 'kodik') {{
+        rematched = findMatchingKodikVoice(
+          kodikActiveTranslationId || prevVoice.translationId,
+          kodikActiveTranslationTitle || (prevVoice.isFallback ? '' : prevVoice.label),
+          kodikActiveEmbedUrl || prevVoice.embedUrl
+        );
+        if (!rematched && prevVoice.isFallback) {{
+          rematched = voices.find(v => v.kind === 'kodik' && v.isFallback) || null;
+        }}
+      }}
+      if (rematched) {{
+        activeVoiceId = rematched.id;
+        activeKind = rematched.kind;
+      }}
+    }}
     renderEpisodeSelect();
     const prefNow = !userSelectedVoice ? findVoiceByPreferredDub(state.preferredDub) : null;
     const activeStillExists = !!(activeVoiceId && voices.some(v => v.id === activeVoiceId));
@@ -12678,9 +13029,23 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   voiceSelect.addEventListener('change', () => {{
     if (voiceSelect.value && voiceSelect.value !== '__loading_kodik__') {{
       userSelectedVoice = true;
-      kodikActiveTranslationId = null;
       const v = voices.find(item => item.id === voiceSelect.value);
-      if (v) state.preferredDub = v.label;
+      if (v) {{
+        if (v.kind === 'kodik') {{
+          if (!v.isFallback) {{
+            kodikActiveTranslationId = v.translationId ? String(v.translationId).trim() : null;
+            kodikActiveTranslationTitle = v.label;
+            kodikActiveEmbedUrl = isDirectKodikMediaUrl(v.embedUrl) ? canonicalKodikBaseUrl(v.embedUrl) : '';
+            state.preferredDub = v.label;
+          }} else {{
+            kodikActiveTranslationId = null;
+            kodikActiveTranslationTitle = '';
+            kodikActiveEmbedUrl = '';
+          }}
+        }} else {{
+          state.preferredDub = v.label;
+        }}
+      }}
       pendingSeekSec = 0;
       cancelAutoNextCountdown(false);
       hideSkipSegmentBtn();
@@ -12707,20 +13072,32 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     nextEpCancelledForEp = -1;
     cancelAutoNextCountdown(false);
     hideSkipSegmentBtn();
-    const v = getActiveVoice();
+    let v = getActiveVoice();
+    if (v && v.kind === 'kodik') {{
+      const matched = findMatchingKodikVoice(kodikActiveTranslationId, kodikActiveTranslationTitle, kodikActiveEmbedUrl);
+      if (matched && (v.isFallback || matched.id === v.id)) {{
+        v = matched;
+        activeVoiceId = matched.id;
+      }}
+    }}
+    const effectiveVoiceLabel = v
+      ? (!v.isFallback ? v.label : (!isGenericFallbackVoiceLabel(kodikActiveTranslationTitle) ? kodikActiveTranslationTitle : null))
+      : null;
     if (v) {{
       userSelectedVoice = true;
-      state.preferredDub = v.label;
+      if (effectiveVoiceLabel) state.preferredDub = effectiveVoiceLabel;
     }}
+    renderVoiceSelect();
     renderEpisodeSelect();
     const bUrl = v && v.kind === 'kodik'
       ? buildKodikEmbedUrl(v, currentEpisode, activeKodikMirror, {{ autoPlay: options.autoPlay !== false }})
       : (pickHlsUrl(pickAlEpisodeObject(currentEpisode), selectedQuality) || state.kodikBrowserUrl || '');
+    console.log('[LainyPlayer] switchEpisode ep=' + currentEpisode + ' voice=' + (effectiveVoiceLabel || (v ? v.label : '')) + ' trId=' + (kodikActiveTranslationId || (v && v.translationId) || '') + ' url=' + bUrl);
     sendIpc({{
       type: 'episode_change',
       episode: currentEpisode,
       time: 0,
-      voice: v ? v.label : null,
+      voice: effectiveVoiceLabel,
       browser_url: bUrl
     }});
     if (v) {{
@@ -12970,6 +13347,11 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       sendIpc(e.data.__lainyFs);
       return;
     }}
+    if (e.data && typeof e.data === 'object' && e.data.__lainyKodikState) {{
+      const ks = e.data.__lainyKodikState;
+      syncKodikTranslationSelection(ks.translationId, ks.translationTitle, ks.embedUrl || ks.baseUrl, ks.translations);
+      return;
+    }}
     const rawType = typeof e.data;
     let rawPreview = '';
     try {{
@@ -13001,11 +13383,21 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
 
     if (key.indexOf('kodik_player_') === 0) {{
       hideStatus();
+      const trInfo = extractKodikTranslationFromPayload(msg.value && typeof msg.value === 'object' ? msg.value : msg);
+      if (trInfo) {{
+        syncKodikTranslationSelection(trInfo.trId, trInfo.trTitle, trInfo.trEmbedUrl, null);
+      }}
     }}
 
-    if (key === 'kodik_player_play' || key === 'kodik_player_video_started') {{
+    if (key === 'kodik_player_translation_changed' || key === 'kodik_player_change_translation' || key === 'kodik_player_translation') {{
+      const trInfo = extractKodikTranslationFromPayload(msg.value && typeof msg.value === 'object' ? msg.value : msg);
+      if (trInfo) {{
+        syncKodikTranslationSelection(trInfo.trId, trInfo.trTitle, trInfo.trEmbedUrl, null);
+      }}
+    }} else if (key === 'kodik_player_play' || key === 'kodik_player_video_started') {{
       pendingKodikAutoPlay = false;
       if (pendingKodikSeekSec > 2 && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {{
+        pendingKodikSeekAttempts = 0;
         tryPendingKodikSeek(true);
       }}
     }} else if (key === 'kodik_player_duration_update') {{
@@ -13023,10 +13415,6 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       const epVal = valObj ? (valObj.episode ?? valObj.number) : msg.value;
       const epNum = Number(epVal);
       if (valObj) {{
-        const trId = valObj.translation_id ?? (valObj.translation && valObj.translation.id);
-        if (trId !== undefined && trId !== null && String(trId).trim() !== '') {{
-          kodikActiveTranslationId = String(trId).trim();
-        }}
         const tot = Number(valObj.episodes_count ?? valObj.total_episodes ?? valObj.count);
         if (Number.isFinite(tot) && tot > kodikReportedMaxEp) {{
           kodikReportedMaxEp = tot;
