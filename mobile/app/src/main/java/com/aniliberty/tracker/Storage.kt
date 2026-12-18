@@ -268,7 +268,10 @@ object Storage {
         for (i in entries.indices) {
             val e = entries[i]
             val key = playbackTimecodeKey(e.id, e.source, e.shikimoriId, e.title)
-            val local = loadLocalPlaybackTimecode(context, key) ?: continue
+            val titleKey = "t:${normalizeTitleKey(e.title)}"
+            val local = loadLocalPlaybackTimecode(context, key)
+                ?: (if (titleKey != key) loadLocalPlaybackTimecode(context, titleKey) else null)
+                ?: continue
             if (local.updatedAt > e.lastWatchedAt ||
                 (local.updatedAt == e.lastWatchedAt && local.episode == e.currentEpisode && local.sec > e.effectivePositionSec())
             ) {

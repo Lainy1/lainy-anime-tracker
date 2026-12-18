@@ -830,7 +830,7 @@ impl ProfileData {
     }
 
     pub fn is_premium_active(&self) -> bool {
-        crate::models::is_subscription_premium(
+        crate::models::is_user_premium(
             self.is_premium,
             self.permanent,
             &self.tier,
@@ -1005,12 +1005,93 @@ fn fv_string(fields: &serde_json::Value, key: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+fn parse_iso8601_to_unix_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    // Expect at least "YYYY-MM-DDTHH:MM:SS"
+    if s.len() < 19 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
+        || bytes[13] != b':' || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let minute: i64 = s[14..16].parse().ok()?;
+    let second: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let mut rest = &s[19..];
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits: String = after_dot.chars().take_while(|c| c.is_ascii_digit()).collect();
+        rest = &after_dot[digits.len()..];
+        if !digits.is_empty() {
+            let ms_str = match digits.len() {
+                1 => format!("{digits}00"),
+                2 => format!("{digits}0"),
+                _ => digits[0..3].to_string(),
+            };
+            millis = ms_str.parse::<i64>().unwrap_or(0);
+        }
+    }
+    let tz_offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else if (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 6 && rest.as_bytes()[3] == b':' {
+        let sign: i64 = if rest.starts_with('+') { 1 } else { -1 };
+        let tz_h: i64 = rest[1..3].parse().ok()?;
+        let tz_m: i64 = rest[4..6].parse().ok()?;
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        0
+    };
+    // Howard Hinnant civil_from_days inverse: days since 1970-01-01
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + hour * 3600 + minute * 60 + second - tz_offset_secs;
+    if secs < 0 {
+        return None;
+    }
+    Some((secs as u64).saturating_mul(1000).saturating_add(millis.max(0) as u64))
+}
+
+fn parse_numeric_u64_str(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(n) = trimmed.parse::<u64>() {
+        return Some(n);
+    }
+    if let Ok(f) = trimmed.parse::<f64>() {
+        if f.is_finite() && f >= 0.0 {
+            return Some(f as u64);
+        }
+    }
+    None
+}
+
 fn fv_int(fields: &serde_json::Value, key: &str) -> Option<u64> {
     let field = fields.get(key)?;
     if let Some(v) = field.get("integerValue") {
         if let Some(n) = v
             .as_str()
-            .and_then(|s| s.trim().parse::<u64>().ok())
+            .and_then(parse_numeric_u64_str)
             .or_else(|| v.as_u64())
         {
             return Some(n);
@@ -1020,17 +1101,51 @@ fn fv_int(fields: &serde_json::Value, key: &str) -> Option<u64> {
         if let Some(f) = v.as_f64().filter(|f| f.is_finite() && *f >= 0.0) {
             return Some(f as u64);
         }
+        if let Some(n) = v.as_str().and_then(parse_numeric_u64_str) {
+            return Some(n);
+        }
+    }
+    if let Some(v) = field.get("timestampValue") {
+        if let Some(ms) = v.as_str().and_then(parse_iso8601_to_unix_ms) {
+            return Some(ms);
+        }
     }
     if let Some(v) = field.get("stringValue") {
-        if let Some(n) = v.as_str().and_then(|s| s.trim().parse::<u64>().ok()) {
-            return Some(n);
+        if let Some(s) = v.as_str() {
+            if let Some(n) = parse_numeric_u64_str(s) {
+                return Some(n);
+            }
+            if let Some(ms) = parse_iso8601_to_unix_ms(s) {
+                return Some(ms);
+            }
         }
     }
     None
 }
 
+fn fv_timestamp_ms(fields: &serde_json::Value, key: &str) -> Option<u64> {
+    fv_int(fields, key).map(crate::models::normalize_timestamp_ms)
+}
+
 fn fv_bool(fields: &serde_json::Value, key: &str) -> Option<bool> {
-    fields.get(key)?.get("booleanValue")?.as_bool()
+    let field = fields.get(key)?;
+    if let Some(b) = field.get("booleanValue").and_then(|v| v.as_bool()) {
+        return Some(b);
+    }
+    if let Some(s) = field.get("stringValue").and_then(|v| v.as_str()) {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => return Some(true),
+            "false" | "0" | "no" => return Some(false),
+            _ => {}
+        }
+    }
+    if let Some(n) = field
+        .get("integerValue")
+        .and_then(|v| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()).or_else(|| v.as_i64()))
+    {
+        return Some(n != 0);
+    }
+    None
 }
 
 fn parse_profile_fields(fields: &serde_json::Value) -> ProfileData {
@@ -1038,9 +1153,7 @@ fn parse_profile_fields(fields: &serde_json::Value) -> ProfileData {
         nickname: fv_string(fields, "nickname").unwrap_or_default(),
         avatar: fv_string(fields, "avatar").unwrap_or_default(),
         tier: fv_string(fields, "subscription_tier").unwrap_or_default(),
-        expires_at: crate::models::normalize_timestamp_ms(
-            fv_int(fields, "subscription_expires_at").unwrap_or(0),
-        ),
+        expires_at: fv_timestamp_ms(fields, "subscription_expires_at").unwrap_or(0),
         permanent: fv_bool(fields, "subscription_permanent").unwrap_or(false),
         is_premium: fv_bool(fields, "is_premium").unwrap_or(false),
         hide_watching_status: fv_bool(fields, "hide_watching_status").unwrap_or(false),
@@ -1060,6 +1173,10 @@ pub fn fetch_profile(
     let url = firestore_doc_url(config, &session.user_id);
     let (active, status, body) = authed_call(config, session, "GET", &url, None)?;
     if status == 404 {
+        println!(
+            "[LainyPremium] fetch_profile uid={} status=404 (default free) effectivePremium=false",
+            session.user_id
+        );
         return Ok((active, ProfileData::default()));
     }
     if status >= 400 {
@@ -1067,10 +1184,48 @@ pub fn fetch_profile(
     }
     let doc: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("Ошибка разбора профиля: {e}"))?;
-    let profile = doc
-        .get("fields")
+    let fields_opt = doc.get("fields");
+    let profile = fields_opt
         .map(parse_profile_fields)
         .unwrap_or_default();
+    let raw_is_prem = fields_opt
+        .and_then(|f| f.get("is_premium"))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let raw_tier = fields_opt
+        .and_then(|f| f.get("subscription_tier"))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let raw_perm = fields_opt
+        .and_then(|f| f.get("subscription_permanent"))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let raw_exp = fields_opt
+        .and_then(|f| f.get("subscription_expires_at"))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let now_ms = crate::models::now_unix_ms();
+    let effective_premium = crate::models::is_user_premium(
+        profile.is_premium,
+        profile.permanent,
+        &profile.tier,
+        profile.expires_at,
+        now_ms,
+    );
+    println!(
+        "[LainyPremium] fetch_profile uid={} raw_is_premium={} parsed_is_premium={} raw_tier={} parsed_tier='{}' raw_permanent={} parsed_permanent={} raw_expires_at={} parsed_expires_at_ms={} now_ms={} effectivePremium={}",
+        session.user_id,
+        raw_is_prem,
+        profile.is_premium,
+        raw_tier,
+        profile.tier,
+        raw_perm,
+        profile.permanent,
+        raw_exp,
+        profile.expires_at_ms(),
+        now_ms,
+        effective_premium,
+    );
     Ok((active, profile))
 }
 
@@ -1651,6 +1806,7 @@ fn build_public_status_fields(
     explicit_current: Option<CurrentWatchingInfo>,
     now: u64,
     include_last_seen: bool,
+    include_is_premium: bool,
     mask: &mut Vec<&'static str>,
     fields: &mut serde_json::Map<String, serde_json::Value>,
 ) {
@@ -1676,7 +1832,6 @@ fn build_public_status_fields(
     let nick = profile.nickname.trim();
     for key in [
         "email",
-        "is_premium",
         "hide_watching_status",
         "current_watching",
         "watching_list",
@@ -1684,6 +1839,9 @@ fn build_public_status_fields(
         if !mask.contains(&key) {
             mask.push(key);
         }
+    }
+    if include_is_premium && !mask.contains(&"is_premium") {
+        mask.push("is_premium");
     }
     if include_last_seen && !mask.contains(&"last_seen") {
         mask.push("last_seen");
@@ -1706,10 +1864,12 @@ fn build_public_status_fields(
             json!({ "stringValue": nick.to_lowercase() }),
         );
     }
-    fields.insert(
-        "is_premium".into(),
-        json!({ "booleanValue": profile.is_premium_active() }),
-    );
+    if include_is_premium {
+        fields.insert(
+            "is_premium".into(),
+            json!({ "booleanValue": profile.is_premium_active() }),
+        );
+    }
     if include_last_seen {
         fields.insert("last_seen".into(), json!({ "integerValue": now.to_string() }));
     }
@@ -1771,6 +1931,7 @@ pub fn push_cloud_watched_and_status(
     entries: &[WatchedEntry],
     updated_at: u64,
     explicit_current: Option<CurrentWatchingInfo>,
+    include_is_premium: bool,
 ) -> Result<(AuthSession, u64), String> {
     if !config.is_configured() {
         return Err("Firebase не настроен.".to_string());
@@ -1801,6 +1962,7 @@ pub fn push_cloud_watched_and_status(
         explicit_current,
         now,
         include_last_seen,
+        include_is_premium,
         &mut mask,
         &mut fields,
     );
@@ -1836,6 +1998,7 @@ pub fn push_public_status(
     profile: &ProfileData,
     entries: &[WatchedEntry],
     explicit_current: Option<CurrentWatchingInfo>,
+    include_is_premium: bool,
 ) -> Result<AuthSession, String> {
     let now = now_unix();
     let claimed_last_seen_prev = try_claim_last_seen(now);
@@ -1853,6 +2016,7 @@ pub fn push_public_status(
         explicit_current,
         now,
         include_last_seen,
+        include_is_premium,
         &mut mask,
         &mut fields,
     );

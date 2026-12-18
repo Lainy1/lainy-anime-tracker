@@ -351,7 +351,7 @@ class ProfileScreen(
     private val getAdmin2FAToken: () -> String?,
     private val clearAdmin2FAToken: () -> Unit,
     private val requestAdmin2FA: (onVerified: (String) -> Unit, onCancelled: () -> Unit) -> Unit,
-    private val onProfileSyncFinished: ((UserProfile) -> Unit)? = null
+    private val onProfileSyncFinished: ((UserProfile, Boolean) -> Unit)? = null
 ) {
     companion object {
         const val MINIAPP_URL = "https://lainy1.github.io/lainy-anime-tracker/miniapp/"
@@ -1527,7 +1527,7 @@ class ProfileScreen(
     fun refresh(manual: Boolean) {
         val s = getSession() ?: run {
             if (manual) toast("Войдите в аккаунт")
-            onProfileSyncFinished?.invoke(getProfile())
+            onProfileSyncFinished?.invoke(getProfile(), true)
             return
         }
         pool.execute {
@@ -1544,7 +1544,7 @@ class ProfileScreen(
                             avatarB64 = remote.avatarB64.ifBlank { local.avatarB64 }
                         )
                         onProfileChanged(merged)
-                        onProfileSyncFinished?.invoke(merged)
+                        onProfileSyncFinished?.invoke(merged, true)
                         refreshViews()
                         val paid = merged.isActive() && (
                             merged.permanent || merged.isPremium || merged.expiresAtMs() > pollBaseExpiry + 60_000L || merged.effectiveTier() != pollBaseTier
@@ -1559,7 +1559,7 @@ class ProfileScreen(
                         }
                     }
                     is ApiResult.Err -> {
-                        onProfileSyncFinished?.invoke(getProfile())
+                        onProfileSyncFinished?.invoke(getProfile(), false)
                         if (manual) {
                             payStatus.setTextColor(Color.parseColor("#E17878"))
                             payStatus.text = res.message

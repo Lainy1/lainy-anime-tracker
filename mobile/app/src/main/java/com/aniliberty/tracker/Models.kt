@@ -260,7 +260,8 @@ data class AnimeEpisode(
     val openingStart: Double? = null,
     val openingStop: Double? = null,
     val endingStart: Double? = null,
-    val endingStop: Double? = null
+    val endingStop: Double? = null,
+    val durationSec: Double? = null
 )
 
 data class KodikTranslation(

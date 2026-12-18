@@ -20,6 +20,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.util.Log
 import android.util.Rational
 import android.util.TypedValue
 import android.view.Gravity
@@ -30,6 +31,7 @@ import android.view.ViewOutlineProvider
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -283,7 +285,6 @@ class MainActivity : Activity() {
                     runAutoSyncCycle(silent = true)
                     profileScreen.refresh(manual = false)
                     friendsScreen.refreshSilentBackground()
-                    pushPublicStatusAsync(null)
                     if (!trustedAuto) {
                         showToast("2FA подтверждена. Добро пожаловать!")
                     }
@@ -306,7 +307,6 @@ class MainActivity : Activity() {
             runAutoSyncCycle(silent = true)
             profileScreen.refresh(manual = false)
             friendsScreen.refreshSilentBackground()
-            pushPublicStatusAsync(null)
             if (locallyTrustedStartup && loadedSession != null) {
                 // Silently refresh 2FA token in background without ever interrupting startup or resetting trust.
                 bgPool.execute {
@@ -357,16 +357,23 @@ class MainActivity : Activity() {
     override fun onStop() {
         super.onStop()
         flushPendingDetailNote()
-        if (playerSessionHadChange && ::detailView.isInitialized && detailView.visibility == View.VISIBLE && currentDetail != null) {
-            try {
-                detailWebView.evaluateJavascript("window.__lainyFlushProgress && window.__lainyFlushProgress();", null)
-            } catch (_: Throwable) {
-            }
-        }
+        val detailVisible = ::detailView.isInitialized && detailView.visibility == View.VISIBLE && currentDetail != null
         if (isDirty) {
+            if (playerSessionHadChange && detailVisible) {
+                try {
+                    // Refresh exact second locally without scheduling a duplicate cloud write
+                    detailWebView.evaluateJavascript("window.__lainyFlushProgress && window.__lainyFlushProgress(false);", null)
+                } catch (_: Throwable) {
+                }
+            }
             Storage.saveWatched(this, watched)
             Storage.saveSyncMeta(this, localUpdatedAt, 0L)
             flushCloudProgressIfDirty()
+        } else if (playerSessionHadChange && isPlayerPlaying && detailVisible) {
+            try {
+                detailWebView.evaluateJavascript("window.__lainyFlushProgress && window.__lainyFlushProgress(true);", null)
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -1093,13 +1100,39 @@ class MainActivity : Activity() {
                     )
                 }
             },
-            onProfileSyncFinished = { pr ->
-                profileLoadedFromCloud = true
-                if (pr.isActive()) {
-                    cancelPendingEpisodeAd()
-                    notifyWebViewAdComplete()
+            onProfileSyncFinished = { pr, loadedOk ->
+                if (!loadedOk && session != null) {
+                    profileLoadedFromCloud = false
+                    Log.w(
+                        "LainyPremium",
+                        "profile sync FAILED -> keeping profileLoadedFromCloud=false (Yandex Mobile Ads NOT initialized, retrying in 15s)"
+                    )
+                    mainHandler.postDelayed({
+                        if (!isFinishing && !isDestroyed && session != null && !profileLoadedFromCloud) {
+                            profileScreen.refresh(manual = false)
+                        }
+                    }, 15_000L)
                 } else {
-                    App.initMobileAdsSafely(this)
+                    profileLoadedFromCloud = true
+                    val effectivePremium = isUserPremium(
+                        isPremium = pr.isPremium,
+                        permanent = pr.permanent,
+                        tier = pr.tier,
+                        expiresAtRaw = pr.expiresAt
+                    )
+                    Log.i(
+                        "LainyPremium",
+                        "profile applied: profileLoadedFromCloud=true is_premium=${pr.isPremium} tier=${pr.tier} permanent=${pr.permanent} expires_at_ms=${pr.expiresAtMs()} effectivePremium=$effectivePremium adsAllowed=${!effectivePremium}"
+                    )
+                    if (effectivePremium) {
+                        cancelPendingEpisodeAd()
+                        notifyWebViewAdComplete()
+                    } else {
+                        App.initMobileAdsSafely(this)
+                    }
+                    if (session != null) {
+                        pushPublicStatusAsync(null)
+                    }
                 }
                 if (currentDetail != null) {
                     pushSourcesToWebView()
@@ -1241,12 +1274,13 @@ class MainActivity : Activity() {
     private fun pushPublicStatusAsync(explicitCurrent: CurrentWatchingInfo?) {
         val s = session ?: return
         val pr = userProfile
+        val includeIsPrem = profileLoadedFromCloud
         // Stealth mode: do not update public current_watching on player open / episode switch
         if (pr.hideWatchingStatus && explicitCurrent != null) return
         val snap = watched.toList()
         val effectiveCurrent = if (pr.hideWatchingStatus) null else explicitCurrent
         bgPool.execute {
-            val res = FirebaseClient.pushPublicStatus(s, pr, snap, effectiveCurrent)
+            val res = FirebaseClient.pushPublicStatus(s, pr, snap, effectiveCurrent, includeIsPremium = includeIsPrem)
             if (res is ApiResult.Ok) {
                 mainHandler.post {
                     session = res.value
@@ -1574,20 +1608,44 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun onProgress(episode: Int, sec: Int, duration: Int, immediate: Boolean) {
             mainHandler.post {
+                val animeId = currentDetail?.id ?: 0L
+                val safeSec = sec.coerceAtLeast(0)
+                val safeDur = duration.coerceAtLeast(0)
+                val pct = if (safeDur > 0) (safeSec * 100.0 / safeDur) else 0.0
+                Log.i(
+                    "LainyPlayer",
+                    String.format(
+                        Locale.US,
+                        "event=timecode anime_id=%d episode=%d sec=%d (%s) duration=%d percent=%.1f%% immediate=%s",
+                        animeId, episode, safeSec, formatTimecode(safeSec), safeDur, pct, immediate
+                    )
+                )
                 lastPlayerEp = episode
-                lastPlayerPosSec = sec.coerceAtLeast(0)
-                if (duration > 0) lastPlayerDurSec = duration
-                handlePlayerProgress(episode, sec, duration, ended = false, immediatePush = immediate)
+                lastPlayerPosSec = safeSec
+                if (safeDur > 0) lastPlayerDurSec = safeDur
+                handlePlayerProgress(episode, safeSec, safeDur, ended = false, immediatePush = immediate)
             }
         }
 
         @JavascriptInterface
         fun onEnded(episode: Int, sec: Int, duration: Int) {
             mainHandler.post {
+                val animeId = currentDetail?.id ?: 0L
+                val safeSec = sec.coerceAtLeast(0)
+                val safeDur = duration.coerceAtLeast(0)
+                val pct = if (safeDur > 0) (safeSec * 100.0 / safeDur) else 100.0
+                Log.i(
+                    "LainyPlayer",
+                    String.format(
+                        Locale.US,
+                        "event=ended anime_id=%d episode=%d sec=%d (%s) duration=%d percent=%.1f%%",
+                        animeId, episode, safeSec, formatTimecode(safeSec), safeDur, pct
+                    )
+                )
                 lastPlayerEp = episode
                 lastPlayerPosSec = 0
-                if (duration > 0) lastPlayerDurSec = duration
-                handlePlayerProgress(episode, sec, duration, ended = true, immediatePush = true)
+                if (safeDur > 0) lastPlayerDurSec = safeDur
+                handlePlayerProgress(episode, safeSec, safeDur, ended = true, immediatePush = true)
             }
         }
 
@@ -1595,16 +1653,65 @@ class MainActivity : Activity() {
         fun onEpisodeWatched(episode: Int, sec: Int, duration: Int) {
             mainHandler.post {
                 if (episode <= 0) return@post
+                val animeId = currentDetail?.id ?: 0L
+                val safeSec = sec.coerceAtLeast(0)
+                val safeDur = duration.coerceAtLeast(0)
+                val pct = if (safeDur > 0) (safeSec * 100.0 / safeDur) else 0.0
+                Log.i(
+                    "LainyPlayer",
+                    String.format(
+                        Locale.US,
+                        "event=watched_95 anime_id=%d episode=%d sec=%d (%s) duration=%d percent=%.1f%%",
+                        animeId, episode, safeSec, formatTimecode(safeSec), safeDur, pct
+                    )
+                )
                 lastPlayerEp = episode
-                lastPlayerPosSec = sec.coerceAtLeast(0)
-                if (duration > 0) lastPlayerDurSec = duration
+                lastPlayerPosSec = safeSec
+                if (safeDur > 0) lastPlayerDurSec = safeDur
                 handlePlayerProgress(
                     episode = episode,
-                    sec = sec,
-                    durationSec = duration,
+                    sec = safeSec,
+                    durationSec = safeDur,
                     ended = false,
                     immediatePush = true,
                     forceMarkWatched = true
+                )
+            }
+        }
+
+        @JavascriptInterface
+        fun onOpSkip(episode: Int, fromSec: Int, toSec: Int, duration: Int, source: String?) {
+            mainHandler.post {
+                val animeId = currentDetail?.id ?: 0L
+                val safeFrom = fromSec.coerceAtLeast(0)
+                val safeTo = toSec.coerceAtLeast(0)
+                val safeDur = duration.coerceAtLeast(0)
+                val pct = if (safeDur > 0) (safeTo * 100.0 / safeDur) else 0.0
+                Log.i(
+                    "LainyPlayer",
+                    String.format(
+                        Locale.US,
+                        "event=op_skip source=%s anime_id=%d episode=%d from_sec=%d (%s) to_sec=%d (%s) duration=%d percent=%.1f%%",
+                        source ?: "unknown", animeId, episode, safeFrom, formatTimecode(safeFrom), safeTo, formatTimecode(safeTo), safeDur, pct
+                    )
+                )
+            }
+        }
+
+        @JavascriptInterface
+        fun onAutoNext(fromEpisode: Int, toEpisode: Int, sec: Int, duration: Int, source: String?) {
+            mainHandler.post {
+                val animeId = currentDetail?.id ?: 0L
+                val safeSec = sec.coerceAtLeast(0)
+                val safeDur = duration.coerceAtLeast(0)
+                val pct = if (safeDur > 0) (safeSec * 100.0 / safeDur) else 0.0
+                Log.i(
+                    "LainyPlayer",
+                    String.format(
+                        Locale.US,
+                        "event=auto_next source=%s anime_id=%d episode=%d->%d sec=%d (%s) duration=%d percent=%.1f%%",
+                        source ?: "unknown", animeId, fromEpisode, toEpisode, safeSec, formatTimecode(safeSec), safeDur, pct
+                    )
                 )
             }
         }
@@ -1719,7 +1826,17 @@ class MainActivity : Activity() {
             runOnUiThread { startYandexEpisodeAd(episode) }
             return
         }
-        if (!profileLoadedFromCloud || userProfile.isActive()) {
+        val effectivePremium = isUserPremium(
+            isPremium = userProfile.isPremium,
+            permanent = userProfile.permanent,
+            tier = userProfile.tier,
+            expiresAtRaw = userProfile.expiresAt
+        )
+        if (!profileLoadedFromCloud || effectivePremium) {
+            Log.i(
+                "LainyPremium",
+                "startYandexEpisodeAd BLOCKED ep=$episode profileLoadedFromCloud=$profileLoadedFromCloud effectivePremium=$effectivePremium"
+            )
             notifyWebViewAdComplete()
             return
         }
@@ -1888,6 +2005,18 @@ class MainActivity : Activity() {
                 }
             }
             webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                    val msg = consoleMessage?.message().orEmpty()
+                    val src = consoleMessage?.sourceId().orEmpty()
+                    val line = consoleMessage?.lineNumber() ?: 0
+                    if (msg.contains("[LainyKodikMsg]") || msg.contains("[LainyPlayer]")) {
+                        Log.i("LainyPlayerJS", "$msg ($src:$line)")
+                    } else if (msg.isNotBlank()) {
+                        Log.d("LainyPlayerJS", "$msg ($src:$line)")
+                    }
+                    return true
+                }
+
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     super.onProgressChanged(view, newProgress)
                     val curUrl = view?.url
@@ -2711,6 +2840,7 @@ class MainActivity : Activity() {
                     put("openingStop", ep.openingStop ?: JSONObject.NULL)
                     put("endingStart", ep.endingStart ?: JSONObject.NULL)
                     put("endingStop", ep.endingStop ?: JSONObject.NULL)
+                    put("duration", ep.durationSec ?: JSONObject.NULL)
                     val skipsObj = JSONObject()
                     if (ep.openingStart != null && ep.openingStop != null && ep.openingStop > ep.openingStart) {
                         skipsObj.put("opening", JSONArray().put(ep.openingStart).put(ep.openingStop))
@@ -2770,8 +2900,15 @@ class MainActivity : Activity() {
             }
         }
 
+        val effectivePremium = isUserPremium(
+            isPremium = userProfile.isPremium,
+            permanent = userProfile.permanent,
+            tier = userProfile.tier,
+            expiresAtRaw = userProfile.expiresAt
+        )
         return JSONObject().apply {
             put("token", currentDetailToken)
+            put("animeId", currentDetail?.id ?: 0L)
             put("shikimoriId", shId ?: JSONObject.NULL)
             put("initialEpisode", (pendingResumeEpisode ?: 1).coerceAtLeast(1))
             put("initialTimeSec", pendingResumeSec.coerceAtLeast(0))
@@ -2783,8 +2920,8 @@ class MainActivity : Activity() {
             put("kodikBrowserUrl", browserUrl ?: JSONObject.NULL)
             put("alEpisodes", alArr)
             put("kodikTranslations", kodikArr)
-            put("premium", userProfile.isActive())
-            put("adsAllowed", profileLoadedFromCloud && !userProfile.isActive())
+            put("premium", effectivePremium)
+            put("adsAllowed", profileLoadedFromCloud && !effectivePremium)
             put("vastUrl", PLAYER_VAST_TAG_URL)
             put("watchedEpisodes", watchedEpsArr)
         }.toString()
@@ -2894,6 +3031,12 @@ class MainActivity : Activity() {
   .auto-op-btn.active {
     background: #143648; color: #00E5FF; border-color: #00E5FF; font-weight: 700;
   }
+  #timecodeBadge {
+    display: inline-flex; align-items: center; height: 28px; padding: 0 7px; border-radius: 6px;
+    background: #101626; border: 1px solid #263452; color: #7DD3FC;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700;
+    white-space: nowrap; flex-shrink: 0;
+  }
   #skipSegmentBtn {
     position: absolute; right: 12px; bottom: 50px; z-index: 22; display: none;
     height: 34px; padding: 0 14px; border-radius: 10px;
@@ -2951,7 +3094,7 @@ class MainActivity : Activity() {
     background: linear-gradient(90deg, #38BDF8, #A855F7);
   }
 </style>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js" onerror="var s=document.createElement('script');s.src='https://unpkg.com/hls.js@1.5.17/dist/hls.min.js';document.head.appendChild(s);"></script>
 </head>
 <body>
 <div class="shell">
@@ -2965,6 +3108,7 @@ class MainActivity : Activity() {
       <option value="720">720p</option>
       <option value="480">480p</option>
     </select>
+    <span id="timecodeBadge" title="Текущий таймкод">00:00:00 / 00:00:00</span>
     <button id="autoSkipOpBtn" class="auto-op-btn" type="button">Авто OP</button>
     <button id="autoNextEpBtn" class="auto-op-btn" type="button">Автопереход: ВКЛ</button>
     <select id="mirrorSelect" title="Источник Kodik" style="display:none;">
@@ -3018,6 +3162,7 @@ class MainActivity : Activity() {
   const prevEpBtn = document.getElementById('prevEpBtn');
   const nextEpBtn = document.getElementById('nextEpBtn');
   const qualitySelect = document.getElementById('qualitySelect');
+  const timecodeBadge = document.getElementById('timecodeBadge');
   const autoSkipOpBtn = document.getElementById('autoSkipOpBtn');
   const autoNextEpBtn = document.getElementById('autoNextEpBtn');
   const mirrorSelect = document.getElementById('mirrorSelect');
@@ -3145,6 +3290,15 @@ class MainActivity : Activity() {
   let currentSkipFallbackCmd = null;
   const aniSkipCache = Object.create(null);
 
+  function updateTimecodeBadge(sec, dur) {
+    if (!timecodeBadge) return;
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const d = Math.max(0, Math.floor(Number(dur) || 0));
+    timecodeBadge.textContent = d > 0
+      ? (formatTimecode(s) + ' / ' + formatTimecode(d))
+      : formatTimecode(s);
+  }
+
   function getVideoDurationSec() {
     const d = Number(video.duration);
     if (Number.isFinite(d) && d > 0) return d;
@@ -3154,6 +3308,9 @@ class MainActivity : Activity() {
         if (Number.isFinite(sEnd) && sEnd > 0) return sEnd;
       }
     } catch (_) {}
+    const epObj = pickAlEpisodeObject(currentEpisode);
+    const metaDur = epObj ? Number(epObj.duration) : 0;
+    if (Number.isFinite(metaDur) && metaDur > 0) return metaDur;
     return 0;
   }
 
@@ -3301,6 +3458,8 @@ class MainActivity : Activity() {
     if (!fromEnded && !wasMarked) {
       const s = Math.max(0, Math.floor(Number(sec) || 0));
       const d = Math.max(0, Math.floor(Number(dur) || 0));
+      const pct = d > 0 ? ((s * 100) / d).toFixed(1) : '0.0';
+      console.log('[LainyPlayer] watched_95 source=' + (activeKind || 'unknown') + ' anime_id=' + (Number(state.animeId) || 0) + ' episode=' + ep + ' sec=' + s + ' (' + formatTimecode(s) + ') duration=' + d + ' percent=' + pct + '%');
       try {
         if (window.LainyPlayer && typeof window.LainyPlayer.onEpisodeWatched === 'function') {
           window.LainyPlayer.onEpisodeWatched(ep, s, d);
@@ -3333,6 +3492,13 @@ class MainActivity : Activity() {
           }
           if (seekActivePlayer(skipIv.opEnd)) {
             autoSkippedOpEp = currentEpisode;
+            const dur = kind === 'al' ? getVideoDurationSec() : kodikDurationSec;
+            const fromS = Math.max(0, Math.floor(t));
+            const toS = Math.max(0, Math.floor(skipIv.opEnd));
+            const durS = Math.max(0, Math.floor(dur));
+            const pct = durS > 0 ? ((toS * 100) / durS).toFixed(1) : '0.0';
+            console.log('[LainyPlayer] op_skip source=' + (kind || 'unknown') + ' anime_id=' + (Number(state.animeId) || 0) + ' episode=' + currentEpisode + ' from_sec=' + fromS + ' to_sec=' + toS + ' duration=' + durS + ' percent=' + pct + '%');
+            try { window.LainyPlayer?.onOpSkip(currentEpisode, fromS, toS, durS, kind || 'unknown'); } catch (_) {}
             showNotice('Опенинг пропущен (' + formatTimecode(skipIv.opEnd) + ')');
             hideSkipSegmentBtn();
             return;
@@ -3379,11 +3545,18 @@ class MainActivity : Activity() {
     }
     if (!isEnding && autoSkipOp && autoSkippedOpEp !== currentEpisode) {
       autoSkippedOpEp = currentEpisode;
+      const fromS = Math.max(0, Math.floor(kodikCurrentTimeSec));
+      const durS = Math.max(0, Math.floor(kodikDurationSec));
       if (Number.isFinite(targetSec) && targetSec > kodikCurrentTimeSec + 1) {
-        sendKodikCommand('seek', { seconds: Math.floor(targetSec) });
+        const toS = Math.floor(targetSec);
+        sendKodikCommand('seek', { seconds: toS });
+        console.log('[LainyPlayer] op_skip source=kodik_btn anime_id=' + (Number(state.animeId) || 0) + ' episode=' + currentEpisode + ' from_sec=' + fromS + ' to_sec=' + toS + ' duration=' + durS);
+        try { window.LainyPlayer?.onOpSkip(currentEpisode, fromS, toS, durS, 'kodik'); } catch (_) {}
         showNotice('Опенинг пропущен (' + formatTimecode(targetSec) + ')');
       } else {
         sendKodikCommand('skip_button');
+        console.log('[LainyPlayer] op_skip source=kodik_btn_cmd anime_id=' + (Number(state.animeId) || 0) + ' episode=' + currentEpisode + ' from_sec=' + fromS + ' to_sec=0 duration=' + durS);
+        try { window.LainyPlayer?.onOpSkip(currentEpisode, fromS, 0, durS, 'kodik'); } catch (_) {}
         showNotice('Опенинг пропущен');
       }
       hideSkipSegmentBtn();
@@ -3540,6 +3713,17 @@ class MainActivity : Activity() {
     if (markCancelled) nextEpCancelledForEp = currentEpisode;
   }
 
+  function triggerAutoNextEpisode(targetEp) {
+    if (targetEp === null || targetEp === undefined) return;
+    const fromEp = currentEpisode;
+    const curSec = Math.max(0, Math.floor(activeKind === 'al' ? (Number(video.currentTime) || 0) : kodikCurrentTimeSec));
+    const curDur = Math.max(0, Math.floor(activeKind === 'al' ? getVideoDurationSec() : kodikDurationSec));
+    const pct = curDur > 0 ? ((curSec * 100) / curDur).toFixed(1) : '100.0';
+    console.log('[LainyPlayer] auto_next source=' + (activeKind || 'unknown') + ' anime_id=' + (Number(state.animeId) || 0) + ' episode=' + fromEp + '->' + targetEp + ' sec=' + curSec + ' duration=' + curDur + ' percent=' + pct + '%');
+    try { window.LainyPlayer?.onAutoNext(fromEp, targetEp, curSec, curDur, activeKind || 'unknown'); } catch (_) {}
+    switchEpisode(targetEp, { autoPlay: true });
+  }
+
   function startAutoNextCountdown(startFromSec) {
     if (!autoNextEp) return;
     const nextEp = getNextEpisodeNumber(currentEpisode);
@@ -3553,7 +3737,7 @@ class MainActivity : Activity() {
       if (nextEpCountdown <= 0) {
         cancelAutoNextCountdown(false);
         const targetEp = getNextEpisodeNumber(currentEpisode);
-        if (targetEp !== null) switchEpisode(targetEp, { autoPlay: true });
+        if (targetEp !== null) triggerAutoNextEpisode(targetEp);
       } else {
         nextEpLabel.textContent = 'Следующая серия через ' + nextEpCountdown + '...';
       }
@@ -3564,7 +3748,7 @@ class MainActivity : Activity() {
   nextEpNowBtn.addEventListener('click', () => {
     cancelAutoNextCountdown(false);
     const targetEp = getNextEpisodeNumber(currentEpisode);
-    if (targetEp !== null) switchEpisode(targetEp, { autoPlay: true });
+    if (targetEp !== null) triggerAutoNextEpisode(targetEp);
   });
 
   skipSegmentBtn.addEventListener('click', () => {
@@ -3928,7 +4112,7 @@ class MainActivity : Activity() {
       params.push('auto_play=true');
     }
     if (!isYdns) {
-      if (!voiceObj.isMovie && !params.some(p => p.toLowerCase().indexOf('season=') === 0)) {
+      if (!voiceObj.isMovie && !voiceObj.isFallback && !params.some(p => p.toLowerCase().indexOf('season=') === 0)) {
         params.push('season=1');
       }
       if (!voiceObj.isFallback && !params.some(p => p.toLowerCase().indexOf('hide_selectors=') === 0)) {
@@ -3956,18 +4140,20 @@ class MainActivity : Activity() {
     kodikCurrentTimeSec = 0;
     kodikDurationSec = 0;
     kodikEndedForEp = -1;
+    updateTimecodeBadge(0, 0);
 
     const embedUrl = buildKodikEmbedUrl(voiceObj, currentEpisode, activeKodikMirror, {
       resumeTimeSec: pendingKodikSeekSec,
       autoPlay: pendingKodikAutoPlay
     });
+    console.log('[LainyPlayer] playKodik anime_id=' + (Number(state.animeId) || 0) + ' episode=' + currentEpisode + ' embedUrl=' + embedUrl);
     try { window.LainyPlayer?.onBrowserUrl(embedUrl); } catch (_) {}
     if (!forceReload && activeKodikSrc === embedUrl && kodikFrame.style.display === 'block') return;
     activeKodikSrc = embedUrl;
     const seq = ++kodikLoadSeq;
     kodikFrame.style.display = 'block';
     fitKodikViewport();
-    showStatus('Подключение к плееру Kodik (kodik.ydns.eu)...', false);
+    showStatus('Подключение к плееру Kodik...', false);
 
     kodikFrame.onload = () => {
       if (seq === kodikLoadSeq && activeKind === 'kodik') {
@@ -4135,6 +4321,7 @@ class MainActivity : Activity() {
     nextEpCancelledForEp = -1;
     cancelAutoNextCountdown(false);
     hideSkipSegmentBtn();
+    updateTimecodeBadge(0, 0);
     renderEpisodeSelect();
     try { window.LainyPlayer?.onEpisodeChange(currentEpisode, v ? v.label : ''); } catch (_) {}
     if (v) {
@@ -4174,22 +4361,23 @@ class MainActivity : Activity() {
 
   let hasPlaybackActivity = false;
 
-  window.__lainyFlushProgress = function() {
+  window.__lainyFlushProgress = function(immediate) {
     if (!hasPlaybackActivity) return;
+    const doImmediate = immediate !== false;
     if (activeKind === 'al') {
       const t = Math.max(0, Math.floor(Number(video.currentTime) || 0));
       const d = Math.max(0, Math.floor(getVideoDurationSec()));
       checkWatchedThreshold(currentEpisode, t, d);
-      try { window.LainyPlayer?.onProgress(currentEpisode, t, d, true); } catch (_) {}
+      try { window.LainyPlayer?.onProgress(currentEpisode, t, d, doImmediate); } catch (_) {}
     } else if (activeKind === 'kodik' && (kodikCurrentTimeSec > 0 || kodikDurationSec > 0)) {
       const t = Math.max(0, Math.floor(kodikCurrentTimeSec || 0));
       const d = Math.max(0, Math.floor(kodikDurationSec || 0));
       checkWatchedThreshold(currentEpisode, t, d);
-      try { window.LainyPlayer?.onProgress(currentEpisode, t, d, true); } catch (_) {}
+      try { window.LainyPlayer?.onProgress(currentEpisode, t, d, doImmediate); } catch (_) {}
     }
   };
-  window.addEventListener('pagehide', () => window.__lainyFlushProgress());
-  window.addEventListener('beforeunload', () => window.__lainyFlushProgress());
+  window.addEventListener('pagehide', () => window.__lainyFlushProgress(true));
+  window.addEventListener('beforeunload', () => window.__lainyFlushProgress(true));
 
   video.addEventListener('play', () => {
     try { window.LainyPlayer?.onPlaybackState(true); } catch (_) {}
@@ -4197,10 +4385,18 @@ class MainActivity : Activity() {
   video.addEventListener('playing', () => {
     try { window.LainyPlayer?.onPlaybackState(true); } catch (_) {}
   });
+  video.addEventListener('loadedmetadata', () => {
+    if (activeKind !== 'al') return;
+    const t = Number(video.currentTime) || 0;
+    const dur = getVideoDurationSec();
+    updateTimecodeBadge(t, dur);
+    console.log('[LainyPlayer] al_loadedmetadata anime_id=' + (Number(state.animeId) || 0) + ' episode=' + currentEpisode + ' sec=' + Math.floor(t) + ' duration=' + Math.floor(dur));
+  });
   video.addEventListener('durationchange', () => {
     if (activeKind !== 'al') return;
     const t = Number(video.currentTime) || 0;
     const dur = getVideoDurationSec();
+    updateTimecodeBadge(t, dur);
     if (dur > 0) checkWatchedThreshold(currentEpisode, t, dur);
   });
   video.addEventListener('timeupdate', () => {
@@ -4208,6 +4404,7 @@ class MainActivity : Activity() {
     const now = Date.now();
     const t = Number(video.currentTime) || 0;
     const dur = getVideoDurationSec();
+    updateTimecodeBadge(t, dur);
     if (t > 0) hasPlaybackActivity = true;
     checkWatchedThreshold(currentEpisode, t, dur);
     if (now - lastProgressMs >= 3000) {
@@ -4241,6 +4438,7 @@ class MainActivity : Activity() {
     if (activeKind === 'al' && !video.ended) {
       const t = Math.max(0, Math.floor(video.currentTime || 0));
       const d = Math.max(0, Math.floor(getVideoDurationSec()));
+      updateTimecodeBadge(t, d);
       if (!hasPlaybackActivity && t <= 0) return;
       if (t > 0) hasPlaybackActivity = true;
       checkWatchedThreshold(currentEpisode, t, d);
@@ -4256,13 +4454,14 @@ class MainActivity : Activity() {
       if (alEndedForEp === currentEpisode) return;
       alEndedForEp = currentEpisode;
       const d = Math.max(0, Math.floor(getVideoDurationSec() || video.currentTime || 0));
+      updateTimecodeBadge(d, d);
       markEpisodeWatchedLocallyAndBridge(currentEpisode, d, d, true);
       try { window.LainyPlayer?.onEnded(currentEpisode, d, d); } catch (_) {}
       if (autoNextEp && hasNextEpisode() && nextEpCancelledForEp !== currentEpisode) {
         if (nextEpOverlay.style.display === 'flex' && !nextEpTimer) {
           nextEpOverlay.style.display = 'none';
           const nextEp = getNextEpisodeNumber(currentEpisode);
-          if (nextEp !== null) switchEpisode(nextEp, { autoPlay: true });
+          if (nextEp !== null) triggerAutoNextEpisode(nextEp);
         } else {
           startAutoNextCountdown(5);
         }
@@ -4348,6 +4547,7 @@ class MainActivity : Activity() {
       }
     }
     kodikCurrentTimeSec = sec;
+    updateTimecodeBadge(kodikCurrentTimeSec, kodikDurationSec);
     checkWatchedThreshold(currentEpisode, kodikCurrentTimeSec, kodikDurationSec);
     evaluateSkipForTime(kodikCurrentTimeSec, 'kodik');
     if (autoNextEp && kodikDurationSec > 15 && hasNextEpisode() && nextEpCancelledForEp !== currentEpisode) {
@@ -4385,6 +4585,7 @@ class MainActivity : Activity() {
     const dur = parseTimeSec(rawDur);
     if (!Number.isFinite(dur) || dur <= 0) return;
     kodikDurationSec = dur;
+    updateTimecodeBadge(kodikCurrentTimeSec, kodikDurationSec);
     if (pendingKodikSeekSec > 2 && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {
       tryPendingKodikSeek(false);
     }
@@ -4401,13 +4602,14 @@ class MainActivity : Activity() {
     if (kodikEndedForEp === currentEpisode) return;
     kodikEndedForEp = currentEpisode;
     const finalDur = Math.max(0, Math.floor(kodikDurationSec || kodikCurrentTimeSec || 0));
+    updateTimecodeBadge(finalDur, finalDur);
     markEpisodeWatchedLocallyAndBridge(currentEpisode, finalDur, finalDur, true);
     try { window.LainyPlayer?.onEnded(currentEpisode, finalDur, finalDur); } catch (_) {}
     if (autoNextEp && hasNextEpisode() && nextEpCancelledForEp !== currentEpisode) {
       if (nextEpOverlay.style.display === 'flex' && !nextEpTimer) {
         nextEpOverlay.style.display = 'none';
         const nextEp = getNextEpisodeNumber(currentEpisode);
-        if (nextEp !== null) switchEpisode(nextEp, { autoPlay: true });
+        if (nextEp !== null) triggerAutoNextEpisode(nextEp);
       } else {
         startAutoNextCountdown(5);
       }
@@ -4415,23 +4617,36 @@ class MainActivity : Activity() {
   }
 
   window.addEventListener('message', (e) => {
-    if (!e || !e.data) return;
+    if (!e || e.data === undefined || e.data === null) return;
+    const rawType = typeof e.data;
+    let rawPreview = '';
+    try {
+      rawPreview = rawType === 'string' ? e.data.slice(0, 300) : JSON.stringify(e.data).slice(0, 300);
+    } catch (_) {
+      rawPreview = String(e.data).slice(0, 300);
+    }
     let msg = e.data;
     if (typeof msg === 'string') {
-      try { msg = JSON.parse(msg); } catch (_) { return; }
+      try { msg = JSON.parse(msg); } catch (_) {
+        console.log('[LainyKodikMsg] origin=' + (e.origin || '') + ' rawType=string(non-json) data=' + rawPreview);
+        return;
+      }
     }
-    if (!msg || typeof msg !== 'object') return;
-    const key = typeof msg.key === 'string'
-      ? msg.key
-      : (typeof msg.event === 'string' ? msg.event : (typeof msg.type === 'string' ? msg.type : ''));
-    if (!key) return;
+    const keysStr = (msg && typeof msg === 'object') ? Object.keys(msg).join(',') : '';
+    const key = (msg && typeof msg === 'object')
+      ? (typeof msg.key === 'string'
+        ? msg.key
+        : (typeof msg.event === 'string' ? msg.event : (typeof msg.type === 'string' ? msg.type : '')))
+      : '';
+    console.log('[LainyKodikMsg] origin=' + (e.origin || '') + ' rawType=' + rawType + ' key=' + key + ' keys=[' + keysStr + '] data=' + rawPreview);
+    if (!msg || typeof msg !== 'object' || !key) return;
     const val = msg.value !== undefined ? msg.value : (msg.data !== undefined ? msg.data : msg);
 
     if (key.indexOf('kodik_player_') === 0 || key.indexOf('anilibria_') === 0) {
       hideStatus();
     }
 
-    if (key === 'kodik_player_play' || key === 'anilibria_player_play') {
+    if (key === 'kodik_player_play' || key === 'kodik_player_video_started' || key === 'anilibria_player_play') {
       pendingKodikAutoPlay = false;
       if (pendingKodikSeekSec > 2 && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {
         tryPendingKodikSeek(true);
@@ -4442,6 +4657,7 @@ class MainActivity : Activity() {
       const parsedSec = parseTimeSec(val);
       if (Number.isFinite(parsedSec)) kodikCurrentTimeSec = parsedSec;
       const tFloor = Math.max(0, Math.floor(kodikCurrentTimeSec));
+      updateTimecodeBadge(tFloor, kodikDurationSec);
       if (!hasPlaybackActivity && tFloor <= 0) return;
       if (tFloor > 0) hasPlaybackActivity = true;
       checkWatchedThreshold(currentEpisode, kodikCurrentTimeSec, kodikDurationSec);
@@ -4479,6 +4695,7 @@ class MainActivity : Activity() {
           nextEpCancelledForEp = -1;
           cancelAutoNextCountdown(false);
           hideSkipSegmentBtn();
+          updateTimecodeBadge(0, 0);
           hasPlaybackActivity = true;
           fetchAniSkipTimes(state.shikimoriId, currentEpisode);
           try { window.LainyPlayer?.onProgress(currentEpisode, 0, 0, true); } catch (_) {}
@@ -4487,7 +4704,7 @@ class MainActivity : Activity() {
       }
     } else if (key === 'kodik_player_duration_update' || key === 'anilibria_player_duration_update' || key === 'anilibria_duration_update') {
       handleIframeDurationUpdate(val);
-    } else if (key === 'kodik_player_time_update' || key === 'anilibria_player_time_update' || key === 'anilibria_time_update') {
+    } else if (key === 'kodik_player_time_update' || key === 'kodik_player_time' || key === 'anilibria_player_time_update' || key === 'anilibria_time_update') {
       try { window.LainyPlayer?.onPlaybackState(true); } catch (_) {}
       const extraDur = (val && typeof val === 'object' && val.duration !== undefined) ? val.duration : msg.duration;
       handleIframeTimeUpdate(val, extraDur);
@@ -4495,6 +4712,7 @@ class MainActivity : Activity() {
       const parsedSec = parseTimeSec(val);
       if (Number.isFinite(parsedSec)) {
         kodikCurrentTimeSec = parsedSec;
+        updateTimecodeBadge(kodikCurrentTimeSec, kodikDurationSec);
         if (pendingKodikSeekSec > 2 && parsedSec >= pendingKodikSeekSec - 5) {
           pendingKodikSeekSec = 0;
         }
@@ -5001,8 +5219,7 @@ class MainActivity : Activity() {
         detailNoteInput.clearFocus()
         if (playerSessionHadChange && lastPlayerEp > 0 && currentDetail != null) {
             handlePlayerProgress(lastPlayerEp, lastPlayerPosSec, lastPlayerDurSec, ended = false, immediatePush = true)
-        }
-        if (isDirty && !cloudBusy) {
+        } else if (isDirty) {
             Storage.saveWatched(this, watched)
             Storage.saveSyncMeta(this, localUpdatedAt, 0L)
             flushCloudProgressIfDirty()
@@ -6152,13 +6369,15 @@ class MainActivity : Activity() {
         cloudStatusText.setTextColor(Color.parseColor("#94A3B8"))
         cloudStatusText.text = "Сохранение в облако..."
 
+        val includeIsPrem = profileLoadedFromCloud
         bgPool.execute {
             val finalRes = FirebaseClient.pushCloudWatchedAndStatus(
                 session = activeSession,
                 profile = profSnap,
                 entries = snapshot,
                 updatedAt = pushTs,
-                explicitCurrent = explicitCurrent
+                explicitCurrent = explicitCurrent,
+                includeIsPremium = includeIsPrem
             )
             mainHandler.post {
                 cloudBusy = false
@@ -6227,6 +6446,7 @@ class MainActivity : Activity() {
         val explicitCurrent = if (profSnap.hideWatchingStatus) null else pendingExplicitCurrentWatching
         val localTs = localUpdatedAt
         val dirtyNow = isDirty
+        val includeIsPrem = profileLoadedFromCloud
 
         bgPool.execute {
             when (val fetchRes = FirebaseClient.fetchCloudWatched(activeSession)) {
@@ -6241,7 +6461,7 @@ class MainActivity : Activity() {
                             FirebaseClient.saveSession(this, freshSess)
                             watched = Storage.sanitizeAndDedupWatched(cloudEntries!!)
                             Storage.saveWatched(this, watched)
-                            localUpdatedAt = maxOf(snap.updatedAt, nowUnix())
+                            localUpdatedAt = snap.updatedAt
                             isDirty = false
                             Storage.saveSyncMeta(this, localUpdatedAt, nowUnix())
                             refreshWatchedUi()
@@ -6257,7 +6477,8 @@ class MainActivity : Activity() {
                             profile = profSnap,
                             entries = localSnapshot,
                             updatedAt = pushTs,
-                            explicitCurrent = explicitCurrent
+                            explicitCurrent = explicitCurrent,
+                            includeIsPremium = includeIsPrem
                         )
                         mainHandler.post {
                             cloudBusy = false
@@ -6703,6 +6924,7 @@ class MainActivity : Activity() {
 
                                 fun finalizeAuthSession() {
                                     session = finalSession
+                                    profileLoadedFromCloud = false
                                     FirebaseClient.saveSession(this, finalSession)
                                     homeView.visibility = View.VISIBLE
                                     updateCloudHeader()
@@ -6710,7 +6932,7 @@ class MainActivity : Activity() {
                                     if (pullRes is ApiResult.Ok && !pullRes.value.second.entries.isNullOrEmpty()) {
                                         watched = Storage.sanitizeAndDedupWatched(pullRes.value.second.entries!!)
                                         Storage.saveWatched(this, watched)
-                                        localUpdatedAt = maxOf(pullRes.value.second.updatedAt, nowUnix())
+                                        localUpdatedAt = pullRes.value.second.updatedAt
                                         isDirty = false
                                         Storage.saveSyncMeta(this, localUpdatedAt, nowUnix())
                                         refreshWatchedUi()
@@ -6721,7 +6943,6 @@ class MainActivity : Activity() {
                                     } else if (watched.isNotEmpty()) {
                                         persistAndSync()
                                     }
-                                    profileLoadedFromCloud = false
                                     profileScreen.refresh(manual = false)
                                     friendsScreen.refreshSilentBackground()
                                 }

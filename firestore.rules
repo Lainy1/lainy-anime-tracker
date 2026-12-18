@@ -2,12 +2,24 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    function signedIn() { return request.auth != null; }
+    // =========================================================================
+    // ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ПРОВЕРКИ ДОСТУПА
+    // =========================================================================
+
+    // Проверяет, что пользователь авторизован в Firebase Auth.
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // Проверяет права администратора по email (с защитой от пустого/отсутствующего email).
     function isAdmin() {
       return signedIn()
+        && 'email' in request.auth.token
+        && request.auth.token.email != null
         && request.auth.token.email.lower() == 'aleksandrlapoha53@gmail.com';
     }
-    // Fields a regular user may change on their own document.
+
+    // Поля профиля, которые обычный пользователь может менять сам у себя.
     function userFieldsOnly() {
       return request.resource.data.diff(resource.data).affectedKeys()
         .hasOnly([
@@ -19,39 +31,78 @@ service cloud.firestore {
           'accent_theme', 'avatar_frame', 'trusted_devices'
         ]);
     }
+
+    // Поля подписки, которые может менять только администратор или серверный Admin SDK.
     function subscriptionFieldsOnly() {
       return request.resource.data.diff(resource.data).affectedKeys()
-        .hasOnly(['subscription_tier', 'subscription_expires_at', 'subscription_permanent', 'granted_by']);
-    }
-    function noSubscriptionOnCreate() {
-      return !request.resource.data.keys().hasAny(
-        ['subscription_tier', 'subscription_expires_at', 'subscription_permanent', 'granted_by', 'subscription_plan']);
+        .hasOnly([
+          'subscription_tier',
+          'subscription_expires_at',
+          'subscription_permanent',
+          'granted_by'
+        ]);
     }
 
+    // Запрещает указывать поля подписки при создании нового аккаунта.
+    function noSubscriptionOnCreate() {
+      return !request.resource.data.keys().hasAny([
+        'subscription_tier',
+        'subscription_expires_at',
+        'subscription_permanent',
+        'granted_by',
+        'subscription_plan'
+      ]);
+    }
+
+    // =========================================================================
+    // КОЛЛЕКЦИЯ ПОЛЬЗОВАТЕЛЕЙ (/users/{uid})
+    // =========================================================================
     match /users/{uid} {
-      // Signed-in users can look up friends by nickname_lower / email and read public watching status.
+      // Поиск друзей по nickname_lower / email и чтение публичного статуса просмотра.
       allow get, list: if signedIn();
 
-      allow create: if signedIn() && request.auth.uid == uid && noSubscriptionOnCreate();
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && noSubscriptionOnCreate();
+
       allow update: if signedIn() && (
         (request.auth.uid == uid && userFieldsOnly()) ||
         (isAdmin() && (subscriptionFieldsOnly() || userFieldsOnly()))
       );
+
       allow delete: if signedIn() && request.auth.uid == uid;
 
       match /friends/{friendUid} {
-        allow read, write: if signedIn() && (request.auth.uid == uid || request.auth.uid == friendUid);
+        allow read, write: if signedIn()
+          && (request.auth.uid == uid || request.auth.uid == friendUid);
       }
     }
 
-    // Written only by the payment webhook (Admin SDK bypasses rules).
+    // =========================================================================
+    // ПЛАТЕЖИ (/payments/{paymentId})
+    // =========================================================================
+    // Запись только через платёжный вебхук на сервере (Admin SDK обходит правила).
     match /payments/{paymentId} {
       allow read, write: if false;
     }
 
-    // Promo codes: allow authenticated admin session (Firebase Auth) to read/delete from Android client without Telegram initData.
+    // =========================================================================
+    // ПРОМОКОДЫ (/promo_codes/{code})
+    // =========================================================================
+    // Админ может читать и удалять промокоды напрямую из Android без Telegram initData.
     match /promo_codes/{code} {
       allow get, list, delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // СЛУЖЕБНЫЕ КОЛЛЕКЦИИ 2FA (/admin_2fa_codes и /admin_2fa_sessions)
+    // =========================================================================
+    // Доступ с клиентских устройств полностью закрыт (работает только серверный Admin SDK).
+    match /admin_2fa_codes/{docId} {
+      allow read, write: if false;
+    }
+    match /admin_2fa_sessions/{docId} {
+      allow read, write: if false;
     }
   }
 }

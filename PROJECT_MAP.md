@@ -2,18 +2,35 @@
 
 ## ПК-клиент (Windows / Rust)
 - `Cargo.toml` — конфигурация Rust-проекта, зависимости и метаданные сборки `.exe`.
-- `src/main.rs` — точка входа ПК-приложения, инициализация окна и основной логики трекера.
-*(Агент: дополни актуальными модулями из `src/` или папки ПК-клиента при первом сканировании)*
+- `src/main.rs` — точка входа ПК-приложения, GUI на egui, встроенный WebView плеер, дебаунс/флаш синхронизации прогресса с Firestore и локальное сохранение таймкодов.
+- `src/models.rs` — модели данных (`AnimeRelease`, `WatchedEntry` без сериализации `description`, списки прогресса, профили).
+- `src/storage.rs` — локальное хранение истории, кэша и файла локальных таймкодов `playback_timecodes.json`, импорт/экспорт `watched_json`.
+- `src/firebase.rs` — клиент Firebase Auth / Firestore REST API, синхронизация `watched_json` и throttling обновления `last_seen` (не чаще раза в 5 минут).
+- `src/firebase_config.rs` — конфигурация подключения к проекту Firebase.
+- `src/api.rs` — запросы метаданных, описаний и каталога из AniLiberty / Shikimori API.
 
 ## Android-приложение (`mobile/`)
 - `mobile/app/build.gradle.kts` — зависимости Android-модуля, версии SDK и параметры сборки `.apk`.
 - `mobile/app/src/main/AndroidManifest.xml` — разрешения приложения (интернет), конфигурация `supportsPictureInPicture` и ориентации экрана.
-- `mobile/app/src/main/java/.../MainActivity.kt` — главный экран с WebView плеера Kodik, логика масштабирования `fitKodikViewport`, автопереключение серий и режим Picture-in-Picture (PiP).
-*(Агент: уточни полный пакет `java/...` и добавь остальные Kotlin-файлы из `mobile/app/src/main/`)*
+- `mobile/app/src/main/java/com/aniliberty/tracker/App.kt` — класс `Application` и инициализация контекста.
+- `mobile/app/src/main/java/com/aniliberty/tracker/MainActivity.kt` — главный экран с WebView плеера, масштабирование, PiP, автопереключение серий, локальный кэш таймкодов и редкая отправка прогресса в Firestore (`isDirty`, пауза, >=95%, закрытие/`onStop`, интервал 180с).
+- `mobile/app/src/main/java/com/aniliberty/tracker/Models.kt` — модели данных (`WatchedEntry` без поля `description` в `toJson()` и с необязательным `description` в `fromJson()`).
+- `mobile/app/src/main/java/com/aniliberty/tracker/Storage.kt` — `SharedPreferences`-хранилище истории, локальных таймкодов (`aniliberty_playback_timecodes`) и настроек.
+- `mobile/app/src/main/java/com/aniliberty/tracker/FirebaseClient.kt` — клиент Firebase Auth / Firestore, синхронизация прогресса и throttling `last_seen` (5 минут).
+- `mobile/app/src/main/java/com/aniliberty/tracker/FirebaseConfig.kt` — параметры проекта Firebase для Android.
+- `mobile/app/src/main/java/com/aniliberty/tracker/AnimeApi.kt` — загрузка карточек, описаний и серий из AniLiberty / Shikimori API.
+- `mobile/app/src/main/java/com/aniliberty/tracker/FranchiseGrouping.kt` — группировка релизов по франшизам.
+- `mobile/app/src/main/java/com/aniliberty/tracker/FriendsScreen.kt` — экран друзей и просмотра их активности.
+- `mobile/app/src/main/java/com/aniliberty/tracker/ProfileScreen.kt` — экран профиля пользователя и синхронизации.
+- `mobile/app/src/main/java/com/aniliberty/tracker/ImageLoader.kt` — асинхронная загрузка и кэширование постеров.
 
 ## Веб-сайт и документация (менять только при релизе)
 - `README.md` — публичное описание проекта и ссылки на скачивание актуальных версий на GitHub.
-- `index.html` (или папка лендинга) — публичный сайт проекта на GitHub Pages.
+- `docs/index.html` — главная страница публичного лендинга на GitHub Pages (включая адаптивное мобильное бургер-меню в шапке).
+- `docs/privacy.html` — страница политики конфиденциальности с единой адаптивной шапкой.
+- `docs/style.css` — стили сайта и медиа-запросы мобильной шапки (`<= 768px`).
+- `docs/script.js` — логика загрузки релизов GitHub и управления мобильным выпадающим меню.
+- `docs/miniapp/` — Telegram Mini App для подписок Premium (работает через Cloud Functions, без прямой записи `watched_json` в Firestore).
 
 ## Локальный предпросмотр (AI Studio)
 - `package.json` — скрипты запуска dev-сервера (`dev`, `start`, `build`, `lint`) для среды предпросмотра.
