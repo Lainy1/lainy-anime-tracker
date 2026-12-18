@@ -1,6 +1,7 @@
 package com.aniliberty.tracker
 
 import android.content.Context
+import android.util.Log
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -27,6 +28,159 @@ fun normalizeTimestampMs(raw: Long): Long = when {
     else -> raw
 }
 
+/**
+ * Unified premium determination shared across Android and PC logic.
+ * Mirrors Rust `is_user_premium(...)`.
+ */
+fun isUserPremium(
+    isPremium: Boolean,
+    permanent: Boolean,
+    tier: String,
+    expiresAtRaw: Long,
+    nowMs: Long = System.currentTimeMillis()
+): Boolean {
+    if (isPremium || permanent) return true
+    val t = tier.trim().lowercase()
+    if (t.isEmpty() || t == "free") return false
+    val expMs = normalizeTimestampMs(expiresAtRaw)
+    val curMs = normalizeTimestampMs(nowMs)
+    return expMs > curMs
+}
+
+/** Parses ISO-8601 / RFC3339 UTC or offset timestamps into Unix milliseconds (0L on failure). */
+fun parseIso8601ToUnixMs(raw: String): Long {
+    val s = raw.trim()
+    if (s.length < 10) return 0L
+    val year = s.substring(0, 4).toIntOrNull() ?: return 0L
+    if (s.getOrNull(4) != '-') return 0L
+    val month = s.substring(5, 7).toIntOrNull() ?: return 0L
+    if (s.getOrNull(7) != '-') return 0L
+    val day = s.substring(8, 10).toIntOrNull() ?: return 0L
+    if (month !in 1..12 || day !in 1..31) return 0L
+
+    var hour = 0
+    var minute = 0
+    var second = 0
+    var millis = 0L
+    var tzOffsetSec = 0L
+
+    if (s.length > 10 && (s[10] == 'T' || s[10] == 't' || s[10] == ' ')) {
+        val rest = s.substring(11)
+        if (rest.length < 5 || rest.getOrNull(2) != ':') return 0L
+        hour = rest.substring(0, 2).toIntOrNull() ?: return 0L
+        minute = rest.substring(3, 5).toIntOrNull() ?: return 0L
+        var idx = 5
+        if (idx < rest.length && rest[idx] == ':') {
+            if (idx + 3 > rest.length) return 0L
+            second = rest.substring(idx + 1, idx + 3).toIntOrNull() ?: return 0L
+            idx += 3
+        }
+        if (idx < rest.length && rest[idx] == '.') {
+            idx++
+            val fracStart = idx
+            while (idx < rest.length && rest[idx] in '0'..'9') idx++
+            val frac = rest.substring(fracStart, idx)
+            if (frac.isNotEmpty()) {
+                val msStr = when {
+                    frac.length >= 3 -> frac.substring(0, 3)
+                    frac.length == 2 -> "${frac}0"
+                    else -> "${frac}00"
+                }
+                millis = msStr.toLongOrNull() ?: 0L
+            }
+        }
+        if (idx < rest.length) {
+            val tz = rest.substring(idx).trim()
+            if (tz.isNotEmpty() && tz != "Z" && tz != "z") {
+                val sign = when (tz[0]) {
+                    '+' -> 1L
+                    '-' -> -1L
+                    else -> 0L
+                }
+                if (sign != 0L) {
+                    val tzDigits = tz.substring(1).replace(":", "")
+                    if (tzDigits.length >= 2) {
+                        val tzH = tzDigits.substring(0, 2).toLongOrNull() ?: 0L
+                        val tzM = if (tzDigits.length >= 4) tzDigits.substring(2, 4).toLongOrNull() ?: 0L else 0L
+                        tzOffsetSec = sign * (tzH * 3600L + tzM * 60L)
+                    }
+                }
+            }
+        }
+    }
+
+    if (hour !in 0..23 || minute !in 0..59 || second !in 0..60) return 0L
+
+    // Howard Hinnant civil-from-days inverse (UTC)
+    val y = if (month <= 2) year - 1 else year
+    val era = if (y >= 0) y / 400 else (y - 399) / 400
+    val yoe = (y - era * 400).toLong()
+    val m = month.toLong()
+    val doy = (153L * (m + if (m > 2L) -3L else 9L) + 2L) / 5L + day.toLong() - 1L
+    val doe = yoe * 365L + yoe / 4L - yoe / 100L + doy
+    val daysSinceEpoch = era.toLong() * 146097L + doe - 719468L
+    val totalSec = daysSinceEpoch * 86400L + hour.toLong() * 3600L + minute.toLong() * 60L + second.toLong() - tzOffsetSec
+    return if (totalSec <= 0L) 0L else totalSec * 1000L + millis
+}
+
+private fun parseNumericLongString(raw: String): Long? {
+    val s = raw.trim()
+    if (s.isEmpty()) return null
+    s.toLongOrNull()?.let { return if (it >= 0L) it else 0L }
+    val d = s.toDoubleOrNull()
+    if (d != null && !d.isNaN() && !d.isInfinite() && d >= 0.0) {
+        return d.toLong()
+    }
+    return null
+}
+
+private fun parseFirestoreLong(field: JSONObject?): Long {
+    if (field == null) return 0L
+    if (field.has("integerValue")) {
+        parseNumericLongString(field.optString("integerValue", ""))?.let { return it }
+    }
+    if (field.has("doubleValue")) {
+        val d = field.optDouble("doubleValue", Double.NaN)
+        if (!d.isNaN() && !d.isInfinite() && d >= 0.0) return d.toLong()
+    }
+    if (field.has("timestampValue")) {
+        val ts = parseIso8601ToUnixMs(field.optString("timestampValue", ""))
+        if (ts > 0L) return ts
+    }
+    if (field.has("stringValue")) {
+        val raw = field.optString("stringValue", "").trim()
+        parseNumericLongString(raw)?.let { return it }
+        val ts = parseIso8601ToUnixMs(raw)
+        if (ts > 0L) return ts
+    }
+    return 0L
+}
+
+private fun parseFirestoreTimestampMs(field: JSONObject?): Long =
+    normalizeTimestampMs(parseFirestoreLong(field))
+
+private fun parseFirestoreBool(field: JSONObject?): Boolean {
+    if (field == null) return false
+    if (field.has("booleanValue")) {
+        return field.optBoolean("booleanValue", false)
+    }
+    if (field.has("integerValue")) {
+        val n = parseNumericLongString(field.optString("integerValue", "")) ?: 0L
+        return n != 0L
+    }
+    if (field.has("doubleValue")) {
+        val d = field.optDouble("doubleValue", 0.0)
+        return !d.isNaN() && d != 0.0
+    }
+    if (field.has("stringValue")) {
+        return when (field.optString("stringValue", "").trim().lowercase()) {
+            "true", "1", "yes" -> true
+            else -> false
+        }
+    }
+    return false
+}
+
 data class CloudSnapshot(
     val entries: MutableList<WatchedEntry>?,
     val updatedAt: Long
@@ -50,14 +204,8 @@ data class UserProfile(
 ) {
     fun expiresAtMs(): Long = normalizeTimestampMs(expiresAt)
 
-    fun isActive(nowMs: Long = System.currentTimeMillis()): Boolean {
-        if (isPremium || permanent) return true
-        val t = tier.trim().lowercase()
-        if (t.isEmpty() || t == "free") return false
-        val expMs = expiresAtMs()
-        val curMs = normalizeTimestampMs(nowMs)
-        return expMs > curMs
-    }
+    fun isActive(nowMs: Long = System.currentTimeMillis()): Boolean =
+        isUserPremium(isPremium, permanent, tier, expiresAt, nowMs)
 
     /** "free" | "premium" | "special" (or custom paid tier) after expiry check. */
     fun effectiveTier(nowMs: Long = System.currentTimeMillis()): String {
@@ -587,26 +735,13 @@ object FirebaseClient {
 
     private fun parseProfile(fields: JSONObject?): UserProfile {
         fun str(k: String) = fields?.optJSONObject(k)?.optString("stringValue", "") ?: ""
-        fun long(k: String): Long {
-            val obj = fields?.optJSONObject(k) ?: return 0L
-            if (obj.has("integerValue")) {
-                obj.optString("integerValue", "").toLongOrNull()?.let { return it }
-            }
-            if (obj.has("doubleValue")) {
-                val d = obj.optDouble("doubleValue", Double.NaN)
-                if (!d.isNaN() && !d.isInfinite() && d >= 0.0) return d.toLong()
-            }
-            if (obj.has("stringValue")) {
-                obj.optString("stringValue", "").trim().toLongOrNull()?.let { return it }
-            }
-            return 0L
-        }
-        fun bool(k: String) = fields?.optJSONObject(k)?.optBoolean("booleanValue", false) ?: false
+        fun long(k: String): Long = parseFirestoreLong(fields?.optJSONObject(k))
+        fun bool(k: String): Boolean = parseFirestoreBool(fields?.optJSONObject(k))
         return UserProfile(
             nickname = str("nickname"),
             avatarB64 = str("avatar"),
             tier = str("subscription_tier").ifBlank { "free" },
-            expiresAt = normalizeTimestampMs(long("subscription_expires_at")),
+            expiresAt = parseFirestoreTimestampMs(fields?.optJSONObject("subscription_expires_at")),
             permanent = bool("subscription_permanent"),
             isPremium = bool("is_premium"),
             grantedBy = str("granted_by"),
@@ -625,10 +760,25 @@ object FirebaseClient {
             is ApiResult.Ok -> r.value
             is ApiResult.Err -> return r
         }
-        if (resp.first == 404) return ApiResult.Ok(s to UserProfile())
+        if (resp.first == 404) {
+            Log.i("LainyPremium", "fetchProfile uid=${session.userId} HTTP 404 -> default free profile (effectivePremium=false)")
+            return ApiResult.Ok(s to UserProfile())
+        }
         if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
         return try {
-            ApiResult.Ok(s to parseProfile(JSONObject(resp.second).optJSONObject("fields")))
+            val fields = JSONObject(resp.second).optJSONObject("fields")
+            val profile = parseProfile(fields)
+            val nowMs = System.currentTimeMillis()
+            val effectivePremium = profile.isActive(nowMs)
+            val rawIsPrem = fields?.optJSONObject("is_premium")?.toString() ?: "null"
+            val rawTier = fields?.optJSONObject("subscription_tier")?.toString() ?: "null"
+            val rawPerm = fields?.optJSONObject("subscription_permanent")?.toString() ?: "null"
+            val rawExp = fields?.optJSONObject("subscription_expires_at")?.toString() ?: "null"
+            Log.i(
+                "LainyPremium",
+                "fetchProfile uid=${session.userId} raw(is_premium=$rawIsPrem tier=$rawTier permanent=$rawPerm expires_at=$rawExp) -> parsed(is_premium=${profile.isPremium} tier=${profile.tier} permanent=${profile.permanent} expires_at_ms=${profile.expiresAtMs()} now_ms=$nowMs effectivePremium=$effectivePremium)"
+            )
+            ApiResult.Ok(s to profile)
         } catch (e: Exception) {
             ApiResult.Err("Ошибка разбора профиля: ${e.message}")
         }
@@ -1300,6 +1450,7 @@ object FirebaseClient {
         explicitCurrent: CurrentWatchingInfo?,
         now: Long,
         includeLastSeen: Boolean,
+        includeIsPremium: Boolean,
         mask: MutableList<String>,
         fields: JSONObject
     ) {
@@ -1322,7 +1473,7 @@ object FirebaseClient {
         }
 
         if ("email" !in mask) mask.add("email")
-        if ("is_premium" !in mask) mask.add("is_premium")
+        if (includeIsPremium && "is_premium" !in mask) mask.add("is_premium")
         if (includeLastSeen && "last_seen" !in mask) mask.add("last_seen")
         if ("hide_watching_status" !in mask) mask.add("hide_watching_status")
         if ("current_watching" !in mask) mask.add("current_watching")
@@ -1336,7 +1487,9 @@ object FirebaseClient {
             fields.put("nickname", JSONObject().put("stringValue", nick))
             fields.put("nickname_lower", JSONObject().put("stringValue", nick.lowercase()))
         }
-        fields.put("is_premium", JSONObject().put("booleanValue", profile.isActive()))
+        if (includeIsPremium) {
+            fields.put("is_premium", JSONObject().put("booleanValue", profile.isActive()))
+        }
         if (includeLastSeen) {
             fields.put("last_seen", JSONObject().put("integerValue", now.toString()))
         }
@@ -1375,7 +1528,8 @@ object FirebaseClient {
         profile: UserProfile,
         entries: List<WatchedEntry>,
         updatedAt: Long = nowUnix(),
-        explicitCurrent: CurrentWatchingInfo? = null
+        explicitCurrent: CurrentWatchingInfo? = null,
+        includeIsPremium: Boolean = true
     ): ApiResult<Pair<AuthSession, Long>> {
         val now = nowUnix()
         val ts = if (updatedAt > 0L) updatedAt else now
@@ -1398,6 +1552,7 @@ object FirebaseClient {
             explicitCurrent = explicitCurrent,
             now = now,
             includeLastSeen = includeLastSeen,
+            includeIsPremium = includeIsPremium,
             mask = mask,
             fields = fields
         )
@@ -1422,7 +1577,8 @@ object FirebaseClient {
         session: AuthSession,
         profile: UserProfile,
         entries: List<WatchedEntry>,
-        explicitCurrent: CurrentWatchingInfo? = null
+        explicitCurrent: CurrentWatchingInfo? = null,
+        includeIsPremium: Boolean = true
     ): ApiResult<AuthSession> {
         val now = nowUnix()
         val claimedLastSeenPrev = tryClaimLastSeen(now)
@@ -1440,6 +1596,7 @@ object FirebaseClient {
             explicitCurrent = explicitCurrent,
             now = now,
             includeLastSeen = includeLastSeen,
+            includeIsPremium = includeIsPremium,
             mask = mask,
             fields = fields
         )
@@ -1462,21 +1619,8 @@ object FirebaseClient {
 
     private fun parseFriendUserDoc(uid: String, fields: JSONObject?, status: String, createdAt: Long): FriendProfile {
         fun str(o: JSONObject?, k: String) = o?.optJSONObject(k)?.optString("stringValue", "") ?: ""
-        fun long(o: JSONObject?, k: String): Long {
-            val field = o?.optJSONObject(k) ?: return 0L
-            if (field.has("integerValue")) {
-                field.optString("integerValue", "").trim().toLongOrNull()?.let { return it }
-            }
-            if (field.has("doubleValue")) {
-                val d = field.optDouble("doubleValue", Double.NaN)
-                if (!d.isNaN() && !d.isInfinite() && d >= 0.0) return d.toLong()
-            }
-            if (field.has("stringValue")) {
-                field.optString("stringValue", "").trim().toLongOrNull()?.let { return it }
-            }
-            return 0L
-        }
-        fun bool(o: JSONObject?, k: String) = o?.optJSONObject(k)?.optBoolean("booleanValue", false) ?: false
+        fun long(o: JSONObject?, k: String): Long = parseFirestoreLong(o?.optJSONObject(k))
+        fun bool(o: JSONObject?, k: String): Boolean = parseFirestoreBool(o?.optJSONObject(k))
 
         val prof = parseProfile(fields)
         val isPrem = bool(fields, "is_premium") || prof.isActive()

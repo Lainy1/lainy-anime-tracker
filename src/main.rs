@@ -202,16 +202,48 @@ type RelatedMsg = (u64, Result<Vec<RelatedAnime>, String>);
 type ShikimoriImportMsg = Result<Vec<WatchedEntry>, String>;
 type CalendarMsg = Result<Vec<CalendarAnimeItem>, String>;
 
+fn deserialize_u32_lenient<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(val) = opt else {
+        return Ok(0);
+    };
+    if let Some(u) = val.as_u64() {
+        return Ok(u.min(u32::MAX as u64) as u32);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f >= 0.0 {
+            return Ok(f.floor().min(u32::MAX as f64) as u32);
+        }
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(f) = s.trim().parse::<f64>() {
+            if f.is_finite() && f >= 0.0 {
+                return Ok(f.floor().min(u32::MAX as f64) as u32);
+            }
+        }
+    }
+    Ok(0)
+}
+
 #[derive(Deserialize)]
 struct PlayerIpcEvent {
     #[serde(rename = "type")]
     kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_u32_lenient")]
     episode: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_u32_lenient")]
     time: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_u32_lenient")]
     duration: u32,
+    #[serde(default, deserialize_with = "deserialize_u32_lenient")]
+    from_sec: u32,
+    #[serde(default, deserialize_with = "deserialize_u32_lenient")]
+    to_sec: u32,
+    #[serde(default, deserialize_with = "deserialize_u32_lenient")]
+    next_episode: u32,
     #[serde(default)]
     immediate: bool,
     #[serde(default)]
@@ -220,6 +252,10 @@ struct PlayerIpcEvent {
     save_dub: bool,
     #[serde(default)]
     browser_url: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 enum ShikimoriOAuthMsg {
@@ -891,10 +927,9 @@ impl AniLibertyApp {
         if need_startup_2fa {
             app.check_2fa_device_async(&cc.egui_ctx, false);
         } else if app.session.is_some() && app.firebase_cfg.is_configured() {
-            app.auto_sync_async(&cc.egui_ctx);
             app.refresh_profile_async(&cc.egui_ctx);
+            app.auto_sync_async(&cc.egui_ctx);
             app.refresh_friends_async(&cc.egui_ctx);
-            app.sync_public_status_async(&cc.egui_ctx, None);
             if startup_silent_2fa_check {
                 app.check_2fa_device_async(&cc.egui_ctx, true);
             }
@@ -1135,33 +1170,35 @@ impl AniLibertyApp {
                 "exit_fullscreen" => self.set_player_fullscreen(ctx, false),
                 "toggle_fullscreen" => self.set_player_fullscreen(ctx, !self.is_player_fullscreen),
                 other => {
-                    if let Ok(ev) = serde_json::from_str::<PlayerIpcEvent>(other) {
-                        if let Some(url) = ev.browser_url.as_deref().filter(|u| !u.trim().is_empty()) {
-                            self.active_browser_url = Some(url.to_string());
-                        }
-                        match ev.kind.as_str() {
-                            "progress" => {
-                                self.last_player_ep = ev.episode;
-                                self.last_player_pos_sec = ev.time;
-                                if ev.duration > 0 {
-                                    self.last_player_dur_sec = ev.duration;
-                                }
-                                self.record_player_progress(
-                                    ctx,
-                                    ev.episode,
-                                    ev.time,
-                                    ev.duration,
-                                    false,
-                                    ev.immediate,
-                                    false,
-                                );
+                    match serde_json::from_str::<PlayerIpcEvent>(other) {
+                        Ok(ev) => {
+                            let active_anime_id = match &self.screen {
+                                Screen::Detail(r) => r.id,
+                                Screen::Home => 0,
+                            };
+                            if let Some(url) = ev.browser_url.as_deref().filter(|u| !u.trim().is_empty()) {
+                                self.active_browser_url = Some(url.to_string());
                             }
-                            "episode_watched" => {
-                                if ev.episode > 0 {
+                            match ev.kind.as_str() {
+                                "progress" => {
+                                    let pct = if ev.duration > 0 {
+                                        (ev.time as f64 / ev.duration as f64) * 100.0
+                                    } else {
+                                        0.0
+                                    };
+                                    println!(
+                                        "[LainyPlayer] event=timecode source={} anime_id={} episode={} sec={} duration={} percent={:.1}% timecode={} immediate={}",
+                                        ev.source.as_deref().unwrap_or("unknown"),
+                                        active_anime_id,
+                                        ev.episode,
+                                        ev.time,
+                                        ev.duration,
+                                        pct,
+                                        format_timecode(ev.time),
+                                        ev.immediate
+                                    );
                                     self.last_player_ep = ev.episode;
-                                    if ev.time > 0 {
-                                        self.last_player_pos_sec = ev.time;
-                                    }
+                                    self.last_player_pos_sec = ev.time;
                                     if ev.duration > 0 {
                                         self.last_player_dur_sec = ev.duration;
                                     }
@@ -1171,78 +1208,168 @@ impl AniLibertyApp {
                                         ev.time,
                                         ev.duration,
                                         false,
-                                        true,
-                                        true,
+                                        ev.immediate,
+                                        false,
                                     );
                                 }
-                            }
-                            "ended" => {
-                                self.last_player_ep = ev.episode;
-                                self.last_player_pos_sec = 0;
-                                if ev.duration > 0 {
-                                    self.last_player_dur_sec = ev.duration;
-                                }
-                                self.record_player_progress(
-                                    ctx,
-                                    ev.episode,
-                                    ev.time,
-                                    ev.duration,
-                                    true,
-                                    true,
-                                    true,
-                                );
-                            }
-                            "episode_change" => {
-                                if let Some(voice_name) =
-                                    ev.voice.clone().filter(|v| !v.trim().is_empty())
-                                {
-                                    self.set_entry_preferred_dub(ctx, voice_name);
-                                }
-                                self.last_player_ep = ev.episode;
-                                self.last_player_pos_sec = 0;
-                                self.last_player_dur_sec = 0;
-                                self.record_player_progress(
-                                    ctx,
-                                    ev.episode,
-                                    0,
-                                    0,
-                                    false,
-                                    true,
-                                    false,
-                                );
-                            }
-                            "voice_change" => {
-                                if ev.save_dub {
-                                    if let Some(voice_name) = ev.voice.clone().filter(|v| !v.trim().is_empty()) {
-                                        self.set_entry_preferred_dub(ctx, voice_name);
+                                "episode_watched" => {
+                                    let pct = if ev.duration > 0 {
+                                        (ev.time as f64 / ev.duration as f64) * 100.0
+                                    } else {
+                                        0.0
+                                    };
+                                    println!(
+                                        "[LainyPlayer] event=watched_95 source={} anime_id={} episode={} sec={} duration={} percent={:.1}%",
+                                        ev.source.as_deref().unwrap_or("unknown"),
+                                        active_anime_id,
+                                        ev.episode,
+                                        ev.time,
+                                        ev.duration,
+                                        pct
+                                    );
+                                    if ev.episode > 0 {
+                                        self.last_player_ep = ev.episode;
+                                        if ev.time > 0 {
+                                            self.last_player_pos_sec = ev.time;
+                                        }
+                                        if ev.duration > 0 {
+                                            self.last_player_dur_sec = ev.duration;
+                                        }
+                                        self.record_player_progress(
+                                            ctx,
+                                            ev.episode,
+                                            ev.time,
+                                            ev.duration,
+                                            false,
+                                            true,
+                                            true,
+                                        );
                                     }
                                 }
-                                if ev.episode > 0 {
+                                "ended" => {
+                                    let pct = if ev.duration > 0 {
+                                        (ev.time as f64 / ev.duration as f64) * 100.0
+                                    } else {
+                                        100.0
+                                    };
+                                    println!(
+                                        "[LainyPlayer] event=ended source={} anime_id={} episode={} sec={} duration={} percent={:.1}%",
+                                        ev.source.as_deref().unwrap_or("unknown"),
+                                        active_anime_id,
+                                        ev.episode,
+                                        ev.time,
+                                        ev.duration,
+                                        pct
+                                    );
+                                    self.last_player_ep = ev.episode;
+                                    self.last_player_pos_sec = 0;
+                                    if ev.duration > 0 {
+                                        self.last_player_dur_sec = ev.duration;
+                                    }
                                     self.record_player_progress(
                                         ctx,
                                         ev.episode,
                                         ev.time,
                                         ev.duration,
+                                        true,
+                                        true,
+                                        true,
+                                    );
+                                }
+                                "op_skip" => {
+                                    let pct = if ev.duration > 0 {
+                                        (ev.from_sec as f64 / ev.duration as f64) * 100.0
+                                    } else {
+                                        0.0
+                                    };
+                                    println!(
+                                        "[LainyPlayer] event=op_skip source={} anime_id={} episode={} sec={} to_sec={} duration={} percent={:.1}%",
+                                        ev.source.as_deref().unwrap_or("unknown"),
+                                        active_anime_id,
+                                        ev.episode,
+                                        ev.from_sec,
+                                        ev.to_sec,
+                                        ev.duration,
+                                        pct
+                                    );
+                                }
+                                "auto_next" => {
+                                    let pct = if ev.duration > 0 {
+                                        (ev.time as f64 / ev.duration as f64) * 100.0
+                                    } else {
+                                        100.0
+                                    };
+                                    println!(
+                                        "[LainyPlayer] event=auto_next source={} anime_id={} episode={} next_episode={} sec={} duration={} percent={:.1}%",
+                                        ev.source.as_deref().unwrap_or("unknown"),
+                                        active_anime_id,
+                                        ev.episode,
+                                        ev.next_episode,
+                                        ev.time,
+                                        ev.duration,
+                                        pct
+                                    );
+                                }
+                                "debug_log" => {
+                                    if let Some(m) = ev.message.as_deref() {
+                                        println!("[LainyPlayerJS] {m}");
+                                    }
+                                }
+                                "episode_change" => {
+                                    if let Some(voice_name) =
+                                        ev.voice.clone().filter(|v| !v.trim().is_empty())
+                                    {
+                                        self.set_entry_preferred_dub(ctx, voice_name);
+                                    }
+                                    self.last_player_ep = ev.episode;
+                                    self.last_player_pos_sec = 0;
+                                    self.last_player_dur_sec = 0;
+                                    self.record_player_progress(
+                                        ctx,
+                                        ev.episode,
+                                        0,
+                                        0,
                                         false,
-                                        false,
+                                        true,
                                         false,
                                     );
                                 }
-                            }
-                            "open_external" => {
-                                if let Some(url) = ev.browser_url.filter(|u| !u.trim().is_empty()) {
-                                    open_in_browser(&url);
+                                "voice_change" => {
+                                    if ev.save_dub {
+                                        if let Some(voice_name) = ev.voice.clone().filter(|v| !v.trim().is_empty()) {
+                                            self.set_entry_preferred_dub(ctx, voice_name);
+                                        }
+                                    }
+                                    if ev.episode > 0 {
+                                        self.record_player_progress(
+                                            ctx,
+                                            ev.episode,
+                                            ev.time,
+                                            ev.duration,
+                                            false,
+                                            false,
+                                            false,
+                                        );
+                                    }
                                 }
-                            }
-                            "open_profile" => {
-                                if self.session.is_some() {
-                                    self.show_profile_window = true;
-                                    self.refresh_profile_async(ctx);
-                                } else {
-                                    self.show_auth_window = true;
+                                "open_external" => {
+                                    if let Some(url) = ev.browser_url.filter(|u| !u.trim().is_empty()) {
+                                        open_in_browser(&url);
+                                    }
                                 }
+                                "open_profile" => {
+                                    if self.session.is_some() {
+                                        self.show_profile_window = true;
+                                        self.refresh_profile_async(ctx);
+                                    } else {
+                                        self.show_auth_window = true;
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
+                        }
+                        Err(e) => {
+                            println!("[LainyPlayer] IPC JSON parse error: {e} payload={other}");
                         }
                     }
                 }
@@ -1378,15 +1505,26 @@ impl AniLibertyApp {
                     self.profile_loaded = true;
                     firebase::save_profile_cache(&self.profile);
                     self.profile_busy = false;
-                    if self.profile.is_premium_active() {
+                    let eff_prem = self.profile.is_premium_active();
+                    println!(
+                        "[LainyPremium] PC profile applied: profile_loaded=true is_premium={} tier='{}' permanent={} expires_at_ms={} effectivePremium={} adsAllowed={}",
+                        self.profile.is_premium,
+                        self.profile.tier,
+                        self.profile.permanent,
+                        self.profile.expires_at_ms(),
+                        eff_prem,
+                        self.profile_loaded && !eff_prem,
+                    );
+                    if eff_prem {
                         self.payment_poll_until = None;
                         self.payment_next_poll = None;
                     }
-                    if !was_loaded || was_premium != self.profile.is_premium_active() {
+                    if !was_loaded {
+                        self.sync_public_status_async(ctx, None);
+                    }
+                    if !was_loaded || was_premium != eff_prem {
                         self.player_sources_dirty = true;
-                        if was_premium != self.profile.is_premium_active()
-                            && self.profile.is_premium_active()
-                        {
+                        if was_premium != eff_prem && eff_prem {
                             self.toast = Some((
                                 format!("Подписка «{}» активирована! Реклама отключена.", self.profile.tier_label()),
                                 Instant::now() + Duration::from_secs(5),
@@ -1396,8 +1534,11 @@ impl AniLibertyApp {
                 }
                 ProfileMsg::Loaded(Err(err)) => {
                     self.profile_busy = false;
-                    self.profile_loaded = true;
-                    self.player_sources_dirty = true;
+                    // Strictly keep profile_loaded=false on error so Yandex Ads NEVER initialize/render before real Firestore load!
+                    println!(
+                        "[LainyPremium] PC profile load FAILED: err='{}' -> keeping profile_loaded={} adsAllowed=false",
+                        err, self.profile_loaded
+                    );
                     if self.show_profile_window {
                         self.profile_notice = Some((err, true));
                     }
@@ -1867,7 +2008,7 @@ impl AniLibertyApp {
                             self.watched = storage::sanitize_and_dedup_watched(items);
                             let _ = storage::save_watched(&self.watched);
                             self.sync_note_buffer_from_watched();
-                            self.local_updated_at = cloud_updated_at.max(firebase::now_unix());
+                            self.local_updated_at = cloud_updated_at;
                             self.is_dirty = false;
                             self.dirty_push_deadline = None;
                             storage::save_sync_meta(&storage::SyncMeta {
@@ -2426,15 +2567,57 @@ impl AniLibertyApp {
                 self.watched[idx].has_new_episode = false;
                 let _ = storage::save_watched(&self.watched);
             }
-            if self.watched[idx].current_episode > 0 {
-                let pos = self.watched[idx].effective_position_sec();
-                self.pending_resume_episode = Some(self.watched[idx].current_episode);
+            let mut resume_ep = self.watched[idx].current_episode;
+            let mut pos = self.watched[idx].effective_position_sec();
+            let mut dur = self.watched[idx].duration_sec;
+            let tc_key = storage::playback_timecode_key(
+                self.watched[idx].id,
+                self.watched[idx].source,
+                self.watched[idx].shikimori_id,
+                &self.watched[idx].title,
+            );
+            let title_key = format!("t:{}", storage::normalize_title_key(&self.watched[idx].title));
+            let local_tc = storage::load_local_playback_timecode(&tc_key)
+                .or_else(|| (title_key != tc_key).then(|| storage::load_local_playback_timecode(&title_key)).flatten());
+            if let Some(local) = local_tc {
+                if local.episode > 0
+                    && (local.updated_at > self.watched[idx].last_watched_at
+                        || (local.episode == resume_ep && local.sec > pos))
+                {
+                    resume_ep = local.episode;
+                    pos = local.sec;
+                    if local.duration_sec > 0 {
+                        dur = local.duration_sec;
+                    }
+                }
+            }
+            if resume_ep > 0 {
+                self.pending_resume_episode = Some(resume_ep);
                 self.pending_resume_sec = pos;
-                self.last_player_ep = self.watched[idx].current_episode;
+                self.last_player_ep = resume_ep;
                 self.last_player_pos_sec = pos;
-                self.last_player_dur_sec = self.watched[idx].duration_sec;
+                self.last_player_dur_sec = dur;
             }
             self.current_note_buffer = self.watched[idx].note.clone();
+        } else {
+            let tc_key = storage::playback_timecode_key(
+                release.id,
+                release.source,
+                release.effective_shikimori_id(),
+                release.display_title(),
+            );
+            let title_key = format!("t:{}", storage::normalize_title_key(release.display_title()));
+            let local_tc = storage::load_local_playback_timecode(&tc_key)
+                .or_else(|| (title_key != tc_key).then(|| storage::load_local_playback_timecode(&title_key)).flatten());
+            if let Some(local) = local_tc {
+                if local.episode > 0 {
+                    self.pending_resume_episode = Some(local.episode);
+                    self.pending_resume_sec = local.sec;
+                    self.last_player_ep = local.episode;
+                    self.last_player_pos_sec = local.sec;
+                    self.last_player_dur_sec = local.duration_sec;
+                }
+            }
         }
 
         self.detail_anim_at = Instant::now();
@@ -2453,8 +2636,7 @@ impl AniLibertyApp {
                 true,
                 false,
             );
-        }
-        if self.is_dirty && !self.cloud_busy {
+        } else if self.is_dirty {
             let _ = storage::save_watched(&self.watched);
             storage::save_sync_meta(&storage::SyncMeta {
                 local_updated_at: self.local_updated_at,
@@ -3013,6 +3195,7 @@ impl AniLibertyApp {
         let cfg = self.firebase_cfg.clone();
         let local_entries = self.watched.clone();
         let profile = self.profile.clone();
+        let include_is_premium = self.profile_loaded;
         let explicit_current = if profile.hide_watching_status {
             None
         } else {
@@ -3051,6 +3234,7 @@ impl AniLibertyApp {
                             &local_entries,
                             push_ts,
                             explicit_current,
+                            include_is_premium,
                         ) {
                             Ok((s2, ts)) => {
                                 let _ = tx.send(FirebaseMsg::SyncPushSuccess {
@@ -3102,6 +3286,7 @@ impl AniLibertyApp {
         let cfg = self.firebase_cfg.clone();
         let entries = self.watched.clone();
         let profile = self.profile.clone();
+        let include_is_premium = self.profile_loaded;
         let explicit_current = if profile.hide_watching_status {
             None
         } else {
@@ -3124,6 +3309,7 @@ impl AniLibertyApp {
                 &entries,
                 push_ts,
                 explicit_current,
+                include_is_premium,
             ) {
                 Ok((fresh_session, ts)) => {
                     let _ = tx.send(FirebaseMsg::SyncPushSuccess {
@@ -3156,6 +3342,7 @@ impl AniLibertyApp {
         }
         let cfg = self.firebase_cfg.clone();
         let profile = self.profile.clone();
+        let include_is_premium = self.profile_loaded;
         let entries = self.watched.clone();
         let tx = self.friends_tx.clone();
         let ctx_clone = ctx.clone();
@@ -3165,7 +3352,14 @@ impl AniLibertyApp {
             } else {
                 explicit_current
             };
-            let res = firebase::push_public_status(&cfg, &session, &profile, &entries, effective_current);
+            let res = firebase::push_public_status(
+                &cfg,
+                &session,
+                &profile,
+                &entries,
+                effective_current,
+                include_is_premium,
+            );
             let _ = tx.send(FriendsMsg::PublicStatusPushed(res));
             ctx_clone.request_repaint();
         });
@@ -3357,10 +3551,9 @@ impl AniLibertyApp {
 
         if from_startup {
             if self.firebase_cfg.is_configured() {
-                self.auto_sync_async(ctx);
                 self.refresh_profile_async(ctx);
+                self.auto_sync_async(ctx);
                 self.refresh_friends_async(ctx);
-                self.sync_public_status_async(ctx, None);
             }
             return;
         }
@@ -10263,6 +10456,7 @@ impl eframe::App for AniLibertyApp {
                     &self.watched,
                     ts,
                     explicit_current,
+                    self.profile_loaded,
                 ) {
                     let _ = firebase::save_session(&fresh_sess);
                     self.is_dirty = false;
@@ -10453,9 +10647,38 @@ const SUBFRAME_FULLSCREEN_INIT_JS: &str = r#"(function() {
       } catch (_) {}
     }
   }, true);
+
+  // Bidirectional Kodik postMessage relay for nested wrapper frames (e.g. kodik.ydns.eu -> kodikplayer.com)
+  window.addEventListener('message', function(e) {
+    try {
+      if (!e || !e.data) return;
+      var msg = e.data;
+      if (typeof msg === 'string') {
+        try { msg = JSON.parse(msg); } catch (_) { return; }
+      }
+      if (!msg || typeof msg !== 'object') return;
+      var k = typeof msg.key === 'string' ? msg.key : '';
+      if (k === 'kodik_player_api') {
+        var frames = document.querySelectorAll('iframe');
+        for (var i = 0; i < frames.length; i++) {
+          try {
+            if (frames[i].contentWindow && frames[i].contentWindow !== e.source) {
+              frames[i].contentWindow.postMessage(msg, '*');
+            }
+          } catch (_) {}
+        }
+      } else if (k.indexOf('kodik_player_') === 0 && window.parent !== window.top && e.source !== window.parent) {
+        window.top.postMessage(msg, '*');
+      }
+    } catch (_) {}
+  });
 })();"#;
 impl AniLibertyApp {
     fn build_player_state_json(&self) -> String {
+        let active_anime_id = match &self.screen {
+            Screen::Detail(r) => r.id,
+            Screen::Home => 0,
+        };
         let (sh_id, is_meta_loading, preferred_dub, watched_eps, release_total_eps, entry_total_eps) =
             match &self.screen {
                 Screen::Detail(r) => {
@@ -10508,6 +10731,7 @@ impl AniLibertyApp {
                     "hls1080": ep.hls_1080,
                     "hls720": ep.hls_720,
                     "hls480": ep.hls_480,
+                    "duration": ep.duration,
                     "openingStart": op.map(|p| p.0),
                     "openingStop": op.map(|p| p.1),
                     "endingStart": ed.map(|p| p.0),
@@ -10571,8 +10795,10 @@ impl AniLibertyApp {
             .max(self.al_episodes.len() as u32)
             .max(kodik_max_eps);
 
+        let is_prem = self.profile.is_premium_active();
         json!({
             "token": self.detail_session_token,
+            "animeId": active_anime_id,
             "shikimoriId": sh_id,
             "episodesTotal": known_total_eps,
             "initialEpisode": self.pending_resume_episode.unwrap_or(1).max(1),
@@ -10584,8 +10810,8 @@ impl AniLibertyApp {
             "kodikBrowserUrl": kodik_browser_url,
             "alEpisodes": al_eps,
             "kodikTranslations": kodik_translations,
-            "premium": self.profile.is_premium_active(),
-            "adsAllowed": self.profile_loaded && !self.profile.is_premium_active(),
+            "premium": is_prem,
+            "adsAllowed": self.profile_loaded && !is_prem,
             "vastUrl": PLAYER_VAST_TAG_URL,
             "watchedEpisodes": watched_eps,
         })
@@ -10601,20 +10827,26 @@ impl AniLibertyApp {
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if is_minimized && !self.was_minimized {
             self.flush_current_note(ctx);
-            if self.player_session_had_change {
-                if let Some(wv) = &self.player_webview {
-                    let _ = wv.evaluate_script(
-                        "window.__lainyFlushProgress && window.__lainyFlushProgress();",
-                    );
-                }
-            }
             if self.is_dirty {
+                if self.player_session_had_change {
+                    if let Some(wv) = &self.player_webview {
+                        let _ = wv.evaluate_script(
+                            "window.__lainyFlushProgress && window.__lainyFlushProgress(false);",
+                        );
+                    }
+                }
                 let _ = storage::save_watched(&self.watched);
                 storage::save_sync_meta(&storage::SyncMeta {
                     local_updated_at: self.local_updated_at,
                     last_synced_at: 0,
                 });
                 self.flush_cloud_progress_if_dirty(ctx);
+            } else if self.player_session_had_change {
+                if let Some(wv) = &self.player_webview {
+                    let _ = wv.evaluate_script(
+                        "window.__lainyFlushProgress && window.__lainyFlushProgress(true);",
+                    );
+                }
             }
         }
         self.was_minimized = is_minimized;
@@ -11185,8 +11417,12 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     height: 26px; padding: 0 12px; border: 0; border-radius: 7px; font-weight: 700; font-size: 11.5px; color: #0B0F19; cursor: pointer;
     background: linear-gradient(90deg, #38BDF8, #A855F7);
   }}
+  #timecodeBadge {{
+    font-size: 11.5px; color: #00e5ff; font-variant-numeric: tabular-nums;
+    white-space: nowrap; flex-shrink: 0; padding: 0 4px; opacity: 0.92;
+  }}
 </style>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js" onerror="var s=document.createElement('script');s.src='https://unpkg.com/hls.js@1.5.17/dist/hls.min.js';document.head.appendChild(s);"></script>
 </head>
 <body>
 <div class="player-shell">
@@ -11205,6 +11441,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     </select>
     <button id="autoSkipOpBtn" class="auto-op-btn" type="button" title="Автоматически пропускать опенинг">Автопропуск OP</button>
     <button id="autoNextEpBtn" class="auto-op-btn" type="button" title="Автопереход на следующую серию">Автопереход: ВКЛ</button>
+    <span id="timecodeBadge" title="Текущий таймкод">00:00:00</span>
     <select id="mirrorSelect" title="Источник плеера Kodik" style="display:none;">
       <option value="kodik.ydns.eu">Kodik: kodik.ydns.eu</option>
     </select>
@@ -11258,6 +11495,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   const qualitySelect = document.getElementById('qualitySelect');
   const autoSkipOpBtn = document.getElementById('autoSkipOpBtn');
   const autoNextEpBtn = document.getElementById('autoNextEpBtn');
+  const timecodeBadge = document.getElementById('timecodeBadge');
   const mirrorSelect = document.getElementById('mirrorSelect');
   const video = document.getElementById('hlsVideo');
   const kodikFrame = document.getElementById('kodikFrame');
@@ -11366,6 +11604,13 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   }}
   const aniSkipCache = Object.create(null);
 
+  function updateTimecodeBadge(sec, dur) {{
+    if (!timecodeBadge) return;
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const d = Math.max(0, Math.floor(Number(dur) || 0));
+    timecodeBadge.textContent = d > 0 ? (formatTimecode(s) + ' / ' + formatTimecode(d)) : formatTimecode(s);
+  }}
+
   function getVideoDurationSec() {{
     const d = Number(video.duration);
     if (Number.isFinite(d) && d > 0) return d;
@@ -11375,6 +11620,9 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
         if (Number.isFinite(sEnd) && sEnd > 0) return sEnd;
       }}
     }} catch (_) {{}}
+    const epObj = pickAlEpisodeObject(currentEpisode);
+    const metaDur = epObj ? Number(epObj.duration) : 0;
+    if (Number.isFinite(metaDur) && metaDur > 0) return metaDur;
     return 0;
   }}
 
@@ -11519,11 +11767,15 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (watchedSentForEp[ep]) return;
     watchedSentForEp[ep] = true;
     if (fromEnded) return;
+    const sFloor = Math.max(0, Math.floor(Number(timeSec) || 0));
+    const dFloor = Math.max(0, Math.floor(Number(durSec) || 0));
+    console.log('[LainyPlayer] 95% watched', {{ source: activeKind, anime_id: Number(state.animeId) || 0, episode: ep, sec: sFloor, duration: dFloor, percent: dFloor > 0 ? Number(((sFloor / dFloor) * 100).toFixed(1)) : 0 }});
     sendIpc({{
       type: 'episode_watched',
+      source: activeKind || 'unknown',
       episode: ep,
-      time: Math.max(0, Math.floor(Number(timeSec) || 0)),
-      duration: Math.max(0, Math.floor(Number(durSec) || 0)),
+      time: sFloor,
+      duration: dFloor,
       immediate: true
     }});
   }}
@@ -11550,6 +11802,16 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
           if (seekActivePlayer(skipIv.opEnd)) {{
             autoSkippedOpEp = currentEpisode;
             autoSkippedKodikOpEp = currentEpisode;
+            const durFloor = Math.max(0, Math.floor(sourceKind === 'al' ? getVideoDurationSec() : (kodikDurationSec || 0)));
+            console.log('[LainyPlayer] auto OP skip', {{ source: sourceKind, anime_id: Number(state.animeId) || 0, episode: currentEpisode, sec: Math.floor(tSec), to_sec: Math.floor(skipIv.opEnd), duration: durFloor }});
+            sendIpc({{
+              type: 'op_skip',
+              source: sourceKind,
+              episode: currentEpisode,
+              from_sec: Math.max(0, Math.floor(tSec)),
+              to_sec: Math.max(0, Math.floor(skipIv.opEnd)),
+              duration: durFloor
+            }});
             showNotice('Опенинг пропущен (' + formatTimecode(skipIv.opEnd) + ')');
             hideSkipSegmentBtn();
             return;
@@ -11609,13 +11871,23 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (isOpening && autoSkipOp && autoSkippedKodikOpEp !== currentEpisode) {{
       autoSkippedKodikOpEp = currentEpisode;
       autoSkippedOpEp = currentEpisode;
+      const toFloor = (targetSec != null && Number.isFinite(targetSec)) ? Math.floor(targetSec) : 0;
+      const durFloor = Math.max(0, Math.floor(kodikDurationSec || 0));
       if (targetSec != null && Number.isFinite(targetSec) && targetSec > kodikCurrentTimeSec + 1) {{
-        sendKodikCommand('seek', {{ seconds: Math.floor(targetSec) }});
+        sendKodikCommand('seek', {{ seconds: toFloor }});
         showNotice('Опенинг пропущен (' + formatTimecode(targetSec) + ')');
       }} else {{
         sendKodikCommand('skip_button');
         showNotice('Опенинг пропущен');
       }}
+      sendIpc({{
+        type: 'op_skip',
+        source: 'kodik',
+        episode: currentEpisode,
+        from_sec: Math.max(0, Math.floor(kodikCurrentTimeSec || 0)),
+        to_sec: toFloor,
+        duration: durFloor
+      }});
       hideSkipSegmentBtn();
       return;
     }}
@@ -11735,6 +12007,19 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     return getNextEpisodeNumber() !== null;
   }}
 
+  function triggerAutoNextEpisode(nextNum, secFloor, durFloor, sourceKind) {{
+    console.log('[LainyPlayer] auto_next', {{ source: sourceKind, anime_id: Number(state.animeId) || 0, episode: currentEpisode, next_episode: nextNum, sec: secFloor, duration: durFloor }});
+    sendIpc({{
+      type: 'auto_next',
+      source: sourceKind || activeKind || 'unknown',
+      episode: currentEpisode,
+      next_episode: nextNum,
+      time: secFloor,
+      duration: durFloor
+    }});
+    switchEpisode(nextNum, {{ autoPlay: true }});
+  }}
+
   function startAutoNextCountdown(startFromSec) {{
     if (!autoNextEp) return;
     const nextNum = getNextEpisodeNumber();
@@ -11747,7 +12032,9 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       nextEpCountdown -= 1;
       if (nextEpCountdown <= 0) {{
         cancelAutoNextCountdown(false);
-        switchEpisode(nextNum, {{ autoPlay: true }});
+        const curT = activeKind === 'al' ? Math.max(0, Math.floor(Number(video.currentTime) || 0)) : Math.max(0, Math.floor(kodikCurrentTimeSec || 0));
+        const curD = activeKind === 'al' ? Math.max(0, Math.floor(getVideoDurationSec())) : Math.max(0, Math.floor(kodikDurationSec || 0));
+        triggerAutoNextEpisode(nextNum, curT, curD, activeKind || 'unknown');
       }} else {{
         nextEpLabel.textContent = 'Следующая серия через ' + nextEpCountdown + '...';
       }}
@@ -12188,7 +12475,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     }}
     if (!voiceObj.isMovie) {{
       keptParts.push('episode=' + encodeURIComponent(String(epNum)));
-      if (!isYdns && !keptParts.some(p => p.toLowerCase().indexOf('season=') === 0)) {{
+      if (!isYdns && !voiceObj.isFallback && !keptParts.some(p => p.toLowerCase().indexOf('season=') === 0)) {{
         keptParts.push('season=1');
       }}
     }}
@@ -12240,7 +12527,8 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     pendingKodikAutoPlay = !!options.autoPlay;
     const seq = ++kodikLoadSeq;
     kodikFrame.style.display = 'block';
-    showStatus('Подключение к плееру Kodik (kodik.ydns.eu)...', false);
+    updateTimecodeBadge(seekSec, 0);
+    showStatus('Подключение к плееру Kodik...', false);
 
     kodikFrame.onload = () => {{
       if (seq === kodikLoadSeq && activeKind === 'kodik') {{
@@ -12476,27 +12764,37 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
 
   let hasPlaybackActivity = false;
 
-  window.__lainyFlushProgress = function() {{
+  window.__lainyFlushProgress = function(immediate) {{
     if (!hasPlaybackActivity) return;
+    const doImmediate = immediate !== false;
     if (activeKind === 'al') {{
       const t = Math.max(0, Math.floor(Number(video.currentTime) || 0));
       const d = Math.max(0, Math.floor(getVideoDurationSec()));
       checkWatchedThreshold(currentEpisode, t, d);
-      sendIpc({{ type: 'progress', episode: currentEpisode, time: t, duration: d, immediate: true }});
+      sendIpc({{ type: 'progress', episode: currentEpisode, time: t, duration: d, immediate: doImmediate }});
     }} else if (activeKind === 'kodik' && (kodikCurrentTimeSec > 0 || kodikDurationSec > 0)) {{
       const t = Math.max(0, Math.floor(Number(kodikCurrentTimeSec) || 0));
       const d = Math.max(0, Math.floor(Number(kodikDurationSec) || 0));
       checkWatchedThreshold(currentEpisode, t, d);
-      sendIpc({{ type: 'progress', episode: currentEpisode, time: t, duration: d, immediate: true }});
+      sendIpc({{ type: 'progress', episode: currentEpisode, time: t, duration: d, immediate: doImmediate }});
     }}
   }};
-  window.addEventListener('pagehide', () => window.__lainyFlushProgress());
-  window.addEventListener('beforeunload', () => window.__lainyFlushProgress());
+  window.addEventListener('pagehide', () => window.__lainyFlushProgress(true));
+  window.addEventListener('beforeunload', () => window.__lainyFlushProgress(true));
+
+  video.addEventListener('loadedmetadata', () => {{
+    if (activeKind !== 'al') return;
+    const t = Number(video.currentTime) || 0;
+    const dur = getVideoDurationSec();
+    updateTimecodeBadge(t, dur);
+    if (dur > 0) checkWatchedThreshold(currentEpisode, t, dur);
+  }});
 
   video.addEventListener('durationchange', () => {{
     if (activeKind !== 'al') return;
     const t = Number(video.currentTime) || 0;
     const dur = getVideoDurationSec();
+    updateTimecodeBadge(t, dur);
     if (dur > 0) checkWatchedThreshold(currentEpisode, t, dur);
   }});
 
@@ -12505,11 +12803,13 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     const now = Date.now();
     const t = Number(video.currentTime) || 0;
     const dur = getVideoDurationSec();
+    updateTimecodeBadge(t, dur);
     if (t > 0) hasPlaybackActivity = true;
     if (now - lastProgressMs >= 3000) {{
       lastProgressMs = now;
       sendIpc({{
         type: 'progress',
+        source: 'al',
         episode: currentEpisode,
         time: Math.max(0, Math.floor(t)),
         duration: Math.max(0, Math.floor(dur)),
@@ -12545,6 +12845,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       checkWatchedThreshold(currentEpisode, t, d);
       sendIpc({{
         type: 'progress',
+        source: 'al',
         episode: currentEpisode,
         time: t,
         duration: d,
@@ -12561,12 +12862,12 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       hasPlaybackActivity = true;
       const d = Math.max(0, Math.floor(getVideoDurationSec() || video.currentTime || 0));
       markEpisodeWatchedLocallyAndIpc(currentEpisode, d, d, true);
-      sendIpc({{ type: 'ended', episode: currentEpisode, time: d, duration: d, immediate: true }});
+      sendIpc({{ type: 'ended', source: 'al', episode: currentEpisode, time: d, duration: d, immediate: true }});
       const nextNum = getNextEpisodeNumber();
       if (autoNextEp && nextNum !== null && nextEpCancelledForEp !== currentEpisode) {{
         if (nextEpOverlay.style.display === 'flex' && !nextEpTimer) {{
           nextEpOverlay.style.display = 'none';
-          switchEpisode(nextNum, {{ autoPlay: true }});
+          triggerAutoNextEpisode(nextNum, d, d, 'al');
         }} else {{
           startAutoNextCountdown(5);
         }}
@@ -12654,8 +12955,9 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     }}
   }}, true);
 
+  let lastKodikMsgLogMs = 0;
   window.addEventListener('message', (e) => {{
-    if (!e || !e.data) return;
+    if (!e || e.data === undefined || e.data === null) return;
     if (e.data.__lainyPrerollDone && adFinishFn) {{
       adFinishFn();
       return;
@@ -12668,21 +12970,40 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       sendIpc(e.data.__lainyFs);
       return;
     }}
+    const rawType = typeof e.data;
+    let rawPreview = '';
+    try {{
+      rawPreview = rawType === 'string' ? e.data.slice(0, 240) : JSON.stringify(e.data).slice(0, 240);
+    }} catch (_) {{
+      rawPreview = String(e.data).slice(0, 240);
+    }}
     let msg = e.data;
     if (typeof msg === 'string') {{
-      try {{ msg = JSON.parse(msg); }} catch (_) {{ return; }}
+      try {{ msg = JSON.parse(msg); }} catch (_) {{
+        console.log('[LainyKodikMsg] non-json string origin=' + (e.origin || '') + ' data=' + rawPreview);
+        sendIpc({{ type: 'debug_log', message: '[LainyKodikMsg] non-json string origin=' + (e.origin || '') + ' data=' + rawPreview }});
+        return;
+      }}
     }}
     if (!msg || typeof msg !== 'object') return;
+    const msgKeys = Object.keys(msg);
     const key = typeof msg.key === 'string'
       ? msg.key
       : (typeof msg.event === 'string' ? msg.event : (typeof msg.type === 'string' ? msg.type : ''));
+    const logLine = '[LainyKodikMsg] origin=' + (e.origin || '') + ' rawType=' + rawType + ' key=' + key + ' keys=[' + msgKeys.join(',') + '] data=' + rawPreview;
+    console.log(logLine);
+    const nowLog = Date.now();
+    if (key !== 'kodik_player_time_update' || (nowLog - lastKodikMsgLogMs >= 3000)) {{
+      if (key === 'kodik_player_time_update') lastKodikMsgLogMs = nowLog;
+      sendIpc({{ type: 'debug_log', message: logLine }});
+    }}
     if (!key) return;
 
     if (key.indexOf('kodik_player_') === 0) {{
       hideStatus();
     }}
 
-    if (key === 'kodik_player_play') {{
+    if (key === 'kodik_player_play' || key === 'kodik_player_video_started') {{
       pendingKodikAutoPlay = false;
       if (pendingKodikSeekSec > 2 && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {{
         tryPendingKodikSeek(true);
@@ -12691,6 +13012,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       const dur = parseTimeSec(msg.value && typeof msg.value === 'object' ? (msg.value.duration ?? msg.value.seconds) : msg.value);
       if (Number.isFinite(dur) && dur > 0) {{
         kodikDurationSec = dur;
+        updateTimecodeBadge(kodikCurrentTimeSec, kodikDurationSec);
         if (pendingKodikSeekSec > 2 && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {{
           tryPendingKodikSeek(false);
         }}
@@ -12725,14 +13047,15 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
           hideSkipSegmentBtn();
           cancelAutoNextCountdown(false);
           hasPlaybackActivity = true;
+          updateTimecodeBadge(0, 0);
           fetchAniSkipTimes(state.shikimoriId, currentEpisode);
           renderEpisodeSelect();
-          sendIpc({{ type: 'progress', episode: currentEpisode, time: 0, duration: 0, immediate: true }});
+          sendIpc({{ type: 'progress', source: 'kodik', episode: currentEpisode, time: 0, duration: 0, immediate: true }});
         }} else {{
           renderEpisodeSelect();
         }}
       }}
-    }} else if (key === 'kodik_player_time_update') {{
+    }} else if (key === 'kodik_player_time_update' || key === 'kodik_player_time') {{
       const valObj = (msg.value && typeof msg.value === 'object') ? msg.value : null;
       const sec = parseTimeSec(valObj ? (valObj.time ?? valObj.seconds ?? valObj.currentTime) : msg.value);
       if (valObj) {{
@@ -12751,12 +13074,13 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
         }}
       }}
       kodikCurrentTimeSec = sec;
+      updateTimecodeBadge(kodikCurrentTimeSec, kodikDurationSec);
       if (sec > 0) hasPlaybackActivity = true;
       const durFloor = Math.max(0, Math.floor(kodikDurationSec || 0));
       const now = Date.now();
       if (now - lastKodikReportMs >= 3000) {{
         lastKodikReportMs = now;
-        sendIpc({{ type: 'progress', episode: currentEpisode, time: Math.floor(sec), duration: durFloor, immediate: false }});
+        sendIpc({{ type: 'progress', source: 'kodik', episode: currentEpisode, time: Math.floor(sec), duration: durFloor, immediate: false }});
       }}
       checkWatchedThreshold(currentEpisode, sec, kodikDurationSec);
       evaluateSkipForTime(sec, 'kodik');
@@ -12773,20 +13097,22 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       const sec = parseTimeSec(msg.value && typeof msg.value === 'object' ? (msg.value.time ?? msg.value.seconds) : msg.value);
       if (Number.isFinite(sec)) {{
         kodikCurrentTimeSec = sec;
+        updateTimecodeBadge(kodikCurrentTimeSec, kodikDurationSec);
         if (pendingKodikSeekSec > 2 && sec >= pendingKodikSeekSec - 5) {{
           pendingKodikSeekSec = 0;
         }}
         if (sec > 0) hasPlaybackActivity = true;
         checkWatchedThreshold(currentEpisode, sec, kodikDurationSec);
-        sendIpc({{ type: 'progress', episode: currentEpisode, time: Math.floor(sec), duration: Math.max(0, Math.floor(kodikDurationSec || 0)), immediate: false }});
+        sendIpc({{ type: 'progress', source: 'kodik', episode: currentEpisode, time: Math.floor(sec), duration: Math.max(0, Math.floor(kodikDurationSec || 0)), immediate: false }});
       }}
-    }} else if (key === 'kodik_player_pause') {{
+    }} else if (key === 'kodik_player_pause' || key === 'anilibria_player_pause' || key === 'anilibria_pause') {{
       const sec = parseTimeSec(msg.value && typeof msg.value === 'object' ? (msg.value.time ?? msg.value.seconds) : msg.value);
       if (Number.isFinite(sec)) kodikCurrentTimeSec = sec;
       const tFloor = Math.max(0, Math.floor(kodikCurrentTimeSec || 0));
       if (!hasPlaybackActivity && tFloor <= 0) return;
       if (tFloor > 0) hasPlaybackActivity = true;
-      sendIpc({{ type: 'progress', episode: currentEpisode, time: tFloor, duration: Math.max(0, Math.floor(kodikDurationSec || 0)), immediate: true }});
+      checkWatchedThreshold(currentEpisode, kodikCurrentTimeSec, kodikDurationSec);
+      sendIpc({{ type: 'progress', source: 'kodik', episode: currentEpisode, time: tFloor, duration: Math.max(0, Math.floor(kodikDurationSec || 0)), immediate: true }});
     }} else if (key === 'kodik_player_skip_button') {{
       handleKodikSkipButton(msg.value);
     }} else if (key === 'kodik_player_video_ended') {{
@@ -12796,12 +13122,12 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       hasPlaybackActivity = true;
       const dFloor = Math.max(0, Math.floor(kodikDurationSec || kodikCurrentTimeSec || 0));
       markEpisodeWatchedLocallyAndIpc(currentEpisode, dFloor, dFloor, true);
-      sendIpc({{ type: 'ended', episode: currentEpisode, time: dFloor, duration: dFloor, immediate: true }});
+      sendIpc({{ type: 'ended', source: 'kodik', episode: currentEpisode, time: dFloor, duration: dFloor, immediate: true }});
       const nextNum = getNextEpisodeNumber();
       if (autoNextEp && nextNum !== null && nextEpCancelledForEp !== currentEpisode) {{
         if (nextEpOverlay.style.display === 'flex' && !nextEpTimer) {{
           nextEpOverlay.style.display = 'none';
-          switchEpisode(nextNum, {{ autoPlay: true }});
+          triggerAutoNextEpisode(nextNum, dFloor, dFloor, 'kodik');
         }} else {{
           startAutoNextCountdown(3);
         }}
@@ -12811,11 +13137,12 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       const sec = parseTimeSec(valObj.time ?? valObj.currentTime ?? valObj.seconds ?? msg.value);
       const dur = parseTimeSec(valObj.duration);
       if (Number.isFinite(sec)) {{
+        updateTimecodeBadge(sec, dur);
         if (sec > 0) hasPlaybackActivity = true;
         const now = Date.now();
         if (now - lastProgressMs >= 3000) {{
           lastProgressMs = now;
-          sendIpc({{ type: 'progress', episode: currentEpisode, time: Math.floor(sec), duration: Number.isFinite(dur) ? Math.floor(dur) : 0, immediate: false }});
+          sendIpc({{ type: 'progress', source: 'al', episode: currentEpisode, time: Math.floor(sec), duration: Number.isFinite(dur) ? Math.floor(dur) : 0, immediate: false }});
         }}
         if (Number.isFinite(dur) && dur > 0) checkWatchedThreshold(currentEpisode, sec, dur);
         evaluateSkipForTime(sec, 'al');
@@ -12841,12 +13168,12 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       hasPlaybackActivity = true;
       const d = Math.max(0, Math.floor(parseTimeSec(msg.duration ?? (msg.value && msg.value.duration)) || getVideoDurationSec() || 0));
       markEpisodeWatchedLocallyAndIpc(currentEpisode, d, d, true);
-      sendIpc({{ type: 'ended', episode: currentEpisode, time: d, duration: d, immediate: true }});
+      sendIpc({{ type: 'ended', source: 'al', episode: currentEpisode, time: d, duration: d, immediate: true }});
       const nextNum = getNextEpisodeNumber();
       if (autoNextEp && nextNum !== null && nextEpCancelledForEp !== currentEpisode) {{
         if (nextEpOverlay.style.display === 'flex' && !nextEpTimer) {{
           nextEpOverlay.style.display = 'none';
-          switchEpisode(nextNum, {{ autoPlay: true }});
+          triggerAutoNextEpisode(nextNum, d, d, 'al');
         }} else {{
           startAutoNextCountdown(3);
         }}

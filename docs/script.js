@@ -28,6 +28,7 @@ async function loadLatestRelease() {
   const fallbackReleaseUrl = `${repoUrl}/releases/latest`;
 
   const navRepo = document.getElementById("nav-repo");
+  const mobileNavRepo = document.getElementById("mobile-nav-repo");
   const footerRepo = document.getElementById("footer-repo");
   const footerIssues = document.getElementById("footer-issues");
   const btnWin = document.getElementById("btn-win");
@@ -37,11 +38,16 @@ async function loadLatestRelease() {
   const versionBadge = document.getElementById("version-badge");
 
   if (navRepo) navRepo.href = repoUrl;
+  if (mobileNavRepo) mobileNavRepo.href = repoUrl;
   if (footerRepo) footerRepo.href = repoUrl;
   if (footerIssues) footerIssues.href = `${repoUrl}/issues`;
   if (btnWin) btnWin.href = fallbackReleaseUrl;
   if (btnAndroid) btnAndroid.href = fallbackReleaseUrl;
   if (versionBadge) versionBadge.textContent = `✦ Актуальная версия: ${DEFAULT_VERSION}`;
+
+  if (!btnWin && !btnAndroid && !versionBadge) {
+    return;
+  }
 
   try {
     const resp = await fetch(`https://api.github.com/repos/${owner}/${repo}/releases/latest`, {
@@ -74,4 +80,50 @@ async function loadLatestRelease() {
   }
 }
 
-document.addEventListener("DOMContentLoaded", loadLatestRelease);
+function initMobileMenu() {
+  const toggleBtn = document.getElementById("menu-toggle");
+  const mobileMenu = document.getElementById("mobile-menu");
+  if (!toggleBtn || !mobileMenu) return;
+
+  const setOpen = (open) => {
+    toggleBtn.classList.toggle("is-open", open);
+    toggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    toggleBtn.setAttribute("aria-label", open ? "Закрыть меню" : "Открыть меню");
+    mobileMenu.classList.toggle("is-open", open);
+    mobileMenu.hidden = !open;
+  };
+
+  toggleBtn.addEventListener("click", () => {
+    const isOpen = toggleBtn.getAttribute("aria-expanded") === "true";
+    setOpen(!isOpen);
+  });
+
+  mobileMenu.querySelectorAll("a").forEach((link) => {
+    link.addEventListener("click", () => setOpen(false));
+  });
+
+  document.addEventListener("click", (e) => {
+    if (toggleBtn.getAttribute("aria-expanded") !== "true") return;
+    const header = toggleBtn.closest(".topbar");
+    if (header && !header.contains(e.target)) {
+      setOpen(false);
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && toggleBtn.getAttribute("aria-expanded") === "true") {
+      setOpen(false);
+    }
+  });
+
+  window.addEventListener("resize", () => {
+    if (window.innerWidth > 768 && toggleBtn.getAttribute("aria-expanded") === "true") {
+      setOpen(false);
+    }
+  });
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  initMobileMenu();
+  loadLatestRelease();
+});

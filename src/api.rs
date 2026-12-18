@@ -1292,6 +1292,7 @@ fn parse_anilibria_v3_episodes(body: &str) -> Result<Vec<AnimeEpisode>, String> 
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let skips = item.get("skips");
+        let duration = item.get("duration").and_then(|v| v.as_f64());
         episodes.push(AnimeEpisode {
             ordinal: ordinal.map(|v| v as f32),
             name,
@@ -1301,6 +1302,7 @@ fn parse_anilibria_v3_episodes(body: &str) -> Result<Vec<AnimeEpisode>, String> 
             opening: parse_skip(skips, "opening"),
             ending: parse_skip(skips, "ending"),
             skips: None,
+            duration,
         });
     }
     episodes.sort_by(|a, b| {
@@ -2343,12 +2345,40 @@ fn select_best_kodik_translations(
     kodik_items_to_translations(group, target_season)
 }
 
+const KODIK_GET_PLAYER_API_URL: &str = "https://v1.kod-api.com/get-player";
+const KODIK_ADD_PLAYER_TOKEN: &str = "447d179e875efe44217f20d1ee2146be";
+
+/// Resolves the direct Kodik player embed URL (e.g. `https://kodikplayer.com/serial/...`)
+/// so the iframe talks directly to our player shell via `window.parent.postMessage`,
+/// instead of being trapped inside the `kodik.ydns.eu` double-iframe wrapper.
+pub fn resolve_direct_kodik_embed_url(numeric_id: u64) -> Option<String> {
+    if numeric_id == 0 {
+        return None;
+    }
+    let url = format!(
+        "{KODIK_GET_PLAYER_API_URL}?token={KODIK_ADD_PLAYER_TOKEN}&shikimoriID={numeric_id}&url=https://kodik.ydns.eu/&title=Kodik"
+    );
+    let body = get_json_text(&url).ok()?;
+    let root = serde_json::from_str::<serde_json::Value>(&body).ok()?;
+    let found = root.get("found").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !found {
+        return None;
+    }
+    let raw_link = root.get("link").and_then(|v| v.as_str())?;
+    let normalized = normalize_kodik_url(raw_link);
+    if normalized.starts_with("http://") || normalized.starts_with("https://") {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
 pub fn fetch_kodik_catalog(shikimori_id: u64) -> Result<KodikCatalog, String> {
     fetch_kodik_catalog_with_titles(&shikimori_id.to_string(), None, None, None)
 }
 
-/// Returns the working Kodik widget catalog (`https://kodik.ydns.eu/?shikimoriID=<numericId>&noEmbed`)
-/// after stripping any non-numeric prefix (`x`, `z`, etc.) from `shikimori_id_raw`.
+/// Resolves the direct Kodik player URL via `v1.kod-api.com/get-player` so `postMessage` events
+/// reach the host shell directly; falls back to `kodik.ydns.eu` if the API lookup fails.
 pub fn fetch_kodik_catalog_with_titles(
     shikimori_id_raw: &str,
     _title_orig: Option<&str>,
@@ -2360,7 +2390,27 @@ pub fn fetch_kodik_catalog_with_titles(
     if numeric_id == 0 {
         return Err("Отсутствует Shikimori ID для запуска плеера Kodik".to_string());
     }
-    Ok(default_kodik_catalog(numeric_id))
+    let widget_url = kodik_widget_url(numeric_id);
+    let direct_url = resolve_direct_kodik_embed_url(numeric_id);
+    let embed_url = direct_url.clone().unwrap_or_else(|| widget_url.clone());
+    let is_movie = embed_url.contains("/video/");
+    println!(
+        "[LainyPlayer] fetch_kodik_catalog shikimori_id={} direct={} embed_url={}",
+        numeric_id,
+        direct_url.is_some(),
+        embed_url
+    );
+    Ok(KodikCatalog {
+        browser_url: embed_url.clone(),
+        translations: vec![KodikTranslation {
+            title: "Kodik (Все озвучки)".to_string(),
+            embed_url,
+            episodes_count: 0,
+            is_subtitles: false,
+            is_movie,
+            is_fallback_find_player: true,
+        }],
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

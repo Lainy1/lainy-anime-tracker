@@ -55,9 +55,10 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Unified Premium check: active if `is_premium == true`, OR `subscription_permanent == true`,
+/// Unified Premium check (identical across PC and Android):
+/// active if `is_premium == true`, OR `subscription_permanent == true`,
 /// OR (`subscription_tier` is non-empty and not `"free"`, AND normalized `expires_at_ms > now_ms`).
-pub fn is_subscription_premium(
+pub fn is_user_premium(
     is_premium: bool,
     permanent: bool,
     tier: &str,
@@ -72,6 +73,17 @@ pub fn is_subscription_premium(
         return false;
     }
     normalize_timestamp_ms(expires_at) > normalize_timestamp_ms(now_ms)
+}
+
+/// Backward-compatible alias for `is_user_premium`.
+pub fn is_subscription_premium(
+    is_premium: bool,
+    permanent: bool,
+    tier: &str,
+    expires_at: u64,
+    now_ms: u64,
+) -> bool {
+    is_user_premium(is_premium, permanent, tier, expires_at, now_ms)
 }
 
 fn default_status() -> String {
@@ -246,6 +258,8 @@ pub struct AnimeEpisode {
     pub ending: Option<EpisodeTimeRange>,
     #[serde(default)]
     pub skips: Option<EpisodeSkips>,
+    #[serde(default)]
+    pub duration: Option<f64>,
 }
 
 impl AnimeEpisode {

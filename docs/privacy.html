@@ -105,12 +105,31 @@
         <span class="brand-name">Lainy Anime Tracker</span>
         <span class="sparkle" aria-hidden="true">✦</span>
       </a>
-      <nav class="nav-links">
+      <nav class="nav-links" aria-label="Основная навигация">
         <a href="index.html">Главная</a>
         <a href="miniapp/">Premium</a>
         <a href="https://github.com/Lainy1/lainy-anime-tracker" target="_blank" rel="noopener">GitHub</a>
       </nav>
+      <button
+        type="button"
+        class="menu-toggle"
+        id="menu-toggle"
+        aria-label="Открыть меню"
+        aria-expanded="false"
+        aria-controls="mobile-menu"
+      >
+        <span class="menu-toggle-bar" aria-hidden="true"></span>
+        <span class="menu-toggle-bar" aria-hidden="true"></span>
+        <span class="menu-toggle-bar" aria-hidden="true"></span>
+      </button>
     </div>
+    <nav id="mobile-menu" class="mobile-menu" aria-label="Мобильная навигация" hidden>
+      <div class="container mobile-menu-inner">
+        <a href="index.html">Главная</a>
+        <a href="miniapp/">Premium</a>
+        <a id="mobile-nav-repo" href="https://github.com/Lainy1/lainy-anime-tracker" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </nav>
   </header>
 
   <main class="container" style="padding-bottom: 56px;">
@@ -230,5 +249,6 @@
       </div>
     </div>
   </footer>
+  <script src="script.js"></script>
 </body>
 </html>

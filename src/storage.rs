@@ -329,6 +329,13 @@ pub fn save_local_playback_timecode(
     }
 }
 
+pub fn load_local_playback_timecode(key: &str) -> Option<LocalPlaybackTimecode> {
+    if key.trim().is_empty() {
+        return None;
+    }
+    load_local_playback_timecodes_map().remove(key)
+}
+
 pub fn apply_local_playback_timecodes(entries: &mut [WatchedEntry]) {
     if entries.is_empty() {
         return;
@@ -1151,6 +1158,7 @@ pub fn import_watched_json_str(
             continue;
         }
         imp.status = normalize_status(&imp.status);
+        imp.description = None;
         let sh_id = imp.shikimori_id.filter(|&id| id > 0).or_else(|| {
             if imp.source == crate::models::AnimeSource::Shikimori && imp.id > 0 {
                 Some(imp.id)
@@ -1227,6 +1235,7 @@ pub fn merge_shikimori_import(
             continue;
         }
         imp.status = normalize_status(&imp.status);
+        imp.description = None;
         let sh_id = imp.shikimori_id.filter(|&id| id > 0);
         let title_key = normalize_title_key(&imp.title);
 
