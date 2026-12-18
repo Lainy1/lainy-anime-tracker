@@ -271,7 +271,9 @@ data class KodikTranslation(
     val episodesCount: Int = 0,
     val isSubtitles: Boolean = false,
     val isMovie: Boolean = false,
-    val isFallbackFindPlayer: Boolean = false
+    val isFallbackFindPlayer: Boolean = false,
+    val season: Int = 1,
+    val episodeUrls: Map<Int, String> = emptyMap()
 )
 
 data class KodikCatalog(

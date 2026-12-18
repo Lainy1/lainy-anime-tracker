@@ -1609,13 +1609,33 @@ class MainActivity : Activity() {
         return scroll
     }
 
+    private fun effectiveCurrentAnimeId(): Long {
+        val rel = currentDetail ?: return 0L
+        rel.id.takeIf { it > 0L }?.let { return it }
+        rel.effectiveShikimoriId()?.takeIf { it > 0L }?.let { return it }
+        val idx = findWatchedIndex(rel)
+        if (idx >= 0) {
+            val w = watched[idx]
+            w.id.takeIf { it > 0L }?.let { return it }
+            w.shikimoriId?.takeIf { it > 0L }?.let { return it }
+        }
+        return 0L
+    }
+
     private inner class PlayerJsBridge {
         @JavascriptInterface
         fun onProgress(episode: Int, sec: Int, duration: Int, immediate: Boolean) {
             mainHandler.post {
-                val animeId = currentDetail?.id ?: 0L
+                val animeId = effectiveCurrentAnimeId()
                 val safeSec = sec.coerceAtLeast(0)
                 val safeDur = duration.coerceAtLeast(0)
+                if (episode <= 0 || (safeSec <= 0 && safeDur <= 0)) {
+                    Log.d(
+                        "LainyPlayer",
+                        "skip empty timecode anime_id=$animeId episode=$episode sec=$safeSec duration=$safeDur immediate=$immediate"
+                    )
+                    return@post
+                }
                 val pct = if (safeDur > 0) (safeSec * 100.0 / safeDur) else 0.0
                 Log.i(
                     "LainyPlayer",
@@ -1635,7 +1655,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun onEnded(episode: Int, sec: Int, duration: Int) {
             mainHandler.post {
-                val animeId = currentDetail?.id ?: 0L
+                val animeId = effectiveCurrentAnimeId()
                 val safeSec = sec.coerceAtLeast(0)
                 val safeDur = duration.coerceAtLeast(0)
                 val pct = if (safeDur > 0) (safeSec * 100.0 / safeDur) else 100.0
@@ -1658,7 +1678,7 @@ class MainActivity : Activity() {
         fun onEpisodeWatched(episode: Int, sec: Int, duration: Int) {
             mainHandler.post {
                 if (episode <= 0) return@post
-                val animeId = currentDetail?.id ?: 0L
+                val animeId = effectiveCurrentAnimeId()
                 val safeSec = sec.coerceAtLeast(0)
                 val safeDur = duration.coerceAtLeast(0)
                 val pct = if (safeDur > 0) (safeSec * 100.0 / safeDur) else 0.0
@@ -1687,7 +1707,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun onOpSkip(episode: Int, fromSec: Int, toSec: Int, duration: Int, source: String?) {
             mainHandler.post {
-                val animeId = currentDetail?.id ?: 0L
+                val animeId = effectiveCurrentAnimeId()
                 val safeFrom = fromSec.coerceAtLeast(0)
                 val safeTo = toSec.coerceAtLeast(0)
                 val safeDur = duration.coerceAtLeast(0)
@@ -1706,7 +1726,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun onAutoNext(fromEpisode: Int, toEpisode: Int, sec: Int, duration: Int, source: String?) {
             mainHandler.post {
-                val animeId = currentDetail?.id ?: 0L
+                val animeId = effectiveCurrentAnimeId()
                 val safeSec = sec.coerceAtLeast(0)
                 val safeDur = duration.coerceAtLeast(0)
                 val pct = if (safeDur > 0) (safeSec * 100.0 / safeDur) else 0.0
@@ -1746,8 +1766,9 @@ class MainActivity : Activity() {
                 if (saveDub && !voice.isNullOrBlank()) {
                     savePreferredDub(voice)
                 }
-                if (episode > 0) {
-                    handlePlayerProgress(episode, sec.coerceAtLeast(0), lastPlayerDurSec, ended = false, immediatePush = false)
+                val safeSec = sec.coerceAtLeast(0)
+                if (episode > 0 && safeSec > 0) {
+                    handlePlayerProgress(episode, safeSec, lastPlayerDurSec, ended = false, immediatePush = false)
                 }
             }
         }
@@ -2157,10 +2178,13 @@ class MainActivity : Activity() {
                 ) {
                     super.onReceivedError(view, request, error)
                     val reqUrl = request?.url?.toString().orEmpty()
-                    Log.e(
-                        "LainyPlayer",
-                        "WebView error code=${error?.errorCode} desc=${error?.description} main=${request?.isForMainFrame} url=$reqUrl"
-                    )
+                    val method = request?.method.orEmpty()
+                    val code = error?.errorCode
+                    val desc = error?.description?.toString().orEmpty()
+                    val isMain = request?.isForMainFrame == true
+                    val logMsg = "[WebView onReceivedError] code=$code desc=$desc method=$method main=$isMain url=$reqUrl"
+                    Log.e("LainyPlayerJS", logMsg)
+                    Log.e("LainyPlayer", logMsg)
                 }
 
                 override fun onReceivedHttpError(
@@ -2171,11 +2195,19 @@ class MainActivity : Activity() {
                     super.onReceivedHttpError(view, request, errorResponse)
                     val reqUrl = request?.url?.toString().orEmpty()
                     val host = request?.url?.host
-                    if (request?.isForMainFrame == true || AnimeApi.isAnyKodikHost(host)) {
-                        Log.e(
-                            "LainyPlayer",
-                            "WebView HTTP error status=${errorResponse?.statusCode} reason=${errorResponse?.reasonPhrase} main=${request?.isForMainFrame} url=$reqUrl"
-                        )
+                    val method = request?.method.orEmpty()
+                    val status = errorResponse?.statusCode
+                    val reason = errorResponse?.reasonPhrase.orEmpty()
+                    val mime = errorResponse?.mimeType.orEmpty()
+                    val isMain = request?.isForMainFrame == true
+                    val logMsg = "[WebView onReceivedHttpError] status=$status reason=$reason mime=$mime method=$method main=$isMain url=$reqUrl"
+                    Log.e("LainyPlayerJS", logMsg)
+                    if (isMain || AnimeApi.isAnyKodikHost(host) ||
+                        reqUrl.contains(".m3u8", ignoreCase = true) ||
+                        reqUrl.contains(".mp4", ignoreCase = true) ||
+                        reqUrl.contains(".ts", ignoreCase = true)
+                    ) {
+                        Log.e("LainyPlayer", logMsg)
                     }
                 }
 
@@ -2735,6 +2767,8 @@ class MainActivity : Activity() {
         ImageLoader.invalidate(this, active.thumbUrl, oldShId)
         kodikCatalog = null
         kodikError = null
+        kodikLoading = true
+        updatePlayerUi()
         fetchAndApplyDetailMetadata(
             token,
             active,
@@ -2900,6 +2934,7 @@ class MainActivity : Activity() {
                     if (shId != null && (forceOverwrite || (!kodikLoading && kodikCatalog == null && kodikError == null))) {
                         startKodikCatalogFetch(token, shId, updatedRelease.englishTitle, updatedRelease.displayTitle(), updatedRelease.year, forceRefresh = forceOverwrite)
                     } else {
+                        if (forceOverwrite) kodikLoading = false
                         updatePlayerUi()
                     }
                     if (shId != null && (forceOverwrite || relatedContainer.childCount == 0)) {
@@ -2907,6 +2942,7 @@ class MainActivity : Activity() {
                     }
                 } else {
                     if (forceOverwrite) {
+                        kodikLoading = false
                         showToast("Не удалось обновить данные")
                     }
                     if (active.description.isNullOrBlank()) {
@@ -2966,7 +3002,10 @@ class MainActivity : Activity() {
                 kodikLoading = false
                 when (res) {
                     is ApiResult.Ok -> {
-                        kodikCatalogCache[shikimoriId] = res.value
+                        val isDirectResolved = !res.value.browserUrl.contains(AnimeApi.KODIK_WIDGET_HOST, ignoreCase = true)
+                        if (isDirectResolved) {
+                            kodikCatalogCache[shikimoriId] = res.value
+                        }
                         kodikCatalog = res.value
                         kodikError = null
                     }
@@ -3083,6 +3122,14 @@ class MainActivity : Activity() {
                     put("isSubtitles", tr.isSubtitles)
                     put("isMovie", tr.isMovie)
                     put("isFallbackFindPlayer", tr.isFallbackFindPlayer)
+                    put("season", tr.season.coerceAtLeast(1))
+                    if (tr.episodeUrls.isNotEmpty()) {
+                        val epUrlsObj = JSONObject()
+                        tr.episodeUrls.forEach { (epNum, epUrl) ->
+                            epUrlsObj.put(epNum.toString(), epUrl)
+                        }
+                        put("episodeUrls", epUrlsObj)
+                    }
                 }
             )
         }
@@ -3128,7 +3175,7 @@ class MainActivity : Activity() {
         )
         return JSONObject().apply {
             put("token", currentDetailToken)
-            put("animeId", currentDetail?.id ?: 0L)
+            put("animeId", effectiveCurrentAnimeId())
             put("shikimoriId", shId ?: JSONObject.NULL)
             put("initialEpisode", (pendingResumeEpisode ?: 1).coerceAtLeast(1))
             put("initialTimeSec", pendingResumeSec.coerceAtLeast(0))
@@ -3236,6 +3283,16 @@ class MainActivity : Activity() {
     position: absolute; inset: 0; z-index: 15; display: none;
     align-items: center; justify-content: center; flex-direction: column; gap: 10px;
     background: rgba(8, 10, 15, 0.9); padding: 14px; text-align: center;
+  }
+  .status-spinner {
+    width: 28px; height: 28px; border-radius: 50%;
+    border: 3px solid rgba(56, 189, 248, 0.24);
+    border-top-color: #38BDF8;
+    animation: lainySpin 0.85s linear infinite;
+  }
+  @keyframes lainySpin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
   }
   .status-text { font-size: 13px; color: #C7D4EC; line-height: 1.4; }
   .retry-btn {
@@ -3372,6 +3429,7 @@ class MainActivity : Activity() {
       <button id="noticeClose" type="button">✕</button>
     </div>
     <div id="statusOverlay">
+      <div id="statusSpinner" class="status-spinner"></div>
       <div id="statusText" class="status-text">Загрузка плеера...</div>
       <button id="retryBtn" class="retry-btn" type="button" style="display:none;">Повторить</button>
     </div>
@@ -3402,6 +3460,7 @@ class MainActivity : Activity() {
   const trailerExternalBtn = document.getElementById('trailerExternalBtn');
   const trailerCloseBtn = document.getElementById('trailerCloseBtn');
   const statusOverlay = document.getElementById('statusOverlay');
+  const statusSpinner = document.getElementById('statusSpinner');
   const statusText = document.getElementById('statusText');
   const retryBtn = document.getElementById('retryBtn');
   const noticeBanner = document.getElementById('noticeBanner');
@@ -3450,11 +3509,19 @@ class MainActivity : Activity() {
     return pad2(h) + ':' + pad2(m) + ':' + pad2(s);
   }
 
+  function effectiveAnimeId() {
+    const aid = Number(state.animeId) || 0;
+    if (aid > 0) return aid;
+    const shId = Number(state.shikimoriId) || 0;
+    return shId > 0 ? shId : 0;
+  }
+
   let voices = [];
   let activeVoiceId = null;
   let activeKind = null;
   let userSelectedVoice = false;
   let currentEpisode = Math.max(1, Number(state.initialEpisode) || 1);
+  const initialResumeEp = currentEpisode;
   let pendingSeekSec = Math.max(0, Number(parseTimeSec(state.initialTimeSec)) || 0);
   let selectedQuality = 1080;
   let hlsInstance = null;
@@ -3468,6 +3535,7 @@ class MainActivity : Activity() {
   let activeKodikSrc = '';
   let kodikCurrentTimeSec = 0;
   let kodikDurationSec = 0;
+  let kodikActiveSeason = 1;
   let kodikActiveTranslationId = null;
   let kodikActiveTranslationTitle = '';
   let kodikActiveEmbedUrl = '';
@@ -3477,6 +3545,14 @@ class MainActivity : Activity() {
   let pendingKodikSeekAttempts = 0;
   let lastKodikSeekSentMs = 0;
   let pendingKodikAutoPlay = false;
+  let kodikAdPlaying = false;
+  let pendingKodikTargetEp = 0;
+  let pendingKodikEpSwitchAttempts = 0;
+  let kodikLoadedAtMs = 0;
+  let kodikEpSwitchTimer = null;
+  let kodikErrorFallbackTimer = null;
+  const kodikCode4TriedAlForEp = Object.create(null);
+  const kodikCode4TriedYdnsForEp = Object.create(null);
   let kodikEndedForEp = -1;
   let alEndedForEp = -1;
   const autoMarkedWatchedSet = new Set(Array.isArray(state.watchedEpisodes) ? state.watchedEpisodes.map(Number) : []);
@@ -3654,24 +3730,50 @@ class MainActivity : Activity() {
   }
 
   function tryPendingKodikSeek(force) {
-    if (activeKind !== 'kodik' || pendingKodikSeekSec <= 2) return false;
+    if (activeKind !== 'kodik' || pendingKodikSeekSec <= 0) return false;
+    if (kodikAdPlaying && !force) return false;
     if (kodikDurationSec > 0 && pendingKodikSeekSec >= kodikDurationSec - 2) {
       pendingKodikSeekSec = 0;
+      pendingSeekSec = 0;
       return false;
     }
     const now = Date.now();
-    if (!force && (now - lastKodikSeekSentMs < 800 || pendingKodikSeekAttempts >= 8)) {
-      if (pendingKodikSeekAttempts >= 8) pendingKodikSeekSec = 0;
+    if (!force && (now - lastKodikSeekSentMs < 800 || pendingKodikSeekAttempts >= 10)) {
+      if (pendingKodikSeekAttempts >= 10) pendingKodikSeekSec = 0;
       return false;
     }
     const targetSec = Math.floor(pendingKodikSeekSec);
+    if (targetSec <= 0) {
+      pendingKodikSeekSec = 0;
+      return false;
+    }
     const ok = sendKodikCommand('seek', { seconds: targetSec });
     if (ok) {
       lastKodikSeekSentMs = now;
       pendingKodikSeekAttempts += 1;
-      console.log('[LainyPlayer] kodik_seek ep=' + currentEpisode + ' targetSec=' + targetSec + ' attempt=' + pendingKodikSeekAttempts + ' force=' + (!!force));
+      console.log('[LainyPlayer] kodik_seek anime_id=' + effectiveAnimeId() + ' ep=' + currentEpisode + ' targetSec=' + targetSec + ' attempt=' + pendingKodikSeekAttempts + ' force=' + (!!force));
     }
     return ok;
+  }
+
+  function scheduleKodikPostStartSeek(reason) {
+    if (activeKind !== 'kodik' || pendingKodikSeekSec <= 0) return;
+    const seqSnap = kodikLoadSeq;
+    const targetSnap = pendingKodikSeekSec;
+    pendingKodikSeekAttempts = 0;
+    tryPendingKodikSeek(true);
+    setTimeout(() => {
+      if (seqSnap === kodikLoadSeq && activeKind === 'kodik' && !kodikAdPlaying && pendingKodikSeekSec === targetSnap && kodikCurrentTimeSec < targetSnap - 5) {
+        console.log('[LainyPlayer] kodik_seek_retry reason=' + reason + ' delay=600ms targetSec=' + targetSnap);
+        tryPendingKodikSeek(true);
+      }
+    }, 600);
+    setTimeout(() => {
+      if (seqSnap === kodikLoadSeq && activeKind === 'kodik' && !kodikAdPlaying && pendingKodikSeekSec === targetSnap && kodikCurrentTimeSec < targetSnap - 5) {
+        console.log('[LainyPlayer] kodik_seek_retry reason=' + reason + ' delay=1500ms targetSec=' + targetSnap);
+        tryPendingKodikSeek(true);
+      }
+    }, 1500);
   }
 
   function markEpisodeWatchedLocallyAndBridge(epNum, sec, dur, fromEnded) {
@@ -3688,7 +3790,7 @@ class MainActivity : Activity() {
       const s = Math.max(0, Math.floor(Number(sec) || 0));
       const d = Math.max(0, Math.floor(Number(dur) || 0));
       const pct = d > 0 ? ((s * 100) / d).toFixed(1) : '0.0';
-      console.log('[LainyPlayer] watched_95 source=' + (activeKind || 'unknown') + ' anime_id=' + (Number(state.animeId) || 0) + ' episode=' + ep + ' sec=' + s + ' (' + formatTimecode(s) + ') duration=' + d + ' percent=' + pct + '%');
+      console.log('[LainyPlayer] watched_95 source=' + (activeKind || 'unknown') + ' anime_id=' + effectiveAnimeId() + ' episode=' + ep + ' sec=' + s + ' (' + formatTimecode(s) + ') duration=' + d + ' percent=' + pct + '%');
       try {
         if (window.LainyPlayer && typeof window.LainyPlayer.onEpisodeWatched === 'function') {
           window.LainyPlayer.onEpisodeWatched(ep, s, d);
@@ -3726,7 +3828,7 @@ class MainActivity : Activity() {
             const toS = Math.max(0, Math.floor(skipIv.opEnd));
             const durS = Math.max(0, Math.floor(dur));
             const pct = durS > 0 ? ((toS * 100) / durS).toFixed(1) : '0.0';
-            console.log('[LainyPlayer] op_skip source=' + (kind || 'unknown') + ' anime_id=' + (Number(state.animeId) || 0) + ' episode=' + currentEpisode + ' from_sec=' + fromS + ' to_sec=' + toS + ' duration=' + durS + ' percent=' + pct + '%');
+            console.log('[LainyPlayer] op_skip source=' + (kind || 'unknown') + ' anime_id=' + effectiveAnimeId() + ' episode=' + currentEpisode + ' from_sec=' + fromS + ' to_sec=' + toS + ' duration=' + durS + ' percent=' + pct + '%');
             try { window.LainyPlayer?.onOpSkip(currentEpisode, fromS, toS, durS, kind || 'unknown'); } catch (_) {}
             showNotice('Опенинг пропущен (' + formatTimecode(skipIv.opEnd) + ')');
             hideSkipSegmentBtn();
@@ -3779,12 +3881,12 @@ class MainActivity : Activity() {
       if (Number.isFinite(targetSec) && targetSec > kodikCurrentTimeSec + 1) {
         const toS = Math.floor(targetSec);
         sendKodikCommand('seek', { seconds: toS });
-        console.log('[LainyPlayer] op_skip source=kodik_btn anime_id=' + (Number(state.animeId) || 0) + ' episode=' + currentEpisode + ' from_sec=' + fromS + ' to_sec=' + toS + ' duration=' + durS);
+        console.log('[LainyPlayer] op_skip source=kodik_btn anime_id=' + effectiveAnimeId() + ' episode=' + currentEpisode + ' from_sec=' + fromS + ' to_sec=' + toS + ' duration=' + durS);
         try { window.LainyPlayer?.onOpSkip(currentEpisode, fromS, toS, durS, 'kodik'); } catch (_) {}
         showNotice('Опенинг пропущен (' + formatTimecode(targetSec) + ')');
       } else {
         sendKodikCommand('skip_button');
-        console.log('[LainyPlayer] op_skip source=kodik_btn_cmd anime_id=' + (Number(state.animeId) || 0) + ' episode=' + currentEpisode + ' from_sec=' + fromS + ' to_sec=0 duration=' + durS);
+        console.log('[LainyPlayer] op_skip source=kodik_btn_cmd anime_id=' + effectiveAnimeId() + ' episode=' + currentEpisode + ' from_sec=' + fromS + ' to_sec=0 duration=' + durS);
         try { window.LainyPlayer?.onOpSkip(currentEpisode, fromS, 0, durS, 'kodik'); } catch (_) {}
         showNotice('Опенинг пропущен');
       }
@@ -3948,7 +4050,7 @@ class MainActivity : Activity() {
     const curSec = Math.max(0, Math.floor(activeKind === 'al' ? (Number(video.currentTime) || 0) : kodikCurrentTimeSec));
     const curDur = Math.max(0, Math.floor(activeKind === 'al' ? getVideoDurationSec() : kodikDurationSec));
     const pct = curDur > 0 ? ((curSec * 100) / curDur).toFixed(1) : '100.0';
-    console.log('[LainyPlayer] auto_next source=' + (activeKind || 'unknown') + ' anime_id=' + (Number(state.animeId) || 0) + ' episode=' + fromEp + '->' + targetEp + ' sec=' + curSec + ' duration=' + curDur + ' percent=' + pct + '%');
+    console.log('[LainyPlayer] auto_next source=' + (activeKind || 'unknown') + ' anime_id=' + effectiveAnimeId() + ' episode=' + fromEp + '->' + targetEp + ' sec=' + curSec + ' duration=' + curDur + ' percent=' + pct + '%');
     try { window.LainyPlayer?.onAutoNext(fromEp, targetEp, curSec, curDur, activeKind || 'unknown'); } catch (_) {}
     switchEpisode(targetEp, { autoPlay: true });
   }
@@ -4025,9 +4127,13 @@ class MainActivity : Activity() {
     if (noticeTimer) clearTimeout(noticeTimer);
   });
 
-  function showStatus(msg, showRetry) {
+  function showStatus(msg, showRetry, showSpinner) {
     statusText.textContent = msg;
     retryBtn.style.display = showRetry ? 'inline-block' : 'none';
+    if (statusSpinner) {
+      const wantSpinner = showSpinner !== undefined ? !!showSpinner : !showRetry;
+      statusSpinner.style.display = wantSpinner ? 'block' : 'none';
+    }
     statusOverlay.style.display = 'flex';
   }
   function hideStatus() { statusOverlay.style.display = 'none'; }
@@ -4059,7 +4165,9 @@ class MainActivity : Activity() {
         fallbackEmbedUrl: fallbackFindUrl || normUrl,
         episodesCount: Number(tr.episodesCount) || 0,
         isMovie: !!tr.isMovie,
-        isFallback: !!tr.isFallbackFindPlayer
+        isFallback: !!tr.isFallbackFindPlayer,
+        season: Math.max(1, Number(tr.season) || 1),
+        episodeUrls: (tr.episodeUrls && typeof tr.episodeUrls === 'object') ? tr.episodeUrls : null
       });
     });
     if (shId > 0 && !st.loadingKodik && !list.some(v => v.kind === 'kodik' && (v.isFallback || v.label === 'Kodik (Все озвучки)'))) {
@@ -4072,7 +4180,9 @@ class MainActivity : Activity() {
         fallbackEmbedUrl: mirrorFindUrl,
         episodesCount: 0,
         isMovie: false,
-        isFallback: true
+        isFallback: true,
+        season: 1,
+        episodeUrls: null
       });
     }
     if (hasAl) {
@@ -4183,11 +4293,12 @@ class MainActivity : Activity() {
     let trId = (voiceObj && !voiceObj.isFallback && voiceObj.translationId)
       ? String(voiceObj.translationId).trim()
       : (kodikActiveTranslationId ? String(kodikActiveTranslationId).trim() : '');
-    let trTitle = (voiceObj && !voiceObj.isFallback)
+    let trTitle = (voiceObj && !voiceObj.isFallback && !isGenericFallbackVoiceLabel(voiceObj.label))
       ? voiceObj.label
       : (!isGenericFallbackVoiceLabel(kodikActiveTranslationTitle) ? kodikActiveTranslationTitle : '');
     let isMovie = !!(voiceObj && voiceObj.isMovie);
-    let isFallback = !!(voiceObj && voiceObj.isFallback);
+    let isFallback = !!(voiceObj && (voiceObj.isFallback || isGenericFallbackVoiceLabel(voiceObj.label)));
+    let season = Math.max(1, Number(voiceObj && voiceObj.season) || Number(kodikActiveSeason) || 1);
 
     const matchedVoice = findMatchingKodikVoice(trId, trTitle, kodikActiveEmbedUrl);
     if (matchedVoice && (isFallback || (trId && voiceObj && voiceObj.translationId && String(voiceObj.translationId) !== trId))) {
@@ -4196,6 +4307,7 @@ class MainActivity : Activity() {
       trTitle = matchedVoice.label || trTitle;
       isMovie = !!matchedVoice.isMovie;
       isFallback = false;
+      if (Number(matchedVoice.season) > 0) season = Number(matchedVoice.season);
     } else if (isFallback || (trId && voiceObj && voiceObj.translationId && String(voiceObj.translationId) !== trId)) {
       const disc = findDiscoveredKodikTranslation(trId, trTitle, kodikActiveEmbedUrl);
       if (disc && isDirectKodikMediaUrl(disc.embedUrl)) {
@@ -4210,7 +4322,7 @@ class MainActivity : Activity() {
         isFallback = false;
       }
     }
-    return { baseUrl, translationId: trId || null, translationTitle: trTitle, isMovie, isFallback };
+    return { baseUrl, translationId: trId || null, translationTitle: trTitle, isMovie, isFallback, season };
   }
 
   function extractKodikTranslationFromPayload(val) {
@@ -4420,6 +4532,8 @@ class MainActivity : Activity() {
 
   function stopKodikFrame() {
     kodikLoadSeq++;
+    if (kodikEpSwitchTimer) { clearTimeout(kodikEpSwitchTimer); kodikEpSwitchTimer = null; }
+    if (kodikErrorFallbackTimer) { clearTimeout(kodikErrorFallbackTimer); kodikErrorFallbackTimer = null; }
     kodikFrame.style.display = 'none';
     if (kodikFrame.src && kodikFrame.src !== 'about:blank') kodikFrame.src = 'about:blank';
     activeKodikSrc = '';
@@ -4427,6 +4541,9 @@ class MainActivity : Activity() {
     pendingKodikSeekAttempts = 0;
     lastKodikSeekSentMs = 0;
     pendingKodikAutoPlay = false;
+    kodikAdPlaying = false;
+    pendingKodikTargetEp = 0;
+    pendingKodikEpSwitchAttempts = 0;
   }
 
   function pickAlEpisodeObject(epNum) {
@@ -4435,6 +4552,20 @@ class MainActivity : Activity() {
     let found = eps.find(e => Number(e.ordinal) === epNum);
     if (!found) found = eps[Math.max(0, Math.min(eps.length - 1, epNum - 1))];
     return found || null;
+  }
+
+  function pickExactAlEpisodeObject(epNum) {
+    const eps = Array.isArray(state.alEpisodes) ? state.alEpisodes : [];
+    if (eps.length === 0) return null;
+    const byOrd = eps.find(e => Number(e.ordinal) === epNum);
+    if (byOrd) return byOrd;
+    if (epNum >= 1 && epNum <= eps.length) {
+      const candidate = eps[epNum - 1];
+      if (!candidate || candidate.ordinal === undefined || candidate.ordinal === null || Number(candidate.ordinal) === epNum) {
+        return candidate || null;
+      }
+    }
+    return null;
   }
 
   function pickHlsUrl(epObj, quality) {
@@ -4519,32 +4650,41 @@ class MainActivity : Activity() {
   function buildKodikEmbedUrl(voiceObj, epNum, mirrorHost, opts) {
     const options = opts || {};
     const eff = resolveEffectiveKodikVoice(voiceObj);
-    let base = rewriteKodikMirror(eff.baseUrl || '', mirrorHost || activeKodikMirror);
+    let base = rewriteKodikMirror(options.overrideBaseUrl || eff.baseUrl || '', mirrorHost || activeKodikMirror);
     if (!base) return '';
-    const isYdns = base.toLowerCase().indexOf('kodik.ydns.eu') !== -1;
+    const isSingleEpisodeUrl = base.toLowerCase().indexOf('/seria/') !== -1;
     const qIdx = base.indexOf('?');
     let keptParts = [];
+    let existingSeason = 0;
     if (qIdx >= 0) {
       keptParts = base.slice(qIdx + 1).split('&').filter(p => {
         if (!p) return false;
-        const k = p.split('=')[0].toLowerCase();
+        const eqIdx = p.indexOf('=');
+        const k = (eqIdx >= 0 ? p.slice(0, eqIdx) : p).toLowerCase();
+        if (k === 'season' && eqIdx >= 0) {
+          const parsedS = Number(decodeURIComponent(p.slice(eqIdx + 1)));
+          if (Number.isFinite(parsedS) && parsedS > 0) existingSeason = parsedS;
+          return false;
+        }
         return k !== 'episode' && k !== 'start_from' && k !== 'auto_play' && k !== 'autoplay' && k !== 'translation_id' && k !== 'hide_selectors';
       });
       base = base.slice(0, qIdx);
     }
     const params = keptParts.slice();
-    if (!eff.isMovie) {
+    const targetSeason = Math.max(
+      1,
+      Number(options.season) || existingSeason || Number(eff.season) || Number(kodikActiveSeason) || 1
+    );
+    if (!eff.isMovie && !isSingleEpisodeUrl) {
+      params.push('season=' + encodeURIComponent(String(targetSeason)));
       params.push('episode=' + encodeURIComponent(String(epNum)));
-      if (!isYdns && !eff.isFallback && !params.some(p => p.toLowerCase().indexOf('season=') === 0)) {
-        params.push('season=1');
-      }
     }
-    if (eff.translationId) {
+    if (eff.translationId && !isSingleEpisodeUrl) {
       params.push('translation_id=' + encodeURIComponent(String(eff.translationId)));
     }
     const rawStart = options.resumeTimeSec !== undefined ? options.resumeTimeSec : options.startFrom;
     const startSec = Math.max(0, Math.floor(Number(rawStart) || 0));
-    if (startSec > 2) {
+    if (startSec > 0) {
       params.push('start_from=' + encodeURIComponent(String(startSec)));
     }
     if (options.autoPlay) {
@@ -4561,38 +4701,54 @@ class MainActivity : Activity() {
     qualitySelect.style.display = 'none';
     if (mirrorSelect) mirrorSelect.style.display = 'none';
 
+    const eff = resolveEffectiveKodikVoice(voiceObj);
+    const resolvedSeason = Math.max(1, Number(options.season) || Number(eff.season) || Number(kodikActiveSeason) || 1);
+    kodikActiveSeason = resolvedSeason;
+
     const rawSeek = (options.resumeTimeSec !== null && options.resumeTimeSec !== undefined)
       ? parseTimeSec(options.resumeTimeSec)
-      : pendingSeekSec;
+      : (pendingSeekSec > 0
+        ? pendingSeekSec
+        : (pendingKodikSeekSec > 0 && currentEpisode === initialResumeEp ? pendingKodikSeekSec : 0));
     const seekSec = Number.isFinite(rawSeek) && rawSeek > 0 ? Math.floor(rawSeek) : 0;
 
     const embedUrl = buildKodikEmbedUrl(voiceObj, currentEpisode, activeKodikMirror, {
-      resumeTimeSec: seekSec > 2 ? seekSec : 0,
-      autoPlay: !!options.autoPlay
+      resumeTimeSec: seekSec > 0 ? seekSec : 0,
+      autoPlay: !!options.autoPlay,
+      season: resolvedSeason,
+      overrideBaseUrl: options.overrideBaseUrl
     });
     try { window.LainyPlayer?.onBrowserUrl(embedUrl); } catch (_) {}
     if (!forceReload && activeKodikSrc === embedUrl && kodikFrame.style.display === 'block') return;
 
-    pendingSeekSec = 0;
+    if (kodikEpSwitchTimer) { clearTimeout(kodikEpSwitchTimer); kodikEpSwitchTimer = null; }
+    if (kodikErrorFallbackTimer) { clearTimeout(kodikErrorFallbackTimer); kodikErrorFallbackTimer = null; }
+
     activeKodikSrc = embedUrl;
     kodikCurrentTimeSec = 0;
     kodikDurationSec = 0;
     kodikEndedForEp = -1;
-    pendingKodikSeekSec = seekSec > 2 ? seekSec : 0;
+    kodikAdPlaying = false;
+    pendingKodikSeekSec = seekSec > 0 ? seekSec : 0;
     pendingKodikSeekAttempts = 0;
     lastKodikSeekSentMs = 0;
     pendingKodikAutoPlay = !!options.autoPlay;
+    pendingKodikTargetEp = eff.isMovie ? 0 : currentEpisode;
+    if (!options.preserveEpSwitchAttempts) {
+      pendingKodikEpSwitchAttempts = 0;
+    }
+    kodikLoadedAtMs = Date.now();
     const seq = ++kodikLoadSeq;
     kodikFrame.style.display = 'block';
     updateTimecodeBadge(seekSec, 0);
     fitKodikViewport();
-    showStatus('Подключение к плееру Kodik...', false);
-    console.log('[LainyPlayer] playKodik anime_id=' + (Number(state.animeId) || 0) + ' episode=' + currentEpisode + ' voice=' + (voiceObj ? voiceObj.label : '') + ' trId=' + (kodikActiveTranslationId || (voiceObj && voiceObj.translationId) || '') + ' seekSec=' + seekSec + ' embedUrl=' + embedUrl);
+    showStatus('Подключение к плееру Kodik...', false, true);
+    console.log('[LainyPlayer] playKodik anime_id=' + effectiveAnimeId() + ' episode=' + currentEpisode + ' season=' + resolvedSeason + ' voice=' + (voiceObj ? voiceObj.label : '') + ' trId=' + (kodikActiveTranslationId || (voiceObj && voiceObj.translationId) || '') + ' seekSec=' + seekSec + ' embedUrl=' + embedUrl);
 
     kodikFrame.onload = () => {
       if (seq === kodikLoadSeq && activeKind === 'kodik') {
         hideStatus();
-        console.log('[LainyPlayer] kodikFrame onload ep=' + currentEpisode + ' pendingSeek=' + pendingKodikSeekSec + ' autoPlay=' + pendingKodikAutoPlay);
+        console.log('[LainyPlayer] kodikFrame onload anime_id=' + effectiveAnimeId() + ' ep=' + currentEpisode + ' season=' + resolvedSeason + ' pendingSeek=' + pendingKodikSeekSec + ' autoPlay=' + pendingKodikAutoPlay);
         if (pendingKodikAutoPlay) {
           setTimeout(() => {
             if (seq === kodikLoadSeq && activeKind === 'kodik' && pendingKodikAutoPlay) {
@@ -4600,10 +4756,10 @@ class MainActivity : Activity() {
             }
           }, 500);
         }
-        if (pendingKodikSeekSec > 2) {
+        if (pendingKodikSeekSec > 0) {
           const targetSeek = pendingKodikSeekSec;
           setTimeout(() => {
-            if (seq === kodikLoadSeq && activeKind === 'kodik' && pendingKodikSeekSec === targetSeek) {
+            if (seq === kodikLoadSeq && activeKind === 'kodik' && !kodikAdPlaying && pendingKodikSeekSec === targetSeek && kodikCurrentTimeSec < targetSeek - 5) {
               tryPendingKodikSeek(true);
             }
           }, 1200);
@@ -4612,8 +4768,8 @@ class MainActivity : Activity() {
     };
     kodikFrame.onerror = () => {
       if (seq !== kodikLoadSeq || activeKind !== 'kodik') return;
-      console.error('[LainyPlayer] kodikFrame onerror ep=' + currentEpisode + ' embedUrl=' + embedUrl);
-      showStatus('Не удалось загрузить плеер Kodik. Нажмите «Повторить» или откройте в браузере.', true);
+      console.error('[LainyPlayer] kodikFrame onerror anime_id=' + effectiveAnimeId() + ' ep=' + currentEpisode + ' embedUrl=' + embedUrl);
+      showStatus('Не удалось загрузить плеер Kodik. Нажмите «Повторить» или откройте в браузере.', true, false);
     };
     kodikFrame.src = embedUrl;
   }
@@ -4625,7 +4781,8 @@ class MainActivity : Activity() {
     activeVoiceId = v.id;
     activeKind = v.kind;
     if (v.kind === 'kodik') {
-      if (!v.isFallback) {
+      if (Number(v.season) > 0) kodikActiveSeason = Number(v.season);
+      if (!v.isFallback && !isGenericFallbackVoiceLabel(v.label)) {
         if (v.translationId) kodikActiveTranslationId = String(v.translationId).trim();
         else if (options.userAction) kodikActiveTranslationId = null;
         kodikActiveTranslationTitle = v.label;
@@ -4669,7 +4826,7 @@ class MainActivity : Activity() {
     if (!userSelectedVoice && !preferredWaitExpired && (state.preferredDub || '').trim() && !isGenericFallbackVoiceLabel(state.preferredDub) && (state.loadingAl || state.loadingKodik)) {
       const waitMs = Math.max(0, 2500 - (Date.now() - openedAtMs));
       if (waitMs > 0) {
-        showStatus('Восстановление выбранной озвучки...', false);
+        showStatus('Восстановление выбранной озвучки...', false, true);
         if (!deferredPickTimer) {
           deferredPickTimer = setTimeout(() => {
             deferredPickTimer = null;
@@ -4683,6 +4840,20 @@ class MainActivity : Activity() {
 
     if (activeVoiceId && voices.some(v => v.id === activeVoiceId)) return;
 
+    const hasShikimoriId = Number(state.shikimoriId) > 0;
+    const directKodik = voices.find(v => v.kind === 'kodik' && isDirectKodikMediaUrl(v.embedUrl));
+    if (directKodik) {
+      if (deferredPickTimer) { clearTimeout(deferredPickTimer); deferredPickTimer = null; }
+      activateVoice(directKodik.id, { userAction: false });
+      return;
+    }
+
+    // Never launch kodik.ydns.eu while resolveDirectKodikEmbedUrl(...) is still running; show loading spinner.
+    if (state.loadingKodik && !activeVoiceId) {
+      showStatus(hasShikimoriId ? 'Загрузка плеера Kodik...' : 'Поиск Shikimori ID и озвучек...', false, true);
+      return;
+    }
+
     const firstKodik = voices.find(v => v.kind === 'kodik');
     if (firstKodik) {
       if (deferredPickTimer) { clearTimeout(deferredPickTimer); deferredPickTimer = null; }
@@ -4690,16 +4861,7 @@ class MainActivity : Activity() {
       return;
     }
 
-    const hasShikimoriId = Number(state.shikimoriId) > 0;
-    if (hasShikimoriId && state.loadingKodik && !activeVoiceId) {
-      showStatus('Загрузка плеера Kodik...', false);
-      return;
-    }
     if (!hasShikimoriId) {
-      if (state.loadingKodik) {
-        showStatus('Поиск Shikimori ID и озвучек...', false);
-        return;
-      }
       const alVoice = voices.find(v => v.kind === 'al');
       if (alVoice) {
         if (deferredPickTimer) { clearTimeout(deferredPickTimer); deferredPickTimer = null; }
@@ -4708,7 +4870,7 @@ class MainActivity : Activity() {
         return;
       }
       if (state.loadingAl) {
-        showStatus('Shikimori ID не найден — подключение к AniLiberty (1080p)...', false);
+        showStatus('Shikimori ID не найден — подключение к AniLiberty (1080p)...', false, true);
         return;
       }
     }
@@ -4716,7 +4878,7 @@ class MainActivity : Activity() {
     if (voices.length > 0) {
       activateVoice(voices[0].id, { userAction: false });
     } else {
-      showStatus(state.kodikError || 'Не удалось загрузить ни одну озвучку для этого тайтла.', false);
+      showStatus(state.kodikError || 'Не удалось загрузить ни одну озвучку для этого тайтла.', false, false);
     }
   }
 
@@ -4867,11 +5029,14 @@ class MainActivity : Activity() {
     if (activeKind === 'al') {
       const t = Math.max(0, Math.floor(Number(video.currentTime) || 0));
       const d = Math.max(0, Math.floor(getVideoDurationSec()));
+      if (t <= 0 && d <= 0) return;
       checkWatchedThreshold(currentEpisode, t, d);
       try { window.LainyPlayer?.onProgress(currentEpisode, t, d, doImmediate); } catch (_) {}
     } else if (activeKind === 'kodik' && (kodikCurrentTimeSec > 0 || kodikDurationSec > 0)) {
       const t = Math.max(0, Math.floor(kodikCurrentTimeSec || 0));
       const d = Math.max(0, Math.floor(kodikDurationSec || 0));
+      if (t <= 0 && d <= 0) return;
+      if (pendingKodikSeekSec > 0 && t < 5) return;
       checkWatchedThreshold(currentEpisode, t, d);
       try { window.LainyPlayer?.onProgress(currentEpisode, t, d, doImmediate); } catch (_) {}
     }
@@ -4890,7 +5055,7 @@ class MainActivity : Activity() {
     const t = Number(video.currentTime) || 0;
     const dur = getVideoDurationSec();
     updateTimecodeBadge(t, dur);
-    console.log('[LainyPlayer] al_loadedmetadata anime_id=' + (Number(state.animeId) || 0) + ' episode=' + currentEpisode + ' sec=' + Math.floor(t) + ' duration=' + Math.floor(dur));
+    console.log('[LainyPlayer] al_loadedmetadata anime_id=' + effectiveAnimeId() + ' episode=' + currentEpisode + ' sec=' + Math.floor(t) + ' duration=' + Math.floor(dur));
   });
   video.addEventListener('durationchange', () => {
     if (activeKind !== 'al') return;
@@ -4907,13 +5072,15 @@ class MainActivity : Activity() {
     updateTimecodeBadge(t, dur);
     if (t > 0) hasPlaybackActivity = true;
     checkWatchedThreshold(currentEpisode, t, dur);
-    if (now - lastProgressMs >= 3000) {
+    const secInt = Math.max(0, Math.floor(t));
+    const durInt = Math.max(0, Math.floor(dur));
+    if (now - lastProgressMs >= 3000 && (secInt > 0 || durInt > 0)) {
       lastProgressMs = now;
       try {
         window.LainyPlayer?.onProgress(
           currentEpisode,
-          Math.max(0, Math.floor(t)),
-          Math.max(0, Math.floor(dur)),
+          secInt,
+          durInt,
           false
         );
       } catch (_) {}
@@ -4939,6 +5106,7 @@ class MainActivity : Activity() {
       const t = Math.max(0, Math.floor(video.currentTime || 0));
       const d = Math.max(0, Math.floor(getVideoDurationSec()));
       updateTimecodeBadge(t, d);
+      if (t <= 0 && d <= 0) return;
       if (!hasPlaybackActivity && t <= 0) return;
       if (t > 0) hasPlaybackActivity = true;
       checkWatchedThreshold(currentEpisode, t, d);
@@ -5036,14 +5204,28 @@ class MainActivity : Activity() {
     if (Number.isFinite(maybeDur) && maybeDur > 0) {
       kodikDurationSec = maybeDur;
     }
-    if (pendingKodikSeekSec > 2) {
+    if (sec > 1 && kodikErrorFallbackTimer) {
+      clearTimeout(kodikErrorFallbackTimer);
+      kodikErrorFallbackTimer = null;
+    }
+    if (sec > 0 && kodikAdPlaying && kodikDurationSec > 60) {
+      kodikAdPlaying = false;
+    }
+    if (pendingKodikSeekSec > 0) {
       if (sec >= pendingKodikSeekSec - 5) {
         pendingKodikSeekSec = 0;
-      } else if (sec < 10) {
-        const sent = tryPendingKodikSeek(false);
-        if (sent && sec < 2) return;
+        pendingSeekSec = 0;
+      } else if (sec < 15) {
+        if (!kodikAdPlaying) {
+          tryPendingKodikSeek(false);
+        }
+        // Do not overwrite saved resume timecode with 0..14s while seek is still pending
+        kodikCurrentTimeSec = sec;
+        updateTimecodeBadge(sec, kodikDurationSec);
+        return;
       } else {
         pendingKodikSeekSec = 0;
+        pendingSeekSec = 0;
       }
     }
     kodikCurrentTimeSec = sec;
@@ -5068,13 +5250,15 @@ class MainActivity : Activity() {
       hasPlaybackActivity = true;
     }
     const now = Date.now();
-    if (now - lastKodikReportMs >= 3000) {
+    const reportSec = Math.max(0, Math.floor(kodikCurrentTimeSec));
+    const reportDur = Math.max(0, Math.floor(kodikDurationSec));
+    if (reportSec > 0 && now - lastKodikReportMs >= 3000) {
       lastKodikReportMs = now;
       try {
         window.LainyPlayer?.onProgress(
           currentEpisode,
-          Math.max(0, Math.floor(kodikCurrentTimeSec)),
-          Math.max(0, Math.floor(kodikDurationSec)),
+          reportSec,
+          reportDur,
           false
         );
       } catch (_) {}
@@ -5086,7 +5270,7 @@ class MainActivity : Activity() {
     if (!Number.isFinite(dur) || dur <= 0) return;
     kodikDurationSec = dur;
     updateTimecodeBadge(kodikCurrentTimeSec, kodikDurationSec);
-    if (pendingKodikSeekSec > 2 && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {
+    if (pendingKodikSeekSec > 0 && !kodikAdPlaying && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {
       tryPendingKodikSeek(false);
     }
     if (pendingKodikAutoPlay) {
@@ -5094,6 +5278,72 @@ class MainActivity : Activity() {
       sendKodikCommand('play');
     }
     checkWatchedThreshold(currentEpisode, kodikCurrentTimeSec, kodikDurationSec);
+  }
+
+  function extractKodikMediaErrorCode(key, msg, val) {
+    const kLow = String(key || '').toLowerCase();
+    const isErrKey = kLow === 'error' || kLow === 'flow_error' || kLow === 'kodik_player_error' || kLow === 'kodik_player_flow_error' || kLow.indexOf('_error') !== -1;
+    const obj = (val && typeof val === 'object') ? val : ((msg && typeof msg === 'object') ? msg : null);
+    const evLow = obj && typeof obj.event === 'string' ? obj.event.toLowerCase() : '';
+    if (!isErrKey && evLow !== 'error') return null;
+    const rawCode = (obj && (obj.code !== undefined ? obj.code : (obj.error_code !== undefined ? obj.error_code : obj.errorCode)))
+      ?? (msg && msg.code);
+    const num = Number(rawCode);
+    return Number.isFinite(num) ? num : -1;
+  }
+
+  function handleKodikMediaCode4Error(rawPreview) {
+    if (activeKind !== 'kodik') return;
+    const seqSnap = kodikLoadSeq;
+    const srcSnap = activeKodikSrc || '';
+    const isYdnsNow = srcSnap.toLowerCase().indexOf('kodik.ydns.eu') !== -1;
+    console.error('[LainyPlayer] kodik_flow_error code=4 anime_id=' + effectiveAnimeId() + ' ep=' + currentEpisode + ' adPlaying=' + kodikAdPlaying + ' isYdns=' + isYdnsNow + ' src=' + srcSnap + ' raw=' + (rawPreview || ''));
+
+    if (kodikErrorFallbackTimer) {
+      clearTimeout(kodikErrorFallbackTimer);
+      kodikErrorFallbackTimer = null;
+    }
+
+    const triggerFallback = () => {
+      kodikErrorFallbackTimer = null;
+      if (seqSnap !== kodikLoadSeq || activeKind !== 'kodik') return;
+      if (kodikCurrentTimeSec > 1 && hasPlaybackActivity) return;
+
+      const resumeSec = kodikCurrentTimeSec > 0
+        ? Math.floor(kodikCurrentTimeSec)
+        : (pendingKodikSeekSec > 0 ? Math.floor(pendingKodikSeekSec) : (pendingSeekSec > 0 ? Math.floor(pendingSeekSec) : 0));
+
+      const alVoice = voices.find(v => v.kind === 'al');
+      const alEpObj = alVoice ? pickExactAlEpisodeObject(currentEpisode) : null;
+      const hasAlForEp = !!(alVoice && alEpObj && pickHlsUrl(alEpObj, selectedQuality));
+
+      if (hasAlForEp && !kodikCode4TriedAlForEp[currentEpisode]) {
+        kodikCode4TriedAlForEp[currentEpisode] = true;
+        console.warn('[LainyPlayer] kodik_code4_fallback -> AniLiberty anime_id=' + effectiveAnimeId() + ' ep=' + currentEpisode + ' resumeSec=' + resumeSec);
+        showNotice('Kodik вернул ошибку воспроизведения (code 4) — переключено на AniLiberty (1080p)');
+        activateVoice(alVoice.id, { userAction: false, resumeTime: resumeSec, autoPlay: true });
+        return;
+      }
+
+      const shId = Number(state.shikimoriId) > 0 ? Number(state.shikimoriId) : 0;
+      if (!isYdnsNow && shId > 0 && !kodikCode4TriedYdnsForEp[currentEpisode]) {
+        kodikCode4TriedYdnsForEp[currentEpisode] = true;
+        const ydnsBase = 'https://kodik.ydns.eu/?shikimoriID=' + shId + '&noEmbed';
+        const curVoice = getActiveVoice();
+        console.warn('[LainyPlayer] kodik_code4_fallback -> kodik.ydns.eu anime_id=' + effectiveAnimeId() + ' ep=' + currentEpisode + ' resumeSec=' + resumeSec);
+        showNotice('Kodik (kodikplayer.com) вернул ошибку code 4 — переключение на резервный kodik.ydns.eu...');
+        playKodik(
+          curVoice || { id: 'kodik:all:' + shId, kind: 'kodik', label: 'Kodik (Все озвучки)', embedUrl: ydnsBase, isFallback: true, season: kodikActiveSeason },
+          true,
+          { resumeTimeSec: resumeSec, autoPlay: true, season: kodikActiveSeason, overrideBaseUrl: ydnsBase }
+        );
+        return;
+      }
+
+      showStatus('Ошибка воспроизведения Kodik (code 4: формат не поддерживается). Попробуйте другую озвучку или откройте в браузере.', true, false);
+    };
+
+    kodikErrorFallbackTimer = setTimeout(triggerFallback, kodikAdPlaying ? 2500 : 800);
   }
 
   function handleIframeVideoEnded() {
@@ -5158,16 +5408,30 @@ class MainActivity : Activity() {
       }
     }
 
+    const mediaErrCode = extractKodikMediaErrorCode(key, msg, val);
+    if (mediaErrCode === 4) {
+      handleKodikMediaCode4Error(rawPreview);
+      return;
+    }
+
     if (key === 'kodik_player_translation_changed' || key === 'kodik_player_change_translation' || key === 'kodik_player_translation') {
       const trInfo = extractKodikTranslationFromPayload(val && typeof val === 'object' ? val : msg);
       if (trInfo) {
         syncKodikTranslationSelection(trInfo.trId, trInfo.trTitle, trInfo.trEmbedUrl, null);
       }
+    } else if (key === 'kodik_player_advert_started' || key === 'kodik_player_ad_started') {
+      kodikAdPlaying = true;
+    } else if (key === 'kodik_player_advert_ended' || key === 'kodik_player_advert_skipped' || key === 'kodik_player_ad_ended') {
+      kodikAdPlaying = false;
+      console.log('[LainyPlayer] kodik_advert_ended anime_id=' + effectiveAnimeId() + ' ep=' + currentEpisode + ' pendingSeek=' + pendingKodikSeekSec);
+      if (pendingKodikSeekSec > 0 && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {
+        scheduleKodikPostStartSeek('advert_ended');
+      }
     } else if (key === 'kodik_player_play' || key === 'kodik_player_video_started' || key === 'anilibria_player_play') {
+      kodikAdPlaying = false;
       pendingKodikAutoPlay = false;
-      if (pendingKodikSeekSec > 2 && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {
-        pendingKodikSeekAttempts = 0;
-        tryPendingKodikSeek(true);
+      if (pendingKodikSeekSec > 0 && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {
+        scheduleKodikPostStartSeek(key);
       }
       try { window.LainyPlayer?.onPlaybackState(true); } catch (_) {}
     } else if (key === 'kodik_player_pause' || key === 'anilibria_player_pause') {
@@ -5175,15 +5439,17 @@ class MainActivity : Activity() {
       const parsedSec = parseTimeSec(val);
       if (Number.isFinite(parsedSec)) kodikCurrentTimeSec = parsedSec;
       const tFloor = Math.max(0, Math.floor(kodikCurrentTimeSec));
+      const dFloor = Math.max(0, Math.floor(kodikDurationSec));
       updateTimecodeBadge(tFloor, kodikDurationSec);
-      if (!hasPlaybackActivity && tFloor <= 0) return;
+      if ((!hasPlaybackActivity && tFloor <= 0) || (tFloor <= 0 && dFloor <= 0)) return;
+      if (pendingKodikSeekSec > 0 && tFloor < 5) return;
       if (tFloor > 0) hasPlaybackActivity = true;
       checkWatchedThreshold(currentEpisode, kodikCurrentTimeSec, kodikDurationSec);
       try {
         window.LainyPlayer?.onProgress(
           currentEpisode,
           tFloor,
-          Math.max(0, Math.floor(kodikDurationSec)),
+          dFloor,
           true
         );
       } catch (_) {}
@@ -5193,15 +5459,88 @@ class MainActivity : Activity() {
       if (Number.isFinite(countHint) && countHint > kodikReportedMaxEp) {
         kodikReportedMaxEp = countHint;
       }
+      const reportedSeason = obj ? Number(obj.season || 0) : 0;
+      if (Number.isFinite(reportedSeason) && reportedSeason > 0) {
+        kodikActiveSeason = reportedSeason;
+      }
       const epVal = obj ? (obj.episode !== undefined ? obj.episode : obj.ordinal) : val;
       const epNum = Number(epVal);
       if (Number.isFinite(epNum) && epNum > 0) {
         if (epNum > kodikReportedMaxEp) kodikReportedMaxEp = epNum;
-        if (epNum !== currentEpisode) {
+        if (pendingKodikTargetEp > 0) {
+          if (epNum === pendingKodikTargetEp) {
+            pendingKodikTargetEp = 0;
+            pendingKodikEpSwitchAttempts = 0;
+            if (kodikEpSwitchTimer) { clearTimeout(kodikEpSwitchTimer); kodikEpSwitchTimer = null; }
+            if (pendingKodikSeekSec > 0 && !kodikAdPlaying && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {
+              tryPendingKodikSeek(true);
+            }
+          } else {
+            const targetEp = pendingKodikTargetEp;
+            const targetOutOfRange = countHint > 0 && targetEp > countHint;
+            if (!targetOutOfRange && pendingKodikEpSwitchAttempts < 2 && (Date.now() - kodikLoadedAtMs) < 15000) {
+              pendingKodikEpSwitchAttempts += 1;
+              const useSeason = (Number.isFinite(reportedSeason) && reportedSeason > 0) ? reportedSeason : kodikActiveSeason;
+              console.log('[LainyPlayer] kodik_ep_mismatch anime_id=' + effectiveAnimeId() + ' requested=' + targetEp + ' got=' + epNum + ' season=' + useSeason + ' attempt=' + pendingKodikEpSwitchAttempts);
+              if (pendingKodikEpSwitchAttempts === 1) {
+                sendKodikCommand('change_episode', { season: useSeason, episode: targetEp });
+                const seqSnap = kodikLoadSeq;
+                if (kodikEpSwitchTimer) clearTimeout(kodikEpSwitchTimer);
+                kodikEpSwitchTimer = setTimeout(() => {
+                  kodikEpSwitchTimer = null;
+                  if (seqSnap !== kodikLoadSeq || activeKind !== 'kodik' || pendingKodikTargetEp !== targetEp) return;
+                  const v = getActiveVoice();
+                  const directEpUrl = (v && v.episodeUrls && v.episodeUrls[String(targetEp)]) ? v.episodeUrls[String(targetEp)] : '';
+                  const resumeNow = pendingKodikSeekSec > 0 ? pendingKodikSeekSec : (pendingSeekSec > 0 ? pendingSeekSec : 0);
+                  pendingKodikEpSwitchAttempts = 2;
+                  console.log('[LainyPlayer] kodik_ep_mismatch_reload targetEp=' + targetEp + ' season=' + useSeason + ' directEpUrl=' + (directEpUrl || '<none>'));
+                  if (v && v.kind === 'kodik') {
+                    playKodik(v, true, {
+                      resumeTimeSec: resumeNow,
+                      autoPlay: pendingKodikAutoPlay,
+                      season: useSeason,
+                      overrideBaseUrl: directEpUrl || undefined,
+                      preserveEpSwitchAttempts: true
+                    });
+                  }
+                }, 1200);
+                return;
+              } else {
+                const v = getActiveVoice();
+                const directEpUrl = (v && v.episodeUrls && v.episodeUrls[String(targetEp)]) ? v.episodeUrls[String(targetEp)] : '';
+                if (directEpUrl && activeKodikSrc.indexOf(directEpUrl) === -1) {
+                  const resumeNow = pendingKodikSeekSec > 0 ? pendingKodikSeekSec : (pendingSeekSec > 0 ? pendingSeekSec : 0);
+                  playKodik(v, true, {
+                    resumeTimeSec: resumeNow,
+                    autoPlay: pendingKodikAutoPlay,
+                    season: useSeason,
+                    overrideBaseUrl: directEpUrl,
+                    preserveEpSwitchAttempts: true
+                  });
+                  return;
+                }
+              }
+            }
+            pendingKodikTargetEp = 0;
+            pendingKodikEpSwitchAttempts = 0;
+            if (kodikEpSwitchTimer) { clearTimeout(kodikEpSwitchTimer); kodikEpSwitchTimer = null; }
+            currentEpisode = epNum;
+            kodikCurrentTimeSec = 0;
+            kodikDurationSec = 0;
+            kodikEndedForEp = -1;
+            autoSkippedOpEp = -1;
+            nextEpCancelledForEp = -1;
+            cancelAutoNextCountdown(false);
+            hideSkipSegmentBtn();
+            updateTimecodeBadge(0, 0);
+            fetchAniSkipTimes(state.shikimoriId, currentEpisode);
+          }
+        } else if (epNum !== currentEpisode) {
           currentEpisode = epNum;
           kodikCurrentTimeSec = 0;
           kodikDurationSec = 0;
           kodikEndedForEp = -1;
+          pendingSeekSec = 0;
           pendingKodikSeekSec = 0;
           pendingKodikSeekAttempts = 0;
           autoSkippedOpEp = -1;
@@ -5209,9 +5548,7 @@ class MainActivity : Activity() {
           cancelAutoNextCountdown(false);
           hideSkipSegmentBtn();
           updateTimecodeBadge(0, 0);
-          hasPlaybackActivity = true;
           fetchAniSkipTimes(state.shikimoriId, currentEpisode);
-          try { window.LainyPlayer?.onProgress(currentEpisode, 0, 0, true); } catch (_) {}
         }
         renderEpisodeSelect();
       }
@@ -5226,19 +5563,24 @@ class MainActivity : Activity() {
       if (Number.isFinite(parsedSec)) {
         kodikCurrentTimeSec = parsedSec;
         updateTimecodeBadge(kodikCurrentTimeSec, kodikDurationSec);
-        if (pendingKodikSeekSec > 2 && parsedSec >= pendingKodikSeekSec - 5) {
+        if (pendingKodikSeekSec > 0 && parsedSec >= pendingKodikSeekSec - 5) {
           pendingKodikSeekSec = 0;
+          pendingSeekSec = 0;
         }
-        if (parsedSec > 0) hasPlaybackActivity = true;
+        const sFloor = Math.max(0, Math.floor(parsedSec));
+        const dFloor = Math.max(0, Math.floor(kodikDurationSec || 0));
+        if (sFloor > 0) hasPlaybackActivity = true;
         checkWatchedThreshold(currentEpisode, kodikCurrentTimeSec, kodikDurationSec);
-        try {
-          window.LainyPlayer?.onProgress(
-            currentEpisode,
-            Math.max(0, Math.floor(parsedSec)),
-            Math.max(0, Math.floor(kodikDurationSec || 0)),
-            false
-          );
-        } catch (_) {}
+        if (sFloor > 0 || dFloor > 0) {
+          try {
+            window.LainyPlayer?.onProgress(
+              currentEpisode,
+              sFloor,
+              dFloor,
+              false
+            );
+          } catch (_) {}
+        }
       }
     } else if (key === 'kodik_player_skip_button' || key === 'anilibria_player_skip_button' || key === 'anilibria_skip_opening') {
       handleKodikSkipButton(val);
@@ -5311,7 +5653,13 @@ class MainActivity : Activity() {
         val nextTotal = maxOf(prev.effectiveTotalEpisodes(), epHint)
         var nextStatus = if (normalizeStatus(prev.status) == STATUS_PLANNED) STATUS_WATCHING else normalizeStatus(prev.status)
         val safeSec = sec.coerceAtLeast(0)
-        var nextSec = if (ended) 0 else safeSec
+        var nextSec = if (ended) {
+            0
+        } else if (safeSec == 0 && durationSec <= 0 && !forceMarkWatched && episode == prev.currentEpisode && prev.effectivePositionSec() > 0) {
+            prev.effectivePositionSec()
+        } else {
+            safeSec
+        }
         val nextDur = if (durationSec > 0) durationSec else prev.durationSec
         val reachedWatchedThreshold = nextDur >= 30 && safeSec > 0 && (safeSec.toDouble() / nextDur.toDouble()) >= 0.95
         val shouldMarkWatched = ended || forceMarkWatched || reachedWatchedThreshold
@@ -5382,7 +5730,7 @@ class MainActivity : Activity() {
                 posterUrl = updatedEntry.posterUrl ?: updatedEntry.thumbUrl ?: "",
                 updatedAt = nowTs,
                 shikimoriId = updatedEntry.shikimoriId ?: release.effectiveShikimoriId() ?: 0L,
-                animeId = updatedEntry.id,
+                animeId = updatedEntry.id.takeIf { it > 0L } ?: updatedEntry.shikimoriId ?: release.effectiveShikimoriId() ?: 0L,
                 source = updatedEntry.source.jsonValue
             )
         }
