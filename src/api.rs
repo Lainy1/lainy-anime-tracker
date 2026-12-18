@@ -1,4 +1,4 @@
-﻿use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -899,12 +899,24 @@ fn find_best_aniliberty_match(
     english_title: Option<&str>,
     expected_year: Option<u32>,
 ) -> Option<AnimeRelease> {
-    for q in [Some(title), english_title].into_iter().flatten() {
-        let trimmed = q.trim();
-        if trimmed.is_empty() {
-            continue;
+    let mut queries: Vec<String> = Vec::new();
+    let mut push_unique = |s: String| {
+        let t = s.trim().to_string();
+        if !t.is_empty() && !queries.iter().any(|q| q.eq_ignore_ascii_case(&t)) {
+            queries.push(t);
         }
-        if let Ok(items) = search_aniliberty(&percent_encode(trimmed)) {
+    };
+    push_unique(title.to_string());
+    if let Some(eng) = english_title {
+        push_unique(eng.to_string());
+    }
+    push_unique(build_base_franchise_title(title));
+    if let Some(eng) = english_title {
+        push_unique(build_base_franchise_title(eng));
+    }
+
+    for q in queries {
+        if let Ok(items) = search_aniliberty(&percent_encode(&q)) {
             let mut best: Option<(AnimeRelease, u32)> = None;
             for item in items {
                 if item.id == 0 {
@@ -912,7 +924,7 @@ fn find_best_aniliberty_match(
                 }
                 let alt: Vec<String> = item.name.alternative.iter().cloned().collect();
                 let score = best_score_for_candidate_with_year(
-                    trimmed,
+                    &q,
                     Some(&item.name.main),
                     item.name.english.as_deref(),
                     &alt,
@@ -1200,6 +1212,110 @@ pub fn fetch_anime_metadata(
     Err("Метаданные не найдены".to_string())
 }
 
+fn parse_anilibria_v3_episodes(body: &str) -> Result<Vec<AnimeEpisode>, String> {
+    let root = serde_json::from_str::<serde_json::Value>(body)
+        .map_err(|e| format!("Ошибка разбора JSON AniLibria v3: {e}"))?;
+    let player = root
+        .get("player")
+        .ok_or_else(|| "В ответе AniLibria v3 нет блока player".to_string())?;
+    let host = player
+        .get("host")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("cache.libria.fun");
+    let host_prefix = if host.starts_with("http://") || host.starts_with("https://") {
+        host.to_string()
+    } else {
+        format!("https://{host}")
+    };
+    let normalize_hls = |raw: Option<&str>| -> Option<String> {
+        let s = raw?.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if s.starts_with("http://") || s.starts_with("https://") {
+            Some(s.to_string())
+        } else if s.starts_with('/') {
+            Some(format!("{host_prefix}{s}"))
+        } else {
+            Some(format!("{host_prefix}/{s}"))
+        }
+    };
+    let parse_skip = |skips: Option<&serde_json::Value>, key: &str| -> Option<crate::models::SkipSegment> {
+        let arr = skips?.get(key)?.as_array()?;
+        if arr.len() < 2 {
+            return None;
+        }
+        let s = arr[0].as_f64()?;
+        let e = arr[1].as_f64()?;
+        if e > s {
+            Some(crate::models::SkipSegment {
+                start: Some(s),
+                stop: Some(e),
+            })
+        } else {
+            None
+        }
+    };
+
+    let list_val = player
+        .get("list")
+        .ok_or_else(|| "У релиза AniLibria v3 нет списка серий".to_string())?;
+    let mut items: Vec<&serde_json::Value> = Vec::new();
+    if let Some(map) = list_val.as_object() {
+        for v in map.values() {
+            items.push(v);
+        }
+    } else if let Some(arr) = list_val.as_array() {
+        for v in arr {
+            items.push(v);
+        }
+    }
+
+    let mut episodes = Vec::with_capacity(items.len());
+    for item in items {
+        let hls = item.get("hls");
+        let hls_1080 = normalize_hls(hls.and_then(|h| h.get("fhd")).and_then(|v| v.as_str()));
+        let hls_720 = normalize_hls(hls.and_then(|h| h.get("hd")).and_then(|v| v.as_str()));
+        let hls_480 = normalize_hls(hls.and_then(|h| h.get("sd")).and_then(|v| v.as_str()));
+        if hls_1080.is_none() && hls_720.is_none() && hls_480.is_none() {
+            continue;
+        }
+        let ordinal = item
+            .get("episode")
+            .and_then(|v| v.as_f64())
+            .or_else(|| item.get("ordinal").and_then(|v| v.as_f64()));
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let skips = item.get("skips");
+        episodes.push(AnimeEpisode {
+            ordinal,
+            name,
+            hls_480,
+            hls_720,
+            hls_1080,
+            opening: parse_skip(skips, "opening"),
+            ending: parse_skip(skips, "ending"),
+            skips: None,
+        });
+    }
+    episodes.sort_by(|a, b| {
+        a.ordinal
+            .unwrap_or(0.0)
+            .partial_cmp(&b.ordinal.unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if episodes.is_empty() {
+        Err("У релиза AniLibria v3 нет доступных HLS-потоков".to_string())
+    } else {
+        Ok(episodes)
+    }
+}
+
 pub fn fetch_aniliberty_episodes(
     title: &str,
     english_title: Option<&str>,
@@ -1215,19 +1331,32 @@ pub fn fetch_aniliberty_episodes(
     };
 
     let url = format!("{BASE_URL}/api/v1/anime/releases/{al_id}");
-    let body = get_json_text(&url)?;
-    let detail = serde_json::from_str::<AniLibertyReleaseDetail>(&body)
-        .map_err(|e| format!("Ошибка разбора серий AniLiberty: {e}"))?;
-    let playable: Vec<AnimeEpisode> = detail
-        .episodes
-        .into_iter()
-        .filter(|ep| ep.hls_1080.is_some() || ep.hls_720.is_some() || ep.hls_480.is_some())
-        .collect();
-    if playable.is_empty() {
-        Err("У релиза AniLiberty нет доступных HLS-потоков".to_string())
-    } else {
-        Ok(playable)
+    let primary_err = match get_json_text(&url) {
+        Ok(body) => match serde_json::from_str::<AniLibertyReleaseDetail>(&body) {
+            Ok(detail) => {
+                let playable: Vec<AnimeEpisode> = detail
+                    .episodes
+                    .into_iter()
+                    .filter(|ep| ep.hls_1080.is_some() || ep.hls_720.is_some() || ep.hls_480.is_some())
+                    .collect();
+                if !playable.is_empty() {
+                    return Ok(playable);
+                }
+                "У релиза AniLiberty нет доступных HLS-потоков".to_string()
+            }
+            Err(e) => format!("Ошибка разбора серий AniLiberty: {e}"),
+        },
+        Err(e) => e,
+    };
+
+    let v3_url = format!("{ANILIBRIA_V3_BASE_URL}/v3/title?id={al_id}");
+    if let Ok(v3_body) = get_json_text(&v3_url) {
+        if let Ok(eps) = parse_anilibria_v3_episodes(&v3_body) {
+            return Ok(eps);
+        }
     }
+
+    Err(primary_err)
 }
 
 /// Strips Shikimori BBCode (`[character=1]...[/character]`, `[b]...[/b]`) and HTML tags (`<br>`, `<a ...>`).

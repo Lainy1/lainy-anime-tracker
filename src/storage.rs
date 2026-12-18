@@ -11,6 +11,7 @@ use crate::models::{
 };
 
 const WATCHED_CACHE_JSON: &str = "watched_cache.json";
+const PLAYBACK_TIMECODES_JSON: &str = "playback_timecodes.json";
 const SYNC_META_JSON: &str = "sync_meta.json";
 const DEVICE_CONFIG_JSON: &str = "device_config.json";
 const APP_CONFIG_JSON: &str = "config.json";
@@ -252,6 +253,118 @@ pub fn save_sync_meta(meta: &SyncMeta) {
 
 pub fn clear_sync_meta() {
     let _ = fs::remove_file(sync_meta_path());
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalPlaybackTimecode {
+    #[serde(default)]
+    pub episode: u32,
+    #[serde(default)]
+    pub sec: u32,
+    #[serde(default)]
+    pub duration_sec: u32,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+fn playback_timecodes_path() -> PathBuf {
+    data_dir().join(PLAYBACK_TIMECODES_JSON)
+}
+
+pub fn playback_timecode_key(
+    id: u64,
+    source: crate::models::AnimeSource,
+    shikimori_id: Option<u64>,
+    title: &str,
+) -> String {
+    let sh = shikimori_id.filter(|&v| v > 0).or_else(|| {
+        if source == crate::models::AnimeSource::Shikimori && id > 0 {
+            Some(id)
+        } else {
+            None
+        }
+    });
+    if let Some(sh_id) = sh {
+        format!("sh:{sh_id}")
+    } else if id > 0 {
+        let src = match source {
+            crate::models::AnimeSource::Shikimori => "Shikimori",
+            crate::models::AnimeSource::AniLiberty => "AniLiberty",
+        };
+        format!("{src}:{id}")
+    } else {
+        format!("t:{}", normalize_title_key(title))
+    }
+}
+
+fn load_local_playback_timecodes_map() -> HashMap<String, LocalPlaybackTimecode> {
+    fs::read_to_string(playback_timecodes_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, LocalPlaybackTimecode>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_local_playback_timecode(
+    key: &str,
+    episode: u32,
+    sec: u32,
+    duration_sec: u32,
+    updated_at: u64,
+) {
+    if key.trim().is_empty() || episode == 0 {
+        return;
+    }
+    let mut map = load_local_playback_timecodes_map();
+    map.insert(
+        key.to_string(),
+        LocalPlaybackTimecode {
+            episode,
+            sec,
+            duration_sec,
+            updated_at,
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&map) {
+        let _ = fs::write(playback_timecodes_path(), json.as_bytes());
+    }
+}
+
+pub fn apply_local_playback_timecodes(entries: &mut [WatchedEntry]) {
+    if entries.is_empty() {
+        return;
+    }
+    let map = load_local_playback_timecodes_map();
+    if map.is_empty() {
+        return;
+    }
+    for e in entries.iter_mut() {
+        let primary_key = playback_timecode_key(e.id, e.source, e.shikimori_id, &e.title);
+        let title_key = format!("t:{}", normalize_title_key(&e.title));
+        let local = map.get(&primary_key).or_else(|| map.get(&title_key));
+        let Some(local) = local else {
+            continue;
+        };
+        if local.episode == 0 {
+            continue;
+        }
+        if local.updated_at > e.last_watched_at
+            || (local.updated_at == e.last_watched_at
+                && local.episode == e.current_episode
+                && local.sec > e.effective_position_sec())
+        {
+            e.current_episode = local.episode;
+            e.timestamp_sec = local.sec;
+            e.last_position_sec = local.sec;
+            if local.duration_sec > 0 {
+                e.duration_sec = local.duration_sec;
+            }
+            e.last_watched_at = e.last_watched_at.max(local.updated_at);
+        }
+    }
+}
+
+pub fn clear_local_playback_timecodes() {
+    let _ = fs::remove_file(playback_timecodes_path());
 }
 
 /// Returns `%APPDATA%\Lainy Anime Tracker` (creating it if needed) so no technical files clutter the Desktop.
@@ -511,7 +624,9 @@ fn parse_numbered_line(line: &str) -> Option<String> {
 pub fn load_watched() -> Vec<WatchedEntry> {
     if let Ok(raw) = fs::read_to_string(cache_path()) {
         if let Ok(entries) = serde_json::from_str::<Vec<WatchedEntry>>(&raw) {
-            return sanitize_and_dedup_watched(entries);
+            let mut list = sanitize_and_dedup_watched(entries);
+            apply_local_playback_timecodes(&mut list);
+            return list;
         }
     }
 
@@ -571,6 +686,7 @@ pub fn save_watched(entries: &[WatchedEntry]) -> Result<(), String> {
 
 pub fn clear_watched_cache() {
     let _ = fs::remove_file(cache_path());
+    clear_local_playback_timecodes();
 }
 
 fn civil_ymd_from_unix(secs: i64) -> (i64, i64, i64, i64, i64) {
@@ -692,11 +808,7 @@ fn merge_watched_entry(target: &mut WatchedEntry, dup: WatchedEntry) {
     if target.age_rating.is_none() {
         target.age_rating = dup.age_rating;
     }
-    if target.description.as_deref().unwrap_or("").trim().is_empty()
-        && dup.description.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
-    {
-        target.description = dup.description;
-    }
+    target.description = None;
     if target.poster_url.as_deref().unwrap_or("").trim().is_empty()
         && dup.poster_url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
     {
@@ -783,6 +895,7 @@ pub fn sanitize_and_dedup_watched(entries: Vec<WatchedEntry>) -> Vec<WatchedEntr
             continue;
         }
         entry.status = normalize_status(&entry.status);
+        entry.description = None;
         let sh_id = entry.shikimori_id.filter(|&id| id > 0).or_else(|| {
             if entry.source == crate::models::AnimeSource::Shikimori && entry.id > 0 {
                 Some(entry.id)
@@ -1675,7 +1788,7 @@ mod tests {
                 "release_type": "ТВ",
                 "episodes_total": 64,
                 "age_rating": null,
-                "description": null,
+                "description": "Длинное старое описание тайтла, которое должно игнорироваться при записи",
                 "poster_url": null,
                 "thumb_url": null
             },
@@ -1700,6 +1813,12 @@ mod tests {
         assert_eq!(entries[1].status, STATUS_WATCHED);
         assert_eq!(entries[1].rating, None);
         assert_eq!(entries[1].note, "");
+
+        let cleaned = sanitize_and_dedup_watched(entries);
+        assert!(cleaned[0].description.is_none());
+        let reserialized = serde_json::to_string(&cleaned).unwrap();
+        assert!(!reserialized.contains("\"description\""));
+        assert!(!reserialized.contains("Длинное старое описание"));
     }
 
     #[test]

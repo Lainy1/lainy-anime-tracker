@@ -20,6 +20,13 @@ data class AuthSession(
 
 fun nowUnix(): Long = System.currentTimeMillis() / 1000L
 
+/** Normalizes a Unix timestamp (seconds or milliseconds) into milliseconds. */
+fun normalizeTimestampMs(raw: Long): Long = when {
+    raw <= 0L -> 0L
+    raw < 10_000_000_000L -> raw * 1000L
+    else -> raw
+}
+
 data class CloudSnapshot(
     val entries: MutableList<WatchedEntry>?,
     val updatedAt: Long
@@ -31,6 +38,7 @@ data class UserProfile(
     val tier: String = "free",
     val expiresAt: Long = 0L,
     val permanent: Boolean = false,
+    val isPremium: Boolean = false,
     val grantedBy: String = "",
     val hideWatchingStatus: Boolean = false,
     val notifyNewEpisodes: Boolean = false,
@@ -40,28 +48,50 @@ data class UserProfile(
     val accentTheme: String = "default",
     val avatarFrame: String = "none"
 ) {
-    /** "free" | "premium" | "special" after expiry check. */
-    fun effectiveTier(now: Long = nowUnix()): String {
-        val t = tier.lowercase()
-        if (t != "premium" && t != "special") return "free"
-        return if (permanent || expiresAt > now) t else "free"
+    fun expiresAtMs(): Long = normalizeTimestampMs(expiresAt)
+
+    fun isActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (isPremium || permanent) return true
+        val t = tier.trim().lowercase()
+        if (t.isEmpty() || t == "free") return false
+        val expMs = expiresAtMs()
+        val curMs = normalizeTimestampMs(nowMs)
+        return expMs > curMs
     }
-    fun isActive(now: Long = nowUnix()) = effectiveTier(now) != "free"
-    fun daysLeft(now: Long = nowUnix()): Long = if (permanent) -1L else maxOf(0L, (expiresAt - now + 86399L) / 86400L)
-    fun tierLabel(now: Long = nowUnix()): String = when (effectiveTier(now)) {
-        "premium" -> "Premium"
+
+    /** "free" | "premium" | "special" (or custom paid tier) after expiry check. */
+    fun effectiveTier(nowMs: Long = System.currentTimeMillis()): String {
+        if (!isActive(nowMs)) return "free"
+        val t = tier.trim().lowercase()
+        return when {
+            t == "special" -> "special"
+            t.isNotEmpty() && t != "free" -> t
+            else -> "premium"
+        }
+    }
+
+    fun daysLeft(nowMs: Long = System.currentTimeMillis()): Long {
+        if (!isActive(nowMs)) return 0L
+        val expMs = expiresAtMs()
+        if (permanent || expMs <= 0L) return -1L
+        val curMs = normalizeTimestampMs(nowMs)
+        return maxOf(0L, (expMs - curMs + 86_399_999L) / 86_400_000L)
+    }
+
+    fun tierLabel(nowMs: Long = System.currentTimeMillis()): String = when (effectiveTier(nowMs)) {
         "special" -> "Специальный"
-        else -> "Бесплатный"
+        "free" -> "Бесплатный"
+        else -> "Premium"
     }
-    fun effectiveAccentTheme(now: Long = nowUnix()): String {
-        if (!isActive(now)) return "default"
+    fun effectiveAccentTheme(nowMs: Long = System.currentTimeMillis()): String {
+        if (!isActive(nowMs)) return "default"
         return when (accentTheme.trim()) {
             "cyberpunk_pink", "emerald", "gold" -> accentTheme.trim()
             else -> "default"
         }
     }
-    fun effectiveAvatarFrame(now: Long = nowUnix()): String {
-        if (!isActive(now)) return "none"
+    fun effectiveAvatarFrame(nowMs: Long = System.currentTimeMillis()): String {
+        if (!isActive(nowMs)) return "none"
         return when (avatarFrame.trim()) {
             "neon_cyber", "emerald_pulse", "solar_gold", "aurora" -> avatarFrame.trim()
             else -> "none"
@@ -557,14 +587,28 @@ object FirebaseClient {
 
     private fun parseProfile(fields: JSONObject?): UserProfile {
         fun str(k: String) = fields?.optJSONObject(k)?.optString("stringValue", "") ?: ""
-        fun long(k: String) = fields?.optJSONObject(k)?.optString("integerValue", "0")?.toLongOrNull() ?: 0L
+        fun long(k: String): Long {
+            val obj = fields?.optJSONObject(k) ?: return 0L
+            if (obj.has("integerValue")) {
+                obj.optString("integerValue", "").toLongOrNull()?.let { return it }
+            }
+            if (obj.has("doubleValue")) {
+                val d = obj.optDouble("doubleValue", Double.NaN)
+                if (!d.isNaN() && !d.isInfinite() && d >= 0.0) return d.toLong()
+            }
+            if (obj.has("stringValue")) {
+                obj.optString("stringValue", "").trim().toLongOrNull()?.let { return it }
+            }
+            return 0L
+        }
         fun bool(k: String) = fields?.optJSONObject(k)?.optBoolean("booleanValue", false) ?: false
         return UserProfile(
             nickname = str("nickname"),
             avatarB64 = str("avatar"),
             tier = str("subscription_tier").ifBlank { "free" },
-            expiresAt = long("subscription_expires_at"),
+            expiresAt = normalizeTimestampMs(long("subscription_expires_at")),
             permanent = bool("subscription_permanent"),
+            isPremium = bool("is_premium"),
             grantedBy = str("granted_by"),
             hideWatchingStatus = bool("hide_watching_status"),
             notifyNewEpisodes = bool("notify_new_episodes"),
@@ -1218,13 +1262,47 @@ object FirebaseClient {
             }
     }
 
-    fun pushPublicStatus(
+    const val LAST_SEEN_THROTTLE_SECS = 300L
+
+    private val lastSeenLock = Any()
+
+    @Volatile
+    private var lastSeenPushedAtUnix: Long = 0L
+
+    fun resetLastSeenThrottle() {
+        synchronized(lastSeenLock) {
+            lastSeenPushedAtUnix = 0L
+        }
+    }
+
+    private fun tryClaimLastSeen(now: Long): Long? = synchronized(lastSeenLock) {
+        val prev = lastSeenPushedAtUnix
+        if (prev > 0L && (now - prev) < LAST_SEEN_THROTTLE_SECS) {
+            null
+        } else {
+            lastSeenPushedAtUnix = now
+            prev
+        }
+    }
+
+    private fun rollbackLastSeen(claimedNow: Long, prev: Long) {
+        synchronized(lastSeenLock) {
+            if (lastSeenPushedAtUnix == claimedNow) {
+                lastSeenPushedAtUnix = prev
+            }
+        }
+    }
+
+    private fun buildPublicStatusFields(
         session: AuthSession,
         profile: UserProfile,
         entries: List<WatchedEntry>,
-        explicitCurrent: CurrentWatchingInfo? = null
-    ): ApiResult<AuthSession> {
-        val now = nowUnix()
+        explicitCurrent: CurrentWatchingInfo?,
+        now: Long,
+        includeLastSeen: Boolean,
+        mask: MutableList<String>,
+        fields: JSONObject
+    ) {
         val watchingItems = buildWatchingItems(entries)
         val current = if (profile.hideWatchingStatus) {
             null
@@ -1243,68 +1321,161 @@ object FirebaseClient {
             }
         }
 
+        if ("email" !in mask) mask.add("email")
+        if ("is_premium" !in mask) mask.add("is_premium")
+        if (includeLastSeen && "last_seen" !in mask) mask.add("last_seen")
+        if ("hide_watching_status" !in mask) mask.add("hide_watching_status")
+        if ("current_watching" !in mask) mask.add("current_watching")
+        if ("watching_list" !in mask) mask.add("watching_list")
+
+        fields.put("email", JSONObject().put("stringValue", session.email.trim().lowercase()))
+        val nick = profile.nickname.trim()
+        if (nick.isNotEmpty()) {
+            if ("nickname" !in mask) mask.add("nickname")
+            if ("nickname_lower" !in mask) mask.add("nickname_lower")
+            fields.put("nickname", JSONObject().put("stringValue", nick))
+            fields.put("nickname_lower", JSONObject().put("stringValue", nick.lowercase()))
+        }
+        fields.put("is_premium", JSONObject().put("booleanValue", profile.isActive()))
+        if (includeLastSeen) {
+            fields.put("last_seen", JSONObject().put("integerValue", now.toString()))
+        }
+        fields.put("hide_watching_status", JSONObject().put("booleanValue", profile.hideWatchingStatus))
+        if (current != null) {
+            fields.put("current_watching", JSONObject().put("mapValue", JSONObject().put("fields", JSONObject().apply {
+                put("title", JSONObject().put("stringValue", current.title))
+                put("episode", JSONObject().put("integerValue", current.episode.toString()))
+                put("episodes_total", JSONObject().put("integerValue", current.episodesTotal.toString()))
+                put("poster_url", JSONObject().put("stringValue", current.posterUrl))
+                put("updated_at", JSONObject().put("integerValue", (if (current.updatedAt > 0L) current.updatedAt else now).toString()))
+                put("shikimori_id", JSONObject().put("integerValue", current.shikimoriId.toString()))
+                put("anime_id", JSONObject().put("integerValue", current.animeId.toString()))
+                put("source", JSONObject().put("stringValue", current.source))
+            })))
+        } else {
+            fields.put("current_watching", JSONObject().put("nullValue", JSONObject.NULL))
+        }
+        val arrVals = org.json.JSONArray()
+        for (w in watchingItems) {
+            arrVals.put(JSONObject().put("mapValue", JSONObject().put("fields", JSONObject().apply {
+                put("title", JSONObject().put("stringValue", w.title))
+                put("current_episode", JSONObject().put("integerValue", w.currentEpisode.toString()))
+                put("episodes_total", JSONObject().put("integerValue", w.episodesTotal.toString()))
+                put("poster_url", JSONObject().put("stringValue", w.posterUrl))
+                put("shikimori_id", JSONObject().put("integerValue", w.shikimoriId.toString()))
+                put("anime_id", JSONObject().put("integerValue", w.animeId.toString()))
+                put("source", JSONObject().put("stringValue", w.source))
+            })))
+        }
+        fields.put("watching_list", JSONObject().put("arrayValue", JSONObject().put("values", arrVals)))
+    }
+
+    fun pushCloudWatchedAndStatus(
+        session: AuthSession,
+        profile: UserProfile,
+        entries: List<WatchedEntry>,
+        updatedAt: Long = nowUnix(),
+        explicitCurrent: CurrentWatchingInfo? = null
+    ): ApiResult<Pair<AuthSession, Long>> {
+        val now = nowUnix()
+        val ts = if (updatedAt > 0L) updatedAt else now
+        val claimedLastSeenPrev = tryClaimLastSeen(now)
+        val includeLastSeen = claimedLastSeenPrev != null
+        val watchedJson = WatchedEntry.listToJsonString(entries)
+
         val mask = ArrayList<String>().apply {
-            add("email")
-            add("is_premium")
-            add("last_seen")
-            add("hide_watching_status")
-            add("current_watching")
-            add("watching_list")
+            add("watched_json")
+            add("updated_at")
         }
         val fields = JSONObject().apply {
-            put("email", JSONObject().put("stringValue", session.email.trim().lowercase()))
-            val nick = profile.nickname.trim()
-            if (nick.isNotEmpty()) {
-                mask.add("nickname")
-                mask.add("nickname_lower")
-                put("nickname", JSONObject().put("stringValue", nick))
-                put("nickname_lower", JSONObject().put("stringValue", nick.lowercase()))
-            }
-            put("is_premium", JSONObject().put("booleanValue", profile.isActive()))
-            put("last_seen", JSONObject().put("integerValue", now.toString()))
-            put("hide_watching_status", JSONObject().put("booleanValue", profile.hideWatchingStatus))
-            if (current != null) {
-                put("current_watching", JSONObject().put("mapValue", JSONObject().put("fields", JSONObject().apply {
-                    put("title", JSONObject().put("stringValue", current.title))
-                    put("episode", JSONObject().put("integerValue", current.episode.toString()))
-                    put("episodes_total", JSONObject().put("integerValue", current.episodesTotal.toString()))
-                    put("poster_url", JSONObject().put("stringValue", current.posterUrl))
-                    put("updated_at", JSONObject().put("integerValue", (if (current.updatedAt > 0L) current.updatedAt else now).toString()))
-                    put("shikimori_id", JSONObject().put("integerValue", current.shikimoriId.toString()))
-                    put("anime_id", JSONObject().put("integerValue", current.animeId.toString()))
-                    put("source", JSONObject().put("stringValue", current.source))
-                })))
-            } else {
-                put("current_watching", JSONObject().put("nullValue", JSONObject.NULL))
-            }
-            val arrVals = org.json.JSONArray()
-            for (w in watchingItems) {
-                arrVals.put(JSONObject().put("mapValue", JSONObject().put("fields", JSONObject().apply {
-                    put("title", JSONObject().put("stringValue", w.title))
-                    put("current_episode", JSONObject().put("integerValue", w.currentEpisode.toString()))
-                    put("episodes_total", JSONObject().put("integerValue", w.episodesTotal.toString()))
-                    put("poster_url", JSONObject().put("stringValue", w.posterUrl))
-                    put("shikimori_id", JSONObject().put("integerValue", w.shikimoriId.toString()))
-                    put("anime_id", JSONObject().put("integerValue", w.animeId.toString()))
-                    put("source", JSONObject().put("stringValue", w.source))
-                })))
-            }
-            put("watching_list", JSONObject().put("arrayValue", JSONObject().put("values", arrVals)))
+            put("watched_json", JSONObject().put("stringValue", watchedJson))
+            put("updated_at", JSONObject().put("integerValue", ts.toString()))
         }
+        buildPublicStatusFields(
+            session = session,
+            profile = profile,
+            entries = entries,
+            explicitCurrent = explicitCurrent,
+            now = now,
+            includeLastSeen = includeLastSeen,
+            mask = mask,
+            fields = fields
+        )
 
         val query = mask.joinToString("&") { "updateMask.fieldPaths=$it" }
         val payload = JSONObject().put("fields", fields).toString()
         val (s, resp) = when (val r = authed(session, "${docUrlFor(session.userId)}?$query", "PATCH", payload)) {
             is ApiResult.Ok -> r.value
-            is ApiResult.Err -> return r
+            is ApiResult.Err -> {
+                if (claimedLastSeenPrev != null) rollbackLastSeen(now, claimedLastSeenPrev)
+                return r
+            }
         }
-        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        if (resp.first >= 400) {
+            if (claimedLastSeenPrev != null) rollbackLastSeen(now, claimedLastSeenPrev)
+            return ApiResult.Err(translateFirebaseError(resp.second))
+        }
+        return ApiResult.Ok(s to ts)
+    }
+
+    fun pushPublicStatus(
+        session: AuthSession,
+        profile: UserProfile,
+        entries: List<WatchedEntry>,
+        explicitCurrent: CurrentWatchingInfo? = null
+    ): ApiResult<AuthSession> {
+        val now = nowUnix()
+        val claimedLastSeenPrev = tryClaimLastSeen(now)
+        val includeLastSeen = claimedLastSeenPrev != null
+        if (explicitCurrent == null && !includeLastSeen) {
+            return ApiResult.Ok(session)
+        }
+
+        val mask = ArrayList<String>()
+        val fields = JSONObject()
+        buildPublicStatusFields(
+            session = session,
+            profile = profile,
+            entries = entries,
+            explicitCurrent = explicitCurrent,
+            now = now,
+            includeLastSeen = includeLastSeen,
+            mask = mask,
+            fields = fields
+        )
+
+        val query = mask.joinToString("&") { "updateMask.fieldPaths=$it" }
+        val payload = JSONObject().put("fields", fields).toString()
+        val (s, resp) = when (val r = authed(session, "${docUrlFor(session.userId)}?$query", "PATCH", payload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> {
+                if (claimedLastSeenPrev != null) rollbackLastSeen(now, claimedLastSeenPrev)
+                return r
+            }
+        }
+        if (resp.first >= 400) {
+            if (claimedLastSeenPrev != null) rollbackLastSeen(now, claimedLastSeenPrev)
+            return ApiResult.Err(translateFirebaseError(resp.second))
+        }
         return ApiResult.Ok(s)
     }
 
     private fun parseFriendUserDoc(uid: String, fields: JSONObject?, status: String, createdAt: Long): FriendProfile {
         fun str(o: JSONObject?, k: String) = o?.optJSONObject(k)?.optString("stringValue", "") ?: ""
-        fun long(o: JSONObject?, k: String) = o?.optJSONObject(k)?.optString("integerValue", "0")?.toLongOrNull() ?: 0L
+        fun long(o: JSONObject?, k: String): Long {
+            val field = o?.optJSONObject(k) ?: return 0L
+            if (field.has("integerValue")) {
+                field.optString("integerValue", "").trim().toLongOrNull()?.let { return it }
+            }
+            if (field.has("doubleValue")) {
+                val d = field.optDouble("doubleValue", Double.NaN)
+                if (!d.isNaN() && !d.isInfinite() && d >= 0.0) return d.toLong()
+            }
+            if (field.has("stringValue")) {
+                field.optString("stringValue", "").trim().toLongOrNull()?.let { return it }
+            }
+            return 0L
+        }
         fun bool(o: JSONObject?, k: String) = o?.optJSONObject(k)?.optBoolean("booleanValue", false) ?: false
 
         val prof = parseProfile(fields)

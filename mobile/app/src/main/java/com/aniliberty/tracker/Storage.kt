@@ -31,6 +31,7 @@ data class ShikimoriOAuthTokens(
 object Storage {
     private const val WATCHED_CACHE_FILE = "watched_cache.json"
     private const val SYNC_PREFS = "aniliberty_sync"
+    private const val PLAYBACK_TIMECODE_PREFS = "aniliberty_playback_timecodes"
     private const val DEVICE_PREFS = "aniliberty_device"
     private const val SHIKIMORI_OAUTH_PREFS = "aniliberty_shikimori_oauth"
     private const val KEY_DEVICE_ID = "device_id"
@@ -203,12 +204,103 @@ object Storage {
         context.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE).edit().clear().apply()
     }
 
+    data class LocalPlaybackTimecode(
+        val episode: Int,
+        val sec: Int,
+        val durationSec: Int,
+        val updatedAt: Long
+    )
+
+    fun playbackTimecodeKey(
+        id: Long,
+        source: AnimeSource,
+        shikimoriId: Long?,
+        title: String
+    ): String {
+        val sh = shikimoriId?.takeIf { it > 0L }
+            ?: if (source == AnimeSource.Shikimori && id > 0L) id else null
+        return when {
+            sh != null -> "sh:$sh"
+            id > 0L -> "${source.jsonValue}:$id"
+            else -> "t:${normalizeTitleKey(title)}"
+        }
+    }
+
+    fun saveLocalPlaybackTimecode(
+        context: Context,
+        key: String,
+        episode: Int,
+        sec: Int,
+        durationSec: Int,
+        updatedAt: Long = nowUnix()
+    ) {
+        if (key.isBlank() || episode <= 0) return
+        try {
+            val safeSec = sec.coerceAtLeast(0)
+            val safeDur = durationSec.coerceAtLeast(0)
+            val safeTs = if (updatedAt > 0L) updatedAt else nowUnix()
+            context.getSharedPreferences(PLAYBACK_TIMECODE_PREFS, Context.MODE_PRIVATE).edit()
+                .putString(key, "$episode|$safeSec|$safeDur|$safeTs")
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun loadLocalPlaybackTimecode(context: Context, key: String): LocalPlaybackTimecode? {
+        if (key.isBlank()) return null
+        return try {
+            val raw = context.getSharedPreferences(PLAYBACK_TIMECODE_PREFS, Context.MODE_PRIVATE)
+                .getString(key, null) ?: return null
+            val parts = raw.split('|')
+            if (parts.size < 4) return null
+            val ep = parts[0].toIntOrNull()?.takeIf { it > 0 } ?: return null
+            val sec = parts[1].toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val dur = parts[2].toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val ts = parts[3].toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+            LocalPlaybackTimecode(ep, sec, dur, ts)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun applyLocalPlaybackTimecodes(context: Context, entries: MutableList<WatchedEntry>) {
+        if (entries.isEmpty()) return
+        for (i in entries.indices) {
+            val e = entries[i]
+            val key = playbackTimecodeKey(e.id, e.source, e.shikimoriId, e.title)
+            val local = loadLocalPlaybackTimecode(context, key) ?: continue
+            if (local.updatedAt > e.lastWatchedAt ||
+                (local.updatedAt == e.lastWatchedAt && local.episode == e.currentEpisode && local.sec > e.effectivePositionSec())
+            ) {
+                entries[i] = e.copy(
+                    currentEpisode = local.episode,
+                    timestampSec = local.sec,
+                    lastPositionSec = local.sec,
+                    durationSec = if (local.durationSec > 0) local.durationSec else e.durationSec,
+                    lastWatchedAt = maxOf(e.lastWatchedAt, local.updatedAt)
+                )
+            }
+        }
+    }
+
+    fun clearLocalPlaybackTimecodes(context: Context) {
+        try {
+            context.getSharedPreferences(PLAYBACK_TIMECODE_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .clear()
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
     fun loadWatched(context: Context): MutableList<WatchedEntry> {
         return try {
             val file = cacheFile(context)
             if (!file.exists()) return mutableListOf()
             val raw = file.readText(Charsets.UTF_8)
-            sanitizeAndDedupWatched(WatchedEntry.listFromJsonString(raw))
+            val list = sanitizeAndDedupWatched(WatchedEntry.listFromJsonString(raw))
+            applyLocalPlaybackTimecodes(context, list)
+            list
         } catch (_: Throwable) {
             clearWatchedCache(context)
             mutableListOf()
@@ -227,6 +319,7 @@ object Storage {
             cacheFile(context).delete()
         } catch (_: Exception) {
         }
+        clearLocalPlaybackTimecodes(context)
     }
 
     fun normalizeTitleKey(title: String): String {
@@ -242,7 +335,6 @@ object Storage {
         val nextType = target.releaseType ?: dup.releaseType
         val nextEpTotal = target.episodesTotal ?: dup.episodesTotal
         val nextAge = target.ageRating ?: dup.ageRating
-        val nextDesc = target.description?.takeIf { it.isNotBlank() } ?: dup.description?.takeIf { it.isNotBlank() }
         val nextPoster = target.posterUrl?.takeIf { it.isNotBlank() } ?: dup.posterUrl?.takeIf { it.isNotBlank() }
         val nextThumb = target.thumbUrl?.takeIf { it.isNotBlank() } ?: dup.thumbUrl?.takeIf { it.isNotBlank() }
         val nextGenres = if (target.genres.isNotEmpty()) target.genres else dup.genres
@@ -271,7 +363,7 @@ object Storage {
             releaseType = nextType,
             episodesTotal = nextEpTotal,
             ageRating = nextAge,
-            description = nextDesc,
+            description = null,
             posterUrl = nextPoster,
             thumbUrl = nextThumb,
             shikimoriId = nextShId,
@@ -306,7 +398,8 @@ object Storage {
             val entry = raw.copy(
                 title = cleanTitle,
                 status = normStatus,
-                shikimoriId = shId
+                shikimoriId = shId,
+                description = null
             )
             val titleKey = normalizeTitleKey(cleanTitle)
             val existingIdx = shId?.let { byShId[it] } ?: byTitle[titleKey]

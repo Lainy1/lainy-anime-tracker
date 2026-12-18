@@ -79,7 +79,7 @@ data class AnimeRelease(
         releaseType = releaseType,
         episodesTotal = episodesTotal,
         ageRating = ageRating,
-        description = description,
+        description = null,
         posterUrl = posterUrl,
         thumbUrl = thumbUrl,
         shikimoriId = effectiveShikimoriId(),
@@ -129,7 +129,7 @@ data class WatchedEntry(
         year = year,
         episodesTotal = episodesTotal ?: totalEpisodes.takeIf { it > 0 },
         ageRating = ageRating,
-        description = description,
+        description = null,
         posterUrl = normalizeCachedPosterUrl(posterUrl, source),
         thumbUrl = normalizeCachedPosterUrl(thumbUrl, source),
         shikimoriId = shikimoriId?.takeIf { it > 0L } ?: if (source == AnimeSource.Shikimori && id > 0L) id else null,
@@ -140,15 +140,16 @@ data class WatchedEntry(
         put("id", id)
         put("source", source.jsonValue)
         put("title", title)
-        put("english_title", englishTitle ?: JSONObject.NULL)
-        put("year", year ?: JSONObject.NULL)
-        put("release_type", releaseType ?: JSONObject.NULL)
-        put("episodes_total", episodesTotal ?: totalEpisodes.takeIf { it > 0 } ?: JSONObject.NULL)
-        put("age_rating", ageRating ?: JSONObject.NULL)
-        put("description", description ?: JSONObject.NULL)
-        put("poster_url", posterUrl ?: JSONObject.NULL)
-        put("thumb_url", thumbUrl ?: JSONObject.NULL)
-        put("shikimori_id", shikimoriId ?: JSONObject.NULL)
+        englishTitle?.takeIf { it.isNotBlank() }?.let { put("english_title", it) }
+        year?.let { put("year", it) }
+        releaseType?.takeIf { it.isNotBlank() }?.let { put("release_type", it) }
+        (episodesTotal ?: totalEpisodes.takeIf { it > 0 })?.let { put("episodes_total", it) }
+        ageRating?.takeIf { it.isNotBlank() }?.let { put("age_rating", it) }
+        // description намеренно исключено из watched_json для экономии квот и трафика Firestore;
+        // описание всегда подгружается из API (AniLiberty / Shikimori) при открытии карточки.
+        posterUrl?.takeIf { it.isNotBlank() }?.let { put("poster_url", it) }
+        thumbUrl?.takeIf { it.isNotBlank() }?.let { put("thumb_url", it) }
+        shikimoriId?.takeIf { it > 0L }?.let { put("shikimori_id", it) }
         if (genres.isNotEmpty()) {
             put("genres", JSONArray(genres))
         }
@@ -159,9 +160,15 @@ data class WatchedEntry(
         put("last_position_sec", effPos)
         put("duration_sec", durationSec.coerceAtLeast(0))
         put("last_watched_at", lastWatchedAt.coerceAtLeast(0L))
-        put("rating", if (rating in 1..10) rating else JSONObject.NULL)
-        put("note", note)
-        put("preferred_dub", preferredDub)
+        if (rating in 1..10) {
+            put("rating", rating)
+        }
+        if (note.isNotEmpty()) {
+            put("note", note)
+        }
+        if (preferredDub.isNotEmpty()) {
+            put("preferred_dub", preferredDub)
+        }
         put("total_episodes", effectiveTotalEpisodes())
         put("known_released_episodes", knownReleasedEpisodes)
         put("has_new_episode", hasNewEpisode)
@@ -200,7 +207,7 @@ data class WatchedEntry(
                 releaseType = obj.optStringOrNull("release_type"),
                 episodesTotal = epTotal ?: resolvedTotalEp.takeIf { it > 0 },
                 ageRating = obj.optStringOrNull("age_rating"),
-                description = obj.optStringOrNull("description"),
+                description = null,
                 posterUrl = obj.optStringOrNull("poster_url"),
                 thumbUrl = obj.optStringOrNull("thumb_url"),
                 shikimoriId = shId,

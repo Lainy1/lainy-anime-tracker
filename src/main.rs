@@ -36,6 +36,7 @@ const GITHUB_OWNER: &str = "Lainy1";
 const GITHUB_REPO: &str = "lainy-anime-tracker";
 const TELEGRAM_BOT_USERNAME: &str = "lainy_pay_bot";
 const PLAYER_VAST_TAG_URL: &str = "https://lainy1.github.io/lainy-anime-tracker/vast.xml";
+const CLOUD_PLAYBACK_SYNC_INTERVAL_SECS: u64 = 180;
 
 fn ease_out_cubic(t: f32) -> f32 {
     let x = 1.0 - t.clamp(0.0, 1.0);
@@ -312,11 +313,7 @@ fn format_timecode(total_sec: u32) -> String {
     let h = total_sec / 3600;
     let m = (total_sec % 3600) / 60;
     let s = total_sec % 60;
-    if h > 0 {
-        format!("{:02}:{:02}:{:02}", h, m, s)
-    } else {
-        format!("{:02}:{:02}", m, s)
-    }
+    format!("{:02}:{:02}:{:02}", h, m, s)
 }
 
 fn unified_action_button(
@@ -487,6 +484,7 @@ struct AniLibertyApp {
     // v1.7.0: 4-worker poster download queue, profile/subscription/admin, episode marking
     poster_queue_tx: Sender<PosterJob>,
     profile: firebase::ProfileData,
+    profile_loaded: bool,
     avatar_tex: Option<TextureHandle>,
     show_profile_window: bool,
     profile_nick_buf: String,
@@ -547,6 +545,11 @@ struct AniLibertyApp {
     last_player_ep: u32,
     last_player_pos_sec: u32,
     last_player_dur_sec: u32,
+    pending_cloud_flush_after_busy: bool,
+    last_cloud_progress_write: Option<Instant>,
+    pending_explicit_current_watching: Option<firebase::CurrentWatchingInfo>,
+    player_session_had_change: bool,
+    was_minimized: bool,
     shikimori_oauth: storage::ShikimoriOAuthTokens,
     shiki_client_id_buf: String,
     shiki_client_secret_buf: String,
@@ -696,6 +699,8 @@ impl AniLibertyApp {
         let app_logo = load_app_logo(&cc.egui_ctx);
         let sync_meta = storage::load_sync_meta();
         let local_server = LocalPlayerServer::start();
+        let profile_loaded =
+            (session.is_none() && !need_startup_2fa) || !firebase_cfg.is_configured();
 
         let mut app = Self {
             screen: Screen::Home,
@@ -799,6 +804,7 @@ impl AniLibertyApp {
             calendar_error: None,
             poster_queue_tx,
             profile,
+            profile_loaded,
             avatar_tex,
             show_profile_window: false,
             profile_nick_buf,
@@ -853,6 +859,11 @@ impl AniLibertyApp {
             last_player_ep: 0,
             last_player_pos_sec: 0,
             last_player_dur_sec: 0,
+            pending_cloud_flush_after_busy: false,
+            last_cloud_progress_write: None,
+            pending_explicit_current_watching: None,
+            player_session_had_change: false,
+            was_minimized: false,
             shikimori_oauth,
             shiki_client_id_buf,
             shiki_client_secret_buf,
@@ -1182,6 +1193,11 @@ impl AniLibertyApp {
                                 );
                             }
                             "episode_change" => {
+                                if let Some(voice_name) =
+                                    ev.voice.clone().filter(|v| !v.trim().is_empty())
+                                {
+                                    self.set_entry_preferred_dub(ctx, voice_name);
+                                }
                                 self.last_player_ep = ev.episode;
                                 self.last_player_pos_sec = 0;
                                 self.last_player_dur_sec = 0;
@@ -1191,7 +1207,7 @@ impl AniLibertyApp {
                                     0,
                                     0,
                                     false,
-                                    false,
+                                    true,
                                     false,
                                 );
                             }
@@ -1343,6 +1359,7 @@ impl AniLibertyApp {
         while let Ok(msg) = self.profile_rx.try_recv() {
             match msg {
                 ProfileMsg::Loaded(Ok((fresh_sess, prof))) => {
+                    let was_loaded = self.profile_loaded;
                     let was_premium = self.profile.is_premium_active();
                     let _ = firebase::save_session(&fresh_sess);
                     self.session = Some(fresh_sess);
@@ -1358,15 +1375,18 @@ impl AniLibertyApp {
                         self.tg_id_buf = prof.telegram_id.to_string();
                     }
                     self.profile = prof;
+                    self.profile_loaded = true;
                     firebase::save_profile_cache(&self.profile);
                     self.profile_busy = false;
                     if self.profile.is_premium_active() {
                         self.payment_poll_until = None;
                         self.payment_next_poll = None;
                     }
-                    if was_premium != self.profile.is_premium_active() {
+                    if !was_loaded || was_premium != self.profile.is_premium_active() {
                         self.player_sources_dirty = true;
-                        if self.profile.is_premium_active() {
+                        if was_premium != self.profile.is_premium_active()
+                            && self.profile.is_premium_active()
+                        {
                             self.toast = Some((
                                 format!("Подписка «{}» активирована! Реклама отключена.", self.profile.tier_label()),
                                 Instant::now() + Duration::from_secs(5),
@@ -1376,6 +1396,8 @@ impl AniLibertyApp {
                 }
                 ProfileMsg::Loaded(Err(err)) => {
                     self.profile_busy = false;
+                    self.profile_loaded = true;
+                    self.player_sources_dirty = true;
                     if self.show_profile_window {
                         self.profile_notice = Some((err, true));
                     }
@@ -1485,18 +1507,26 @@ impl AniLibertyApp {
                     self.show_profile_window = false;
                     self.show_friends_window = false;
                     firebase::clear_session();
+                    firebase::reset_last_seen_throttle();
                     firebase::clear_profile_cache();
                     storage::clear_watched_cache();
                     storage::clear_sync_meta();
                     storage::clear_shikimori_oauth();
                     self.shikimori_oauth = storage::load_shikimori_oauth();
                     self.session = None;
+                    self.is_dirty = false;
+                    self.dirty_push_deadline = None;
+                    self.pending_cloud_flush_after_busy = false;
+                    self.last_cloud_progress_write = None;
+                    self.pending_explicit_current_watching = None;
+                    self.player_session_had_change = false;
                     self.admin_2fa_token = None;
                     self.two_fa_checking_device = false;
                     self.pending_2fa_login = None;
                     self.pending_admin_grant = None;
                     self.show_2fa_modal = false;
                     self.profile = firebase::ProfileData::default();
+                    self.profile_loaded = true;
                     self.avatar_tex = None;
                     self.watched.clear();
                     self.friends_list.clear();
@@ -1831,7 +1861,6 @@ impl AniLibertyApp {
                     let _ = firebase::save_session(&session);
                     self.session = Some(session);
                     self.refresh_profile_async(ctx);
-                    self.push_profile_email_async(ctx);
 
                     match cloud_entries {
                         Some(items) if !items.is_empty() => {
@@ -1852,6 +1881,7 @@ impl AniLibertyApp {
                         }
                         _ => {
                             if !self.watched.is_empty() {
+                                self.is_dirty = true;
                                 self.push_cloud_async(ctx);
                             } else {
                                 let hhmm = local_hh_mm();
@@ -1870,7 +1900,6 @@ impl AniLibertyApp {
                     let _ = firebase::save_session(&session);
                     self.session = Some(session);
                     self.refresh_profile_async(ctx);
-                    self.push_profile_email_async(ctx);
                     self.watched = storage::sanitize_and_dedup_watched(cloud_entries);
                     let _ = storage::save_watched(&self.watched);
                     self.sync_note_buffer_from_watched();
@@ -1890,8 +1919,6 @@ impl AniLibertyApp {
                     self.cloud_busy = false;
                     let _ = firebase::save_session(&session);
                     self.session = Some(session);
-                    self.refresh_profile_async(ctx);
-                    self.push_profile_email_async(ctx);
                     let hhmm = local_hh_mm();
                     self.last_sync_hhmm = Some(hhmm.clone());
                     self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
@@ -1900,8 +1927,7 @@ impl AniLibertyApp {
                     self.cloud_busy = false;
                     let _ = firebase::save_session(&session);
                     self.session = Some(session);
-                    self.refresh_profile_async(ctx);
-                    self.push_profile_email_async(ctx);
+                    self.last_cloud_progress_write = Some(Instant::now());
                     if pushed_at >= self.local_updated_at {
                         self.is_dirty = false;
                         self.dirty_push_deadline = None;
@@ -1913,6 +1939,10 @@ impl AniLibertyApp {
                     let hhmm = local_hh_mm();
                     self.last_sync_hhmm = Some(hhmm.clone());
                     self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
+                    if self.pending_cloud_flush_after_busy && self.is_dirty {
+                        self.pending_cloud_flush_after_busy = false;
+                        self.flush_cloud_progress_if_dirty(ctx);
+                    }
                 }
                 FirebaseMsg::SyncError(err) => {
                     self.cloud_busy = false;
@@ -2380,6 +2410,8 @@ impl AniLibertyApp {
         self.last_player_ep = 0;
         self.last_player_pos_sec = 0;
         self.last_player_dur_sec = 0;
+        self.player_session_had_change = false;
+        self.last_cloud_progress_write = Some(Instant::now());
 
         if release.shikimori_id == Some(0) {
             release.shikimori_id = None;
@@ -2390,10 +2422,9 @@ impl AniLibertyApp {
                     release.shikimori_id = Some(sh_id);
                 }
             }
-            let now_ts = firebase::now_unix();
-            self.watched[idx].last_watched_at = now_ts;
             if self.watched[idx].has_new_episode {
                 self.watched[idx].has_new_episode = false;
+                let _ = storage::save_watched(&self.watched);
             }
             if self.watched[idx].current_episode > 0 {
                 let pos = self.watched[idx].effective_position_sec();
@@ -2404,39 +2435,15 @@ impl AniLibertyApp {
                 self.last_player_dur_sec = self.watched[idx].duration_sec;
             }
             self.current_note_buffer = self.watched[idx].note.clone();
-            self.mark_dirty_and_save(ctx);
         }
 
         self.detail_anim_at = Instant::now();
-        let opened_ep = self.pending_resume_episode.unwrap_or(1);
-        let opened_cw = firebase::CurrentWatchingInfo {
-            title: release.display_title().to_string(),
-            episode: opened_ep,
-            episodes_total: release.episodes_total.unwrap_or(0),
-            poster_url: release
-                .poster_full_url()
-                .or_else(|| release.poster_thumb_url())
-                .unwrap_or_default(),
-            updated_at: firebase::now_unix(),
-            shikimori_id: release.effective_shikimori_id().unwrap_or(0),
-            anime_id: release.id,
-            source: match release.source {
-                AnimeSource::Shikimori => "Shikimori".to_string(),
-                AnimeSource::AniLiberty => "AniLiberty".to_string(),
-            },
-        };
         self.screen = Screen::Detail(release);
-        self.sync_public_status_async(ctx, Some(opened_cw));
     }
 
     fn close_detail(&mut self, ctx: &egui::Context) {
         self.flush_current_note(ctx);
-        if let Some(wv) = &self.player_webview {
-            let _ = wv.evaluate_script(
-                "window.__lainyFlushProgress && window.__lainyFlushProgress();",
-            );
-        }
-        if self.last_player_ep > 0 {
+        if self.player_session_had_change && self.last_player_ep > 0 {
             self.record_player_progress(
                 ctx,
                 self.last_player_ep,
@@ -2447,9 +2454,18 @@ impl AniLibertyApp {
                 false,
             );
         }
+        if self.is_dirty && !self.cloud_busy {
+            let _ = storage::save_watched(&self.watched);
+            storage::save_sync_meta(&storage::SyncMeta {
+                local_updated_at: self.local_updated_at,
+                last_synced_at: 0,
+            });
+            self.flush_cloud_progress_if_dirty(ctx);
+        }
         self.last_player_ep = 0;
         self.last_player_pos_sec = 0;
         self.last_player_dur_sec = 0;
+        self.player_session_had_change = false;
         if self.is_player_fullscreen {
             self.set_player_fullscreen(ctx, false);
         }
@@ -2573,16 +2589,77 @@ impl AniLibertyApp {
         if episode == 0 {
             return;
         }
-        let idx = if let Some(i) = self.find_watched_index(&release) {
-            i
+        let (idx, is_new_entry) = if let Some(i) = self.find_watched_index(&release) {
+            (i, false)
         } else {
             self.watched
                 .push(WatchedEntry::from_release_with_status(&release, STATUS_WATCHING));
-            self.watched.len() - 1
+            (self.watched.len() - 1, true)
         };
 
         let ep_count_hint = self.al_episodes.len() as u32;
         let now_ts = firebase::now_unix();
+        let prev_status = normalize_status(&self.watched[idx].status);
+        let prev_ep = self.watched[idx].current_episode;
+        let prev_pos = self.watched[idx].effective_position_sec();
+        let prev_dur = self.watched[idx].duration_sec;
+        let had_new_ep = self.watched[idx].has_new_episode;
+
+        let saved_pos = if ended {
+            0
+        } else if time_sec > 0 || prev_ep != episode || !force_mark_watched {
+            time_sec
+        } else {
+            prev_pos
+        };
+        let effective_dur = if duration_sec > 0 {
+            duration_sec
+        } else {
+            prev_dur
+        };
+        let reached_watched_threshold = effective_dur >= 30
+            && saved_pos > 0
+            && (saved_pos as f64 / effective_dur as f64) >= 0.95;
+        let should_mark_watched = ended || force_mark_watched || reached_watched_threshold;
+        let will_mark_watched =
+            should_mark_watched && !self.watched[idx].watched_episodes.contains(&episode);
+
+        let total_preview = self.watched[idx].effective_total_episodes().max(ep_count_hint);
+        let completed_season_preview = (ended
+            || (will_mark_watched
+                && total_preview > 0
+                && (self.watched[idx].watched_episodes.len() as u32 + 1) >= total_preview))
+            && total_preview > 0
+            && episode >= total_preview;
+        let next_status_preview = if completed_season_preview {
+            STATUS_WATCHED.to_string()
+        } else if prev_status == STATUS_PLANNED {
+            STATUS_WATCHING.to_string()
+        } else {
+            prev_status.clone()
+        };
+
+        let progress_changed = is_new_entry
+            || prev_ep != episode
+            || prev_pos != saved_pos
+            || prev_dur != effective_dur
+            || prev_status != next_status_preview
+            || will_mark_watched
+            || had_new_ep
+            || ended;
+
+        if !progress_changed {
+            if immediate_push && self.is_dirty {
+                let _ = storage::save_watched(&self.watched);
+                storage::save_sync_meta(&storage::SyncMeta {
+                    local_updated_at: self.local_updated_at,
+                    last_synced_at: 0,
+                });
+                self.flush_cloud_progress_if_dirty(ctx);
+            }
+            return;
+        }
+
         let entry = &mut self.watched[idx];
         if entry.status == STATUS_PLANNED {
             entry.status = STATUS_WATCHING.to_string();
@@ -2591,33 +2668,15 @@ impl AniLibertyApp {
             entry.total_episodes = ep_count_hint;
             entry.episodes_total = Some(ep_count_hint);
         }
-        let prev_ep = entry.current_episode;
-        let prev_pos = entry.effective_position_sec();
         entry.current_episode = episode;
-        let saved_pos = if ended {
-            0
-        } else if time_sec > 0 || prev_ep != episode || !force_mark_watched {
-            time_sec
-        } else {
-            prev_pos
-        };
         entry.timestamp_sec = saved_pos;
         entry.last_position_sec = saved_pos;
         if duration_sec > 0 {
             entry.duration_sec = duration_sec;
         }
-        let effective_dur = if duration_sec > 0 {
-            duration_sec
-        } else {
-            entry.duration_sec
-        };
         entry.last_watched_at = now_ts;
         entry.has_new_episode = false;
 
-        let reached_watched_threshold = effective_dur >= 30
-            && saved_pos > 0
-            && (saved_pos as f64 / effective_dur as f64) >= 0.95;
-        let should_mark_watched = ended || force_mark_watched || reached_watched_threshold;
         let mut newly_marked_watched = false;
         if should_mark_watched && !entry.watched_episodes.contains(&episode) {
             entry.watched_episodes.push(episode);
@@ -2667,15 +2726,50 @@ impl AniLibertyApp {
                 AnimeSource::AniLiberty => "AniLiberty".to_string(),
             },
         };
-        let _ = entry;
-        self.record_watch_streak_today(ctx);
+        let tc_key = storage::playback_timecode_key(
+            self.watched[idx].id,
+            self.watched[idx].source,
+            self.watched[idx].shikimori_id,
+            &self.watched[idx].title,
+        );
+        let title_tc_key = format!("t:{}", storage::normalize_title_key(&self.watched[idx].title));
+        let saved_dur = self.watched[idx].duration_sec;
 
-        if immediate_push || ended || newly_marked_watched {
-            self.mark_dirty_and_save_immediate(ctx);
-        } else {
-            self.mark_dirty_and_save(ctx);
+        // Во время воспроизведения сохраняем текущий таймкод ТОЛЬКО в лёгкий локальный кэш
+        // (playback_timecodes.json) без записи в Firestore.
+        storage::save_local_playback_timecode(&tc_key, episode, saved_pos, saved_dur, now_ts);
+        if title_tc_key != tc_key {
+            storage::save_local_playback_timecode(&title_tc_key, episode, saved_pos, saved_dur, now_ts);
         }
-        self.sync_public_status_async(ctx, Some(cw_info));
+        self.local_updated_at = now_ts.max(self.local_updated_at + 1);
+        self.is_dirty = true;
+        self.player_session_had_change = true;
+        if !self.profile.hide_watching_status {
+            self.pending_explicit_current_watching = Some(cw_info);
+        }
+
+        if self.last_cloud_progress_write.is_none() {
+            self.last_cloud_progress_write = Some(Instant::now());
+        }
+        let elapsed_since_cloud = self
+            .last_cloud_progress_write
+            .map(|t| t.elapsed() >= Duration::from_secs(CLOUD_PLAYBACK_SYNC_INTERVAL_SECS))
+            .unwrap_or(false);
+        let should_flush_cloud =
+            immediate_push || ended || newly_marked_watched || force_mark_watched || elapsed_since_cloud;
+
+        self.record_watch_streak_today(ctx);
+        if should_flush_cloud {
+            match storage::save_watched(&self.watched) {
+                Ok(()) => self.status_error = None,
+                Err(err) => self.status_error = Some(err),
+            }
+            storage::save_sync_meta(&storage::SyncMeta {
+                local_updated_at: self.local_updated_at,
+                last_synced_at: 0,
+            });
+            self.flush_cloud_progress_if_dirty(ctx);
+        }
 
         if (ended || newly_marked_watched) && sh_id > 0 {
             self.sync_shikimori_rate_async(ctx, sh_id, sh_status, episode, sh_rating);
@@ -2731,8 +2825,10 @@ impl AniLibertyApp {
                 AnimeSource::AniLiberty => "AniLiberty".to_string(),
             },
         };
+        if !self.profile.hide_watching_status {
+            self.pending_explicit_current_watching = Some(cw_info);
+        }
         self.mark_dirty_and_save(ctx);
-        self.sync_public_status_async(ctx, Some(cw_info));
         if sh_id > 0 {
             self.sync_shikimori_rate_async(ctx, sh_id, sh_status, next_ep, sh_rating);
         }
@@ -2906,8 +3002,22 @@ impl AniLibertyApp {
         let Some(session) = self.session.clone() else {
             return;
         };
+        if matches!(self.screen, Screen::Detail(_))
+            && self.is_dirty
+            && self
+                .last_cloud_progress_write
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(CLOUD_PLAYBACK_SYNC_INTERVAL_SECS))
+        {
+            return;
+        }
         let cfg = self.firebase_cfg.clone();
         let local_entries = self.watched.clone();
+        let profile = self.profile.clone();
+        let explicit_current = if profile.hide_watching_status {
+            None
+        } else {
+            self.pending_explicit_current_watching.clone()
+        };
         let local_updated_at = self.local_updated_at;
         let is_dirty = self.is_dirty;
         let tx = self.firebase_tx.clone();
@@ -2934,7 +3044,14 @@ impl AniLibertyApp {
                         || (!local_entries.is_empty() && !has_cloud_items)
                     {
                         let push_ts = local_updated_at.max(firebase::now_unix());
-                        match firebase::push_cloud_watched(&cfg, &fresh_session, &local_entries, push_ts) {
+                        match firebase::push_cloud_watched_and_status(
+                            &cfg,
+                            &fresh_session,
+                            &profile,
+                            &local_entries,
+                            push_ts,
+                            explicit_current,
+                        ) {
                             Ok((s2, ts)) => {
                                 let _ = tx.send(FirebaseMsg::SyncPushSuccess {
                                     session: s2,
@@ -2963,26 +3080,54 @@ impl AniLibertyApp {
         });
     }
 
+    fn flush_cloud_progress_if_dirty(&mut self, ctx: &egui::Context) {
+        if !self.is_dirty || self.session.is_none() || !self.firebase_cfg.is_configured() {
+            return;
+        }
+        self.dirty_push_deadline = None;
+        if self.cloud_busy {
+            self.pending_cloud_flush_after_busy = true;
+            return;
+        }
+        self.push_cloud_async(ctx);
+    }
+
     fn push_cloud_async(&mut self, ctx: &egui::Context) {
+        if !self.is_dirty && self.pending_explicit_current_watching.is_none() {
+            return;
+        }
         let Some(session) = self.session.clone() else {
             return;
         };
         let cfg = self.firebase_cfg.clone();
         let entries = self.watched.clone();
         let profile = self.profile.clone();
+        let explicit_current = if profile.hide_watching_status {
+            None
+        } else {
+            self.pending_explicit_current_watching.take()
+        };
         let push_ts = self.local_updated_at.max(firebase::now_unix());
         let tx = self.firebase_tx.clone();
         let ctx_clone = ctx.clone();
+        self.pending_cloud_flush_after_busy = false;
+        self.dirty_push_deadline = None;
         self.cloud_busy = true;
+        self.last_cloud_progress_write = Some(Instant::now());
         self.cloud_status = Some("Сохранение в облако...".to_string());
 
         thread::spawn(move || {
-            match firebase::push_cloud_watched(&cfg, &session, &entries, push_ts) {
+            match firebase::push_cloud_watched_and_status(
+                &cfg,
+                &session,
+                &profile,
+                &entries,
+                push_ts,
+                explicit_current,
+            ) {
                 Ok((fresh_session, ts)) => {
-                    let final_sess = firebase::push_public_status(&cfg, &fresh_session, &profile, &entries, None)
-                        .unwrap_or(fresh_session);
                     let _ = tx.send(FirebaseMsg::SyncPushSuccess {
-                        session: final_sess,
+                        session: fresh_session,
                         pushed_at: ts,
                     });
                 }
@@ -3208,6 +3353,7 @@ impl AniLibertyApp {
         self.auth_notice = Some(("Вход выполнен успешно".to_string(), false));
         let _ = firebase::save_session(&session);
         self.session = Some(session);
+        self.profile_loaded = !self.firebase_cfg.is_configured();
 
         if from_startup {
             if self.firebase_cfg.is_configured() {
@@ -3397,9 +3543,13 @@ impl AniLibertyApp {
 
     fn logout(&mut self) {
         firebase::clear_session();
+        firebase::reset_last_seen_throttle();
         storage::clear_watched_cache();
         storage::clear_sync_meta();
         self.session = None;
+        self.profile = firebase::ProfileData::default();
+        self.profile_loaded = true;
+        self.player_sources_dirty = true;
         self.admin_2fa_token = None;
         self.two_fa_checking_device = false;
         self.pending_2fa_login = None;
@@ -3409,6 +3559,10 @@ impl AniLibertyApp {
         self.open_folders.clear();
         self.cloud_status = None;
         self.cloud_busy = false;
+        self.pending_cloud_flush_after_busy = false;
+        self.last_cloud_progress_write = None;
+        self.pending_explicit_current_watching = None;
+        self.player_session_had_change = false;
         self.is_dirty = false;
         self.dirty_push_deadline = None;
         self.local_updated_at = 0;
@@ -7632,8 +7786,10 @@ impl AniLibertyApp {
                             "Реклама включена перед началом серии".to_string()
                         } else if self.profile.permanent {
                             "Активна навсегда • без рекламы".to_string()
+                        } else if self.profile.expires_at_ms() == 0 {
+                            "Подписка активна • без рекламы".to_string()
                         } else {
-                            let date_str = format_unix_date(self.profile.expires_at);
+                            let date_str = format_unix_date(self.profile.expires_at_ms());
                             let days = self.profile.days_left().unwrap_or(0);
                             format!("До {date_str} • осталось {days} дн. • без рекламы")
                         };
@@ -8583,6 +8739,7 @@ impl AniLibertyApp {
             self.pending_admin_grant = None;
             self.show_2fa_modal = false;
             self.profile = firebase::ProfileData::default();
+            self.profile_loaded = true;
             self.avatar_tex = None;
             self.show_profile_window = false;
             self.payment_poll_until = None;
@@ -9830,7 +9987,8 @@ fn encode_avatar_256_jpeg(path: &std::path::Path) -> Result<(Vec<u8>, String), S
     Ok((buf, b64))
 }
 
-fn format_unix_date(unix_secs: u64) -> String {
+fn format_unix_date(unix_raw: u64) -> String {
+    let unix_secs = models::normalize_timestamp_secs(unix_raw);
     // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
     let z = (unix_secs / 86400) as i64 + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
@@ -10083,13 +10241,31 @@ impl eframe::App for AniLibertyApp {
             }
             self.current_note_dirty = false;
         }
+        if self.is_dirty {
+            let _ = storage::save_watched(&self.watched);
+            storage::save_sync_meta(&storage::SyncMeta {
+                local_updated_at: self.local_updated_at,
+                last_synced_at: 0,
+            });
+        }
         if self.is_dirty && self.firebase_cfg.is_configured() {
             if let Some(session) = &self.session {
                 let ts = self.local_updated_at.max(firebase::now_unix());
-                if let Ok((fresh_sess, pushed_ts)) =
-                    firebase::push_cloud_watched(&self.firebase_cfg, session, &self.watched, ts)
-                {
+                let explicit_current = if self.profile.hide_watching_status {
+                    None
+                } else {
+                    self.pending_explicit_current_watching.take()
+                };
+                if let Ok((fresh_sess, pushed_ts)) = firebase::push_cloud_watched_and_status(
+                    &self.firebase_cfg,
+                    session,
+                    &self.profile,
+                    &self.watched,
+                    ts,
+                    explicit_current,
+                ) {
                     let _ = firebase::save_session(&fresh_sess);
+                    self.is_dirty = false;
                     storage::save_sync_meta(&storage::SyncMeta {
                         local_updated_at: self.local_updated_at,
                         last_synced_at: pushed_ts,
@@ -10409,6 +10585,7 @@ impl AniLibertyApp {
             "alEpisodes": al_eps,
             "kodikTranslations": kodik_translations,
             "premium": self.profile.is_premium_active(),
+            "adsAllowed": self.profile_loaded && !self.profile.is_premium_active(),
             "vastUrl": PLAYER_VAST_TAG_URL,
             "watchedEpisodes": watched_eps,
         })
@@ -10422,6 +10599,25 @@ impl AniLibertyApp {
         target: Option<egui::Rect>,
     ) {
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if is_minimized && !self.was_minimized {
+            self.flush_current_note(ctx);
+            if self.player_session_had_change {
+                if let Some(wv) = &self.player_webview {
+                    let _ = wv.evaluate_script(
+                        "window.__lainyFlushProgress && window.__lainyFlushProgress();",
+                    );
+                }
+            }
+            if self.is_dirty {
+                let _ = storage::save_watched(&self.watched);
+                storage::save_sync_meta(&storage::SyncMeta {
+                    local_updated_at: self.local_updated_at,
+                    last_synced_at: 0,
+                });
+                self.flush_cloud_progress_if_dirty(ctx);
+            }
+        }
+        self.was_minimized = is_minimized;
         if is_minimized
             || self.show_auth_window
             || self.show_2fa_modal
@@ -10616,16 +10812,6 @@ fn apply_metadata_to_watched(w: &mut WatchedEntry, meta: &FetchedMetadata) -> bo
         w.thumb_url = meta.thumb_url.clone();
         changed = true;
     }
-    if w.description
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_none()
-        && meta.description.is_some()
-    {
-        w.description = meta.description.clone();
-        changed = true;
-    }
     if w.shikimori_id.filter(|&id| id > 0).is_none() {
         if let Some(sh_id) = meta.shikimori_id.filter(|&id| id > 0) {
             w.shikimori_id = Some(sh_id);
@@ -10713,10 +10899,6 @@ fn overwrite_watched_with_metadata(w: &mut WatchedEntry, meta: &FetchedMetadata)
     }
     if meta.thumb_url.is_some() && w.thumb_url != meta.thumb_url {
         w.thumb_url = meta.thumb_url.clone();
-        changed = true;
-    }
-    if meta.description.is_some() && w.description != meta.description {
-        w.description = meta.description.clone();
         changed = true;
     }
     if let Some(sh_id) = meta.shikimori_id.filter(|&id| id > 0) {
@@ -11114,6 +11296,17 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
         if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
         return parts[0] * 60 + parts[1];
       }}
+      if (s[0] === '{{') {{
+        try {{ return parseTimeSec(JSON.parse(s)); }} catch (_) {{ return NaN; }}
+      }}
+      return NaN;
+    }}
+    if (typeof raw === 'object') {{
+      const candidates = [raw.seconds, raw.time, raw.currentTime, raw.duration, raw.to, raw.end, raw.stop, raw.skip_to, raw.end_time, raw.value];
+      for (let i = 0; i < candidates.length; i++) {{
+        const parsed = parseTimeSec(candidates[i]);
+        if (Number.isFinite(parsed)) return parsed;
+      }}
     }}
     return NaN;
   }}
@@ -11124,7 +11317,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     const m = Math.floor((sec % 3600) / 60);
     const s = sec % 60;
     const pad = n => String(n).padStart(2, '0');
-    return h > 0 ? (pad(h) + ':' + pad(m) + ':' + pad(s)) : (pad(m) + ':' + pad(s));
+    return pad(h) + ':' + pad(m) + ':' + pad(s);
   }}
 
   let voices = [];
@@ -11142,7 +11335,11 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   let kodikActiveTranslationId = null;
   let kodikReportedMaxEp = 0;
   let pendingKodikSeekSec = 0;
+  let pendingKodikSeekAttempts = 0;
+  let lastKodikSeekSentMs = 0;
   let pendingKodikAutoPlay = false;
+  let kodikEndedForEp = -1;
+  let alEndedForEp = -1;
   let kodikLoadSeq = 0;
   let deferredPickTimer = null;
   let preferredWaitExpired = false;
@@ -11161,7 +11358,25 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   let currentSkipTargetSec = null;
   let currentSkipFallbackCmd = null;
   let watchedSentForEp = Object.create(null);
+  if (Array.isArray(state.watchedEpisodes)) {{
+    state.watchedEpisodes.forEach(ep => {{
+      const n = Number(ep);
+      if (Number.isFinite(n) && n > 0) watchedSentForEp[n] = true;
+    }});
+  }}
   const aniSkipCache = Object.create(null);
+
+  function getVideoDurationSec() {{
+    const d = Number(video.duration);
+    if (Number.isFinite(d) && d > 0) return d;
+    try {{
+      if (video.seekable && video.seekable.length > 0) {{
+        const sEnd = Number(video.seekable.end(video.seekable.length - 1));
+        if (Number.isFinite(sEnd) && sEnd > 0) return sEnd;
+      }}
+    }} catch (_) {{}}
+    return 0;
+  }}
 
   function fetchAniSkipTimes(malId, epNum) {{
     const mid = Number(malId);
@@ -11223,7 +11438,8 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   }}
 
   function getSkipIntervalsForEpisode(epNum) {{
-    const epObj = pickAlEpisodeObject(epNum);
+    const eps = Array.isArray(state.alEpisodes) ? state.alEpisodes : [];
+    const epObj = eps.find((e, idx) => (Number(e.ordinal) || (idx + 1)) === epNum) || null;
     const [alOpStart, alOpEnd] = extractEpSkipPair(epObj, 'op');
     const [alEdStart, alEdEnd] = extractEpSkipPair(epObj, 'ed');
     const mid = Number(state.shikimoriId);
@@ -11258,20 +11474,41 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (!Number.isFinite(sec)) return false;
     if (activeKind === 'al') {{
       try {{
-        video.currentTime = sec;
-        return true;
-      }} catch (_) {{
-        return false;
-      }}
+        if (video.readyState >= 1) {{
+          video.currentTime = sec;
+          return true;
+        }}
+      }} catch (_) {{}}
+      return false;
     }}
     if (activeKind === 'kodik') {{
-      kodikCurrentTimeSec = sec;
-      return sendKodikCommand('seek', {{ seconds: Math.floor(sec) }});
+      const ok = sendKodikCommand('seek', {{ seconds: Math.floor(sec) }});
+      if (ok) kodikCurrentTimeSec = sec;
+      return ok;
     }}
     return false;
   }}
 
-  function markEpisodeWatchedLocallyAndIpc(epNum, timeSec, durSec) {{
+  function tryPendingKodikSeek(force) {{
+    if (activeKind !== 'kodik' || pendingKodikSeekSec <= 2) return false;
+    if (kodikDurationSec > 0 && pendingKodikSeekSec >= kodikDurationSec - 2) {{
+      pendingKodikSeekSec = 0;
+      return false;
+    }}
+    const now = Date.now();
+    if (!force && (now - lastKodikSeekSentMs < 800 || pendingKodikSeekAttempts >= 5)) {{
+      if (pendingKodikSeekAttempts >= 5) pendingKodikSeekSec = 0;
+      return false;
+    }}
+    const ok = sendKodikCommand('seek', {{ seconds: Math.floor(pendingKodikSeekSec) }});
+    if (ok) {{
+      lastKodikSeekSentMs = now;
+      pendingKodikSeekAttempts += 1;
+    }}
+    return ok;
+  }}
+
+  function markEpisodeWatchedLocallyAndIpc(epNum, timeSec, durSec, fromEnded) {{
     const ep = Number(epNum);
     if (!Number.isFinite(ep) || ep <= 0) return;
     if (!Array.isArray(state.watchedEpisodes)) state.watchedEpisodes = [];
@@ -11281,6 +11518,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     }}
     if (watchedSentForEp[ep]) return;
     watchedSentForEp[ep] = true;
+    if (fromEnded) return;
     sendIpc({{
       type: 'episode_watched',
       episode: ep,
@@ -11295,7 +11533,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     const d = Number(durSec);
     if (!Number.isFinite(s) || !Number.isFinite(d) || d < 30 || s <= 0) return;
     if ((s / d) >= WATCHED_PROGRESS_THRESHOLD) {{
-      markEpisodeWatchedLocallyAndIpc(epNum, s, d);
+      markEpisodeWatchedLocallyAndIpc(epNum, s, d, false);
     }}
   }}
 
@@ -11306,20 +11544,22 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (skipIv.opStart != null && skipIv.opEnd != null && skipIv.opEnd > skipIv.opStart + 2) {{
       if (tSec >= skipIv.opStart && tSec < skipIv.opEnd - 0.5) {{
         if (autoSkipOp && autoSkippedOpEp !== currentEpisode) {{
-          autoSkippedOpEp = currentEpisode;
-          autoSkippedKodikOpEp = currentEpisode;
-          if (seekActivePlayer(skipIv.opEnd)) {{
-            showNotice('Опенинг пропущен');
+          if (sourceKind === 'al' && (video.readyState < 1 || video.seeking)) {{
+            return;
           }}
-          hideSkipSegmentBtn();
-          return;
-        }} else {{
-          currentSkipTargetSec = skipIv.opEnd;
-          currentSkipFallbackCmd = null;
-          skipSegmentBtn.textContent = 'Пропустить опенинг ⏭';
-          skipSegmentBtn.style.display = 'inline-block';
-          shownSkip = true;
+          if (seekActivePlayer(skipIv.opEnd)) {{
+            autoSkippedOpEp = currentEpisode;
+            autoSkippedKodikOpEp = currentEpisode;
+            showNotice('Опенинг пропущен (' + formatTimecode(skipIv.opEnd) + ')');
+            hideSkipSegmentBtn();
+            return;
+          }}
         }}
+        currentSkipTargetSec = skipIv.opEnd;
+        currentSkipFallbackCmd = null;
+        skipSegmentBtn.textContent = 'Пропустить опенинг ⏭';
+        skipSegmentBtn.style.display = 'inline-block';
+        shownSkip = true;
       }}
     }}
     if (!shownSkip && skipIv.edStart != null && skipIv.edEnd != null && skipIv.edEnd > skipIv.edStart + 2) {{
@@ -11369,13 +11609,13 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (isOpening && autoSkipOp && autoSkippedKodikOpEp !== currentEpisode) {{
       autoSkippedKodikOpEp = currentEpisode;
       autoSkippedOpEp = currentEpisode;
-      if (targetSec != null && Number.isFinite(targetSec)) {{
-        seekActivePlayer(targetSec);
+      if (targetSec != null && Number.isFinite(targetSec) && targetSec > kodikCurrentTimeSec + 1) {{
+        sendKodikCommand('seek', {{ seconds: Math.floor(targetSec) }});
+        showNotice('Опенинг пропущен (' + formatTimecode(targetSec) + ')');
       }} else {{
         sendKodikCommand('skip_button');
-        sendKodikCommand('skip');
+        showNotice('Опенинг пропущен');
       }}
-      showNotice('Опенинг пропущен');
       hideSkipSegmentBtn();
       return;
     }}
@@ -11527,7 +11767,6 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       hideSkipSegmentBtn();
     }} else if (currentSkipFallbackCmd && activeKind === 'kodik') {{
       sendKodikCommand(currentSkipFallbackCmd);
-      sendKodikCommand('skip');
       hideSkipSegmentBtn();
     }}
   }});
@@ -11663,7 +11902,8 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     const kMax = voices.reduce((m, item) => Math.max(m, Number(item.episodesCount) || 0), 0);
     let maxEp = 1;
     if (v && v.kind === 'al' && alLen > 0) {{
-      maxEp = Math.max(1, alLen);
+      const maxOrd = state.alEpisodes.reduce((m, ep, idx) => Math.max(m, Number(ep.ordinal) || (idx + 1)), 1);
+      maxEp = Math.max(1, alLen, maxOrd);
     }} else if (v && v.kind === 'kodik') {{
       if (v.isMovie) {{
         maxEp = 1;
@@ -11754,8 +11994,12 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   let adPending = null;
   let adFinishFn = null;
 
+  function isAdsBlocked() {{
+    return !!state.premium || state.adsAllowed !== true;
+  }}
+
   function runPreroll() {{
-    if (state.premium) return;
+    if (isAdsBlocked()) return;
     adActive = true;
     adOverlay.style.display = 'flex';
     let finished = false;
@@ -11790,7 +12034,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     adFrame.src = PREROLL_URL + '?ep=' + encodeURIComponent(String(currentEpisode)) + '&_=' + Date.now();
   }}
   function adGate(fn) {{
-    if (state.premium) return false;
+    if (isAdsBlocked()) return false;
     if (adActive) {{ adPending = fn; return true; }}
     if (adDoneEp === currentEpisode) return false;
     adDoneEp = currentEpisode;
@@ -11828,6 +12072,8 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     }}
     activeKodikSrc = '';
     pendingKodikSeekSec = 0;
+    pendingKodikSeekAttempts = 0;
+    lastKodikSeekSentMs = 0;
     pendingKodikAutoPlay = false;
   }}
 
@@ -11876,18 +12122,35 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       : pendingSeekSec;
     const seekSec = Number.isFinite(rawSeek) && rawSeek > 0 ? rawSeek : 0;
     pendingSeekSec = 0;
+    alEndedForEp = -1;
 
     destroyHls();
     let didSeek = false;
+    function cleanupSeekListeners() {{
+      video.removeEventListener('loadedmetadata', applySeek);
+      video.removeEventListener('loadeddata', applySeek);
+      video.removeEventListener('canplay', applySeek);
+    }}
     function applySeek() {{
-      if (!didSeek && seekSec > 2) {{
-        didSeek = true;
-        try {{
-          if (!Number.isFinite(video.duration) || video.duration <= 0 || seekSec < video.duration - 2) {{
-            video.currentTime = seekSec;
-          }}
-        }} catch (_) {{}}
+      if (didSeek || seekSec <= 2) {{
+        cleanupSeekListeners();
+        return;
       }}
+      if (video.readyState < 1) return;
+      try {{
+        const dur = getVideoDurationSec();
+        if (dur <= 0 || seekSec < dur - 2) {{
+          video.currentTime = seekSec;
+        }}
+        didSeek = true;
+        cleanupSeekListeners();
+      }} catch (_) {{}}
+    }}
+
+    if (seekSec > 2) {{
+      video.addEventListener('loadedmetadata', applySeek);
+      video.addEventListener('loadeddata', applySeek);
+      video.addEventListener('canplay', applySeek);
     }}
 
     if (window.Hls && Hls.isSupported()) {{
@@ -11900,10 +12163,8 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
           video.play().catch(() => {{}});
         }}
       }});
-      video.addEventListener('loadedmetadata', applySeek, {{ once: true }});
     }} else if (video.canPlayType('application/vnd.apple.mpegurl')) {{
       video.src = url;
-      video.addEventListener('loadedmetadata', applySeek, {{ once: true }});
       if (shouldAutoPlay !== false) {{
         video.play().catch(() => {{}});
       }}
@@ -11970,9 +12231,12 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       return;
     }}
     activeKodikSrc = embedUrl;
-    kodikCurrentTimeSec = seekSec;
+    kodikCurrentTimeSec = 0;
     kodikDurationSec = 0;
+    kodikEndedForEp = -1;
     pendingKodikSeekSec = seekSec > 2 ? seekSec : 0;
+    pendingKodikSeekAttempts = 0;
+    lastKodikSeekSentMs = 0;
     pendingKodikAutoPlay = !!options.autoPlay;
     const seq = ++kodikLoadSeq;
     kodikFrame.style.display = 'block';
@@ -11992,7 +12256,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
           const targetSeek = pendingKodikSeekSec;
           setTimeout(() => {{
             if (seq === kodikLoadSeq && activeKind === 'kodik' && pendingKodikSeekSec === targetSeek) {{
-              sendKodikCommand('seek', {{ seconds: Math.floor(targetSeek) }});
+              tryPendingKodikSeek(true);
             }}
           }}, 1200);
         }}
@@ -12104,12 +12368,18 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   window.__lainyUpdateSources = function(nextState) {{
     if (!nextState || nextState.token !== state.token) return;
     state = nextState;
-    if (state.premium && adActive && adFinishFn) adFinishFn();
+    if (Array.isArray(state.watchedEpisodes)) {{
+      state.watchedEpisodes.forEach(ep => {{
+        const n = Number(ep);
+        if (Number.isFinite(n) && n > 0) watchedSentForEp[n] = true;
+      }});
+    }}
+    if (isAdsBlocked() && adActive && adFinishFn) adFinishFn();
     voices = buildVoices(state);
     renderEpisodeSelect();
     const prefNow = !userSelectedVoice ? findVoiceByPreferredDub(state.preferredDub) : null;
     const activeStillExists = !!(activeVoiceId && voices.some(v => v.id === activeVoiceId));
-    if (!activeStillExists || (prefNow && activeVoiceId !== prefNow.id)) {{
+    if (!activeStillExists || (!hasPlaybackActivity && prefNow && activeVoiceId !== prefNow.id)) {{
       evaluateSelection();
     }} else {{
       renderVoiceSelect();
@@ -12137,8 +12407,13 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     if (clamped === currentEpisode) return;
     currentEpisode = clamped;
     pendingSeekSec = 0;
+    pendingKodikSeekSec = 0;
+    pendingKodikSeekAttempts = 0;
+    lastKodikSeekSentMs = 0;
     kodikCurrentTimeSec = 0;
     kodikDurationSec = 0;
+    kodikEndedForEp = -1;
+    alEndedForEp = -1;
     autoSkippedOpEp = -1;
     autoSkippedKodikOpEp = -1;
     nextEpCancelledForEp = -1;
@@ -12199,13 +12474,16 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     }}
   }});
 
+  let hasPlaybackActivity = false;
+
   window.__lainyFlushProgress = function() {{
+    if (!hasPlaybackActivity) return;
     if (activeKind === 'al') {{
       const t = Math.max(0, Math.floor(Number(video.currentTime) || 0));
-      const d = Math.max(0, Math.floor(Number(video.duration) || 0));
+      const d = Math.max(0, Math.floor(getVideoDurationSec()));
       checkWatchedThreshold(currentEpisode, t, d);
       sendIpc({{ type: 'progress', episode: currentEpisode, time: t, duration: d, immediate: true }});
-    }} else if (activeKind === 'kodik') {{
+    }} else if (activeKind === 'kodik' && (kodikCurrentTimeSec > 0 || kodikDurationSec > 0)) {{
       const t = Math.max(0, Math.floor(Number(kodikCurrentTimeSec) || 0));
       const d = Math.max(0, Math.floor(Number(kodikDurationSec) || 0));
       checkWatchedThreshold(currentEpisode, t, d);
@@ -12215,12 +12493,20 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   window.addEventListener('pagehide', () => window.__lainyFlushProgress());
   window.addEventListener('beforeunload', () => window.__lainyFlushProgress());
 
+  video.addEventListener('durationchange', () => {{
+    if (activeKind !== 'al') return;
+    const t = Number(video.currentTime) || 0;
+    const dur = getVideoDurationSec();
+    if (dur > 0) checkWatchedThreshold(currentEpisode, t, dur);
+  }});
+
   video.addEventListener('timeupdate', () => {{
     if (activeKind !== 'al') return;
     const now = Date.now();
     const t = Number(video.currentTime) || 0;
-    const dur = Number(video.duration) || 0;
-    if (now - lastProgressMs >= 10000) {{
+    const dur = getVideoDurationSec();
+    if (t > 0) hasPlaybackActivity = true;
+    if (now - lastProgressMs >= 3000) {{
       lastProgressMs = now;
       sendIpc({{
         type: 'progress',
@@ -12253,7 +12539,9 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   video.addEventListener('pause', () => {{
     if (activeKind === 'al' && !video.ended) {{
       const t = Math.max(0, Math.floor(video.currentTime || 0));
-      const d = Math.max(0, Math.floor(video.duration || 0));
+      const d = Math.max(0, Math.floor(getVideoDurationSec()));
+      if (!hasPlaybackActivity && t <= 0) return;
+      if (t > 0) hasPlaybackActivity = true;
       checkWatchedThreshold(currentEpisode, t, d);
       sendIpc({{
         type: 'progress',
@@ -12268,8 +12556,11 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   video.addEventListener('ended', () => {{
     hideSkipSegmentBtn();
     if (activeKind === 'al') {{
-      const d = Math.max(0, Math.floor(video.duration || video.currentTime || 0));
-      markEpisodeWatchedLocallyAndIpc(currentEpisode, d, d);
+      if (alEndedForEp === currentEpisode) return;
+      alEndedForEp = currentEpisode;
+      hasPlaybackActivity = true;
+      const d = Math.max(0, Math.floor(getVideoDurationSec() || video.currentTime || 0));
+      markEpisodeWatchedLocallyAndIpc(currentEpisode, d, d, true);
       sendIpc({{ type: 'ended', episode: currentEpisode, time: d, duration: d, immediate: true }});
       const nextNum = getNextEpisodeNumber();
       if (autoNextEp && nextNum !== null && nextEpCancelledForEp !== currentEpisode) {{
@@ -12393,15 +12684,16 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
 
     if (key === 'kodik_player_play') {{
       pendingKodikAutoPlay = false;
-      if (pendingKodikSeekSec > 2 && kodikCurrentTimeSec < 2) {{
-        const target = pendingKodikSeekSec;
-        pendingKodikSeekSec = 0;
-        sendKodikCommand('seek', {{ seconds: Math.floor(target) }});
+      if (pendingKodikSeekSec > 2 && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {{
+        tryPendingKodikSeek(true);
       }}
     }} else if (key === 'kodik_player_duration_update') {{
       const dur = parseTimeSec(msg.value && typeof msg.value === 'object' ? (msg.value.duration ?? msg.value.seconds) : msg.value);
       if (Number.isFinite(dur) && dur > 0) {{
         kodikDurationSec = dur;
+        if (pendingKodikSeekSec > 2 && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {{
+          tryPendingKodikSeek(false);
+        }}
         checkWatchedThreshold(currentEpisode, kodikCurrentTimeSec, kodikDurationSec);
       }}
     }} else if (key === 'kodik_player_current_episode') {{
@@ -12424,11 +12716,15 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
           currentEpisode = epNum;
           kodikCurrentTimeSec = 0;
           kodikDurationSec = 0;
+          kodikEndedForEp = -1;
+          pendingKodikSeekSec = 0;
+          pendingKodikSeekAttempts = 0;
           autoSkippedOpEp = -1;
           autoSkippedKodikOpEp = -1;
           nextEpCancelledForEp = -1;
           hideSkipSegmentBtn();
           cancelAutoNextCountdown(false);
+          hasPlaybackActivity = true;
           fetchAniSkipTimes(state.shikimoriId, currentEpisode);
           renderEpisodeSelect();
           sendIpc({{ type: 'progress', episode: currentEpisode, time: 0, duration: 0, immediate: true }});
@@ -12445,19 +12741,20 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       }}
       if (!Number.isFinite(sec)) return;
       if (pendingKodikSeekSec > 2) {{
-        if (sec < 2) {{
-          const target = pendingKodikSeekSec;
+        if (sec >= pendingKodikSeekSec - 5) {{
           pendingKodikSeekSec = 0;
-          sendKodikCommand('seek', {{ seconds: Math.floor(target) }});
-          return;
+        }} else if (sec < 10) {{
+          const sent = tryPendingKodikSeek(false);
+          if (sent && sec < 2) return;
         }} else {{
           pendingKodikSeekSec = 0;
         }}
       }}
       kodikCurrentTimeSec = sec;
+      if (sec > 0) hasPlaybackActivity = true;
       const durFloor = Math.max(0, Math.floor(kodikDurationSec || 0));
       const now = Date.now();
-      if (now - lastKodikReportMs >= 10000) {{
+      if (now - lastKodikReportMs >= 3000) {{
         lastKodikReportMs = now;
         sendIpc({{ type: 'progress', episode: currentEpisode, time: Math.floor(sec), duration: durFloor, immediate: false }});
       }}
@@ -12476,19 +12773,29 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       const sec = parseTimeSec(msg.value && typeof msg.value === 'object' ? (msg.value.time ?? msg.value.seconds) : msg.value);
       if (Number.isFinite(sec)) {{
         kodikCurrentTimeSec = sec;
+        if (pendingKodikSeekSec > 2 && sec >= pendingKodikSeekSec - 5) {{
+          pendingKodikSeekSec = 0;
+        }}
+        if (sec > 0) hasPlaybackActivity = true;
         checkWatchedThreshold(currentEpisode, sec, kodikDurationSec);
-        sendIpc({{ type: 'progress', episode: currentEpisode, time: Math.floor(sec), duration: Math.max(0, Math.floor(kodikDurationSec || 0)), immediate: true }});
+        sendIpc({{ type: 'progress', episode: currentEpisode, time: Math.floor(sec), duration: Math.max(0, Math.floor(kodikDurationSec || 0)), immediate: false }});
       }}
     }} else if (key === 'kodik_player_pause') {{
       const sec = parseTimeSec(msg.value && typeof msg.value === 'object' ? (msg.value.time ?? msg.value.seconds) : msg.value);
       if (Number.isFinite(sec)) kodikCurrentTimeSec = sec;
-      sendIpc({{ type: 'progress', episode: currentEpisode, time: Math.max(0, Math.floor(kodikCurrentTimeSec || 0)), duration: Math.max(0, Math.floor(kodikDurationSec || 0)), immediate: true }});
+      const tFloor = Math.max(0, Math.floor(kodikCurrentTimeSec || 0));
+      if (!hasPlaybackActivity && tFloor <= 0) return;
+      if (tFloor > 0) hasPlaybackActivity = true;
+      sendIpc({{ type: 'progress', episode: currentEpisode, time: tFloor, duration: Math.max(0, Math.floor(kodikDurationSec || 0)), immediate: true }});
     }} else if (key === 'kodik_player_skip_button') {{
       handleKodikSkipButton(msg.value);
     }} else if (key === 'kodik_player_video_ended') {{
       hideSkipSegmentBtn();
+      if (kodikEndedForEp === currentEpisode) return;
+      kodikEndedForEp = currentEpisode;
+      hasPlaybackActivity = true;
       const dFloor = Math.max(0, Math.floor(kodikDurationSec || kodikCurrentTimeSec || 0));
-      markEpisodeWatchedLocallyAndIpc(currentEpisode, dFloor, dFloor);
+      markEpisodeWatchedLocallyAndIpc(currentEpisode, dFloor, dFloor, true);
       sendIpc({{ type: 'ended', episode: currentEpisode, time: dFloor, duration: dFloor, immediate: true }});
       const nextNum = getNextEpisodeNumber();
       if (autoNextEp && nextNum !== null && nextEpCancelledForEp !== currentEpisode) {{
@@ -12504,13 +12811,23 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       const sec = parseTimeSec(valObj.time ?? valObj.currentTime ?? valObj.seconds ?? msg.value);
       const dur = parseTimeSec(valObj.duration);
       if (Number.isFinite(sec)) {{
+        if (sec > 0) hasPlaybackActivity = true;
         const now = Date.now();
-        if (now - lastProgressMs >= 10000) {{
+        if (now - lastProgressMs >= 3000) {{
           lastProgressMs = now;
           sendIpc({{ type: 'progress', episode: currentEpisode, time: Math.floor(sec), duration: Number.isFinite(dur) ? Math.floor(dur) : 0, immediate: false }});
         }}
         if (Number.isFinite(dur) && dur > 0) checkWatchedThreshold(currentEpisode, sec, dur);
         evaluateSkipForTime(sec, 'al');
+        if (autoNextEp && Number.isFinite(dur) && dur > 15 && hasNextEpisode() && nextEpCancelledForEp !== currentEpisode) {{
+          const rem = dur - sec;
+          if (rem > 0.1 && rem <= 5.2) {{
+            nextEpOverlay.style.display = 'flex';
+            nextEpLabel.textContent = 'Следующая серия через ' + Math.max(1, Math.ceil(rem)) + '...';
+          }} else if (!nextEpTimer) {{
+            nextEpOverlay.style.display = 'none';
+          }}
+        }}
       }}
     }} else if (key === 'anilibria_player_duration_update' || key === 'durationchange') {{
       const dur = parseTimeSec(msg.value && typeof msg.value === 'object' ? msg.value.duration : (msg.duration ?? msg.value));
@@ -12519,12 +12836,20 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       }}
     }} else if (key === 'anilibria_player_video_ended' || key === 'anilibria_ended' || key === 'ended') {{
       hideSkipSegmentBtn();
-      const d = Math.max(0, Math.floor(parseTimeSec(msg.duration ?? (msg.value && msg.value.duration)) || video.duration || 0));
-      markEpisodeWatchedLocallyAndIpc(currentEpisode, d, d);
+      if (alEndedForEp === currentEpisode) return;
+      alEndedForEp = currentEpisode;
+      hasPlaybackActivity = true;
+      const d = Math.max(0, Math.floor(parseTimeSec(msg.duration ?? (msg.value && msg.value.duration)) || getVideoDurationSec() || 0));
+      markEpisodeWatchedLocallyAndIpc(currentEpisode, d, d, true);
       sendIpc({{ type: 'ended', episode: currentEpisode, time: d, duration: d, immediate: true }});
       const nextNum = getNextEpisodeNumber();
       if (autoNextEp && nextNum !== null && nextEpCancelledForEp !== currentEpisode) {{
-        startAutoNextCountdown(3);
+        if (nextEpOverlay.style.display === 'flex' && !nextEpTimer) {{
+          nextEpOverlay.style.display = 'none';
+          switchEpisode(nextNum, {{ autoPlay: true }});
+        }} else {{
+          startAutoNextCountdown(3);
+        }}
       }}
     }}
   }});
