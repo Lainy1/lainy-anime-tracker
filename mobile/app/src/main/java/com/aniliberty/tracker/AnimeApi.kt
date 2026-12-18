@@ -1050,16 +1050,53 @@ object AnimeApi {
         return decodeHtmlEntities(noTags).replace(Regex("\\s+"), " ").trim()
     }
 
-    fun parseKodikTranslationsHtml(html: String, hostOrigin: String): Pair<List<KodikTranslation>, Int> {
+    private data class ParsedKodikHtml(
+        val translations: List<KodikTranslation>,
+        val maxEpisodes: Int,
+        val season: Int,
+        val episodeUrls: Map<Int, String>
+    )
+
+    private fun extractSeasonFromUrl(url: String?): Int? {
+        if (url.isNullOrBlank()) return null
+        val m = Regex("""(?:[?&])season=(\d{1,3})""", RegexOption.IGNORE_CASE).find(url)
+        return m?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
+    }
+
+    private fun parseKodikHtmlDetails(html: String, hostOrigin: String, pageUrl: String? = null): ParsedKodikHtml {
         val origin = normalizeKodikUrl(hostOrigin).trimEnd('/')
         var maxEpisodes = 0
+        var activeSeason = extractSeasonFromUrl(pageUrl) ?: 1
+        val episodeUrls = LinkedHashMap<Int, String>()
+        val selectedRegex = Regex("""\bselected\b""", RegexOption.IGNORE_CASE)
+
+        extractSelectBlock(html, "serial-seasons-box")?.let { seasonsBlock ->
+            val optRegex = Regex("<option\\b[^>]*>", RegexOption.IGNORE_CASE)
+            var firstSeason: Int? = null
+            var selectedSeason: Int? = null
+            for (m in optRegex.findAll(seasonsBlock)) {
+                val sNum = extractHtmlAttr(m.value, "value")?.trim()?.toIntOrNull()?.takeIf { it > 0 } ?: continue
+                if (firstSeason == null) firstSeason = sNum
+                if (selectedRegex.containsMatchIn(m.value)) {
+                    selectedSeason = sNum
+                }
+            }
+            (selectedSeason ?: firstSeason)?.let { activeSeason = it }
+        }
 
         extractSelectBlock(html, "serial-series-box")?.let { seriesBlock ->
             val optRegex = Regex("<option\\b[^>]*>", RegexOption.IGNORE_CASE)
             for (m in optRegex.findAll(seriesBlock)) {
                 val epNum = extractHtmlAttr(m.value, "value")?.trim()?.toIntOrNull()
-                if (epNum != null && epNum > maxEpisodes) {
-                    maxEpisodes = epNum
+                if (epNum != null && epNum > 0) {
+                    if (epNum > maxEpisodes) {
+                        maxEpisodes = epNum
+                    }
+                    val epId = extractHtmlAttr(m.value, "data-id")?.trim()?.takeIf { it.isNotEmpty() }
+                    val epHash = extractHtmlAttr(m.value, "data-hash")?.trim()?.takeIf { it.isNotEmpty() }
+                    if (epId != null && epHash != null) {
+                        episodeUrls[epNum] = "$origin/seria/$epId/$epHash/720p"
+                    }
                 }
             }
         }
@@ -1073,6 +1110,8 @@ object AnimeApi {
 
         val translations = ArrayList<KodikTranslation>()
         val seenKeys = HashSet<String>()
+        var matchedSelectedEpisodeMap = false
+        val pageBaseUrl = pageUrl?.substringBefore('?')?.trimEnd('/')?.lowercase().orEmpty()
 
         for ((block, defaultIsMovie) in blocks) {
             val optRegex = Regex("(<option\\b[^>]*>)(.*?)(?:</option>|(?=<option\\b|</select>))", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
@@ -1102,6 +1141,14 @@ object AnimeApi {
                 val dedupKey = "$mid:$mhash:$embedUrl"
                 if (!seenKeys.add(dedupKey)) continue
                 val isMovie = defaultIsMovie || mediaType == "video"
+                val isSelectedOpt = selectedRegex.containsMatchIn(tag) ||
+                    (pageBaseUrl.isNotEmpty() && embedUrl.lowercase() == pageBaseUrl)
+                val attachedEpUrls = if (!isMovie && isSelectedOpt && episodeUrls.isNotEmpty()) {
+                    matchedSelectedEpisodeMap = true
+                    episodeUrls.toMap()
+                } else {
+                    emptyMap()
+                }
                 translations.add(
                     KodikTranslation(
                         title = title,
@@ -1110,12 +1157,27 @@ object AnimeApi {
                         episodesCount = if (isMovie) 1 else (optEps ?: maxEpisodes),
                         isSubtitles = isSub,
                         isMovie = isMovie,
-                        isFallbackFindPlayer = false
+                        isFallbackFindPlayer = false,
+                        season = activeSeason,
+                        episodeUrls = attachedEpUrls
                     )
                 )
             }
         }
-        return translations to maxEpisodes
+        if (!matchedSelectedEpisodeMap && episodeUrls.isNotEmpty() && translations.size == 1 && !translations[0].isMovie) {
+            translations[0] = translations[0].copy(episodeUrls = episodeUrls.toMap())
+        }
+        return ParsedKodikHtml(
+            translations = translations,
+            maxEpisodes = maxEpisodes,
+            season = activeSeason,
+            episodeUrls = episodeUrls
+        )
+    }
+
+    fun parseKodikTranslationsHtml(html: String, hostOrigin: String): Pair<List<KodikTranslation>, Int> {
+        val parsed = parseKodikHtmlDetails(html, hostOrigin, null)
+        return parsed.translations to parsed.maxEpisodes
     }
 
     private fun extractOptionEpisodesCount(text: String): Int? {
@@ -1656,20 +1718,26 @@ object AnimeApi {
         }
         val widgetUrl = kodikWidgetUrl(numericId)
         val directUrl = resolveDirectKodikEmbedUrl(numericId)
+        var parsedSeason = extractSeasonFromUrl(directUrl) ?: 1
+        var parsedMaxEps = 0
+        var parsedEpisodeUrls: Map<Int, String> = emptyMap()
         if (!directUrl.isNullOrBlank()) {
             val html = fetchKodikEmbedHtml(directUrl)
             if (!html.isNullOrBlank() && !isKodikBlockedHtml(html)) {
                 val hostOrigin = extractUrlOrigin(directUrl)
-                val (translations, maxEps) = parseKodikTranslationsHtml(html, hostOrigin)
-                if (translations.isNotEmpty()) {
+                val parsed = parseKodikHtmlDetails(html, hostOrigin, directUrl)
+                parsedSeason = parsed.season
+                parsedMaxEps = parsed.maxEpisodes
+                parsedEpisodeUrls = parsed.episodeUrls
+                if (parsed.translations.isNotEmpty()) {
                     Log.i(
                         "LainyPlayer",
-                        "fetchKodikCatalog shiki=$numericId direct=true translations=${translations.size} maxEps=$maxEps embedUrl=$directUrl"
+                        "fetchKodikCatalog shiki=$numericId direct=true translations=${parsed.translations.size} maxEps=${parsed.maxEpisodes} season=${parsed.season} epUrls=${parsed.episodeUrls.size} embedUrl=$directUrl"
                     )
                     return ApiResult.Ok(
                         KodikCatalog(
                             browserUrl = directUrl,
-                            translations = translations
+                            translations = parsed.translations
                         )
                     )
                 }
@@ -1677,9 +1745,10 @@ object AnimeApi {
         }
         val embedUrl = directUrl ?: widgetUrl
         val isMovie = embedUrl.contains("/video/", ignoreCase = true)
+        val isDirectFallback = !directUrl.isNullOrBlank()
         Log.i(
             "LainyPlayer",
-            "fetchKodikCatalog shiki=$numericId direct=${directUrl != null} translations=0 embedUrl=$embedUrl"
+            "fetchKodikCatalog shiki=$numericId direct=$isDirectFallback translations=0 maxEps=$parsedMaxEps season=$parsedSeason epUrls=${parsedEpisodeUrls.size} embedUrl=$embedUrl"
         )
         return ApiResult.Ok(
             KodikCatalog(
@@ -1689,8 +1758,11 @@ object AnimeApi {
                         title = "Kodik (Все озвучки)",
                         embedUrl = embedUrl,
                         translationId = null,
+                        episodesCount = if (isMovie) 1 else parsedMaxEps,
                         isMovie = isMovie,
-                        isFallbackFindPlayer = true
+                        isFallbackFindPlayer = !isDirectFallback,
+                        season = parsedSeason,
+                        episodeUrls = if (isMovie) emptyMap() else parsedEpisodeUrls
                     )
                 )
             )
