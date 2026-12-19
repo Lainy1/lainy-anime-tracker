@@ -26,8 +26,9 @@ use api::{FetchedMetadata, KodikCatalog, ReleaseUpdate};
 use firebase::AuthSession;
 use firebase_config::FirebaseConfig;
 use models::{
-    normalize_status, status_label, AnimeEpisode, AnimeRelease, AnimeSource, CalendarAnimeItem,
-    RelatedAnime, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
+    normalize_status, normalize_timestamp_secs, status_label, AnimeEpisode, AnimeRelease,
+    AnimeSource, CalendarAnimeItem, RelatedAnime, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED,
+    STATUS_WATCHED, STATUS_WATCHING,
 };
 
 const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -355,6 +356,8 @@ struct PlayerIpcEvent {
     #[serde(default)]
     immediate: bool,
     #[serde(default)]
+    playing: bool,
+    #[serde(default)]
     voice: Option<String>,
     #[serde(default)]
     save_dub: bool,
@@ -362,6 +365,8 @@ struct PlayerIpcEvent {
     browser_url: Option<String>,
     #[serde(default)]
     source: Option<String>,
+    #[serde(default)]
+    translation_id: Option<String>,
     #[serde(default)]
     message: Option<String>,
 }
@@ -394,6 +399,9 @@ enum FirebaseMsg {
     SyncPushSuccess {
         session: AuthSession,
         pushed_at: u64,
+        sent_local_updated_at: u64,
+        merged_entries: Vec<WatchedEntry>,
+        merged_local_changed: bool,
     },
     SyncError(String),
 }
@@ -590,6 +598,9 @@ struct AniLibertyApp {
     al_episodes_error: Option<String>,
     pending_resume_episode: Option<u32>,
     pending_resume_sec: u32,
+    restored_player_source: String,
+    restored_preferred_dub: String,
+    restored_translation_id: String,
 
     // Detail note input state
     current_note_buffer: String,
@@ -691,7 +702,9 @@ struct AniLibertyApp {
     last_player_dur_sec: u32,
     pending_cloud_flush_after_busy: bool,
     last_cloud_progress_write: Option<Instant>,
-    pending_explicit_current_watching: Option<firebase::CurrentWatchingInfo>,
+    pending_current_watching_update: firebase::CurrentWatchingUpdate,
+    current_watching_is_set: bool,
+    last_pushed_current_watching_key: Option<(u64, String, u32)>,
     player_session_had_change: bool,
     was_minimized: bool,
     shikimori_oauth: storage::ShikimoriOAuthTokens,
@@ -920,6 +933,9 @@ impl AniLibertyApp {
             al_episodes_error: None,
             pending_resume_episode: None,
             pending_resume_sec: 0,
+            restored_player_source: storage::PLAYER_SOURCE_ANILIBRIA.to_string(),
+            restored_preferred_dub: String::new(),
+            restored_translation_id: String::new(),
             current_note_buffer: String::new(),
             current_note_dirty: false,
             note_save_deadline: None,
@@ -1005,7 +1021,9 @@ impl AniLibertyApp {
             last_player_dur_sec: 0,
             pending_cloud_flush_after_busy: false,
             last_cloud_progress_write: None,
-            pending_explicit_current_watching: None,
+            pending_current_watching_update: firebase::CurrentWatchingUpdate::Keep,
+            current_watching_is_set: false,
+            last_pushed_current_watching_key: None,
             player_session_had_change: false,
             was_minimized: false,
             shikimori_oauth,
@@ -1126,6 +1144,23 @@ impl AniLibertyApp {
                         }
                         if new_sh_id.is_none() {
                             new_sh_id = r.effective_shikimori_id();
+                        }
+                        if let Some(resolved_sh) = new_sh_id {
+                            let keys_after_meta = storage::player_source_keys(
+                                r.id,
+                                r.source,
+                                Some(resolved_sh),
+                                r.display_title(),
+                            );
+                            if let Some(saved_src) = storage::load_best_local_player_source(&keys_after_meta) {
+                                storage::save_local_player_source(
+                                    &keys_after_meta,
+                                    &saved_src.source,
+                                    &saved_src.preferred_dub,
+                                    &saved_src.translation_id,
+                                    saved_src.updated_at,
+                                );
+                            }
                         }
                         self.player_sources_dirty = true;
                     }
@@ -1288,6 +1323,15 @@ impl AniLibertyApp {
                                 self.active_browser_url = Some(url.to_string());
                             }
                             match ev.kind.as_str() {
+                                "playback_state" => {
+                                    if ev.playing {
+                                        self.mark_current_watching_active(
+                                            ctx,
+                                            ev.episode,
+                                            ev.source.as_deref().unwrap_or("player"),
+                                        );
+                                    }
+                                }
                                 "progress" => {
                                     let pct = if ev.duration > 0 {
                                         (ev.time as f64 / ev.duration as f64) * 100.0
@@ -1305,8 +1349,14 @@ impl AniLibertyApp {
                                         format_timecode(ev.time),
                                         ev.immediate
                                     ));
-                                    self.last_player_ep = ev.episode;
-                                    self.last_player_pos_sec = ev.time;
+                                    if ev.episode > 0 {
+                                        if ev.episode != self.last_player_ep {
+                                            self.last_player_ep = ev.episode;
+                                            self.last_player_pos_sec = ev.time;
+                                        } else if ev.time > 0 {
+                                            self.last_player_pos_sec = ev.time;
+                                        }
+                                    }
                                     if ev.duration > 0 {
                                         self.last_player_dur_sec = ev.duration;
                                     }
@@ -1317,6 +1367,7 @@ impl AniLibertyApp {
                                         ev.duration,
                                         false,
                                         ev.immediate,
+                                        false,
                                         false,
                                     );
                                 }
@@ -1351,6 +1402,7 @@ impl AniLibertyApp {
                                             false,
                                             true,
                                             true,
+                                            false,
                                         );
                                     }
                                 }
@@ -1382,6 +1434,7 @@ impl AniLibertyApp {
                                         true,
                                         true,
                                         true,
+                                        false,
                                     );
                                 }
                                 "op_skip" => {
@@ -1429,17 +1482,28 @@ impl AniLibertyApp {
                                 }
                                 "episode_change" => {
                                     debug_log(&format!(
-                                        "[LainyPlayer] event=episode_change anime_id={} episode={} voice={:?}",
-                                        active_anime_id, ev.episode, ev.voice
+                                        "[LainyPlayer] event=episode_change anime_id={} episode={} source={:?} voice={:?} translation_id={:?}",
+                                        active_anime_id, ev.episode, ev.source, ev.voice, ev.translation_id
                                     ));
-                                    if let Some(voice_name) =
-                                        ev.voice.clone().filter(|v| !v.trim().is_empty())
-                                    {
-                                        self.set_entry_preferred_dub(ctx, voice_name);
+                                    let has_voice = ev
+                                        .voice
+                                        .as_deref()
+                                        .map(|v| !v.trim().is_empty())
+                                        .unwrap_or(false);
+                                    if ev.source.is_some() || has_voice {
+                                        self.save_entry_player_source(
+                                            ctx,
+                                            ev.source.as_deref(),
+                                            ev.voice.as_deref(),
+                                            ev.translation_id.as_deref(),
+                                            has_voice,
+                                        );
                                     }
-                                    self.last_player_ep = ev.episode;
-                                    self.last_player_pos_sec = 0;
-                                    self.last_player_dur_sec = 0;
+                                    if ev.episode != self.last_player_ep {
+                                        self.last_player_ep = ev.episode;
+                                        self.last_player_pos_sec = 0;
+                                        self.last_player_dur_sec = 0;
+                                    }
                                     self.record_player_progress(
                                         ctx,
                                         ev.episode,
@@ -1448,29 +1512,35 @@ impl AniLibertyApp {
                                         false,
                                         true,
                                         false,
+                                        false,
                                     );
                                 }
                                 "voice_change" => {
                                     debug_log(&format!(
-                                        "[LainyPlayer] event=voice_change anime_id={} episode={} sec={} duration={} voice={:?} save_dub={}",
+                                        "[LainyPlayer] event=voice_change anime_id={} episode={} sec={} duration={} source={:?} voice={:?} translation_id={:?} save_dub={}",
                                         active_anime_id,
                                         ev.episode,
                                         ev.time,
                                         ev.duration,
+                                        ev.source,
                                         ev.voice,
+                                        ev.translation_id,
                                         ev.save_dub
                                     ));
-                                    if ev.save_dub {
-                                        if let Some(voice_name) = ev.voice.clone().filter(|v| !v.trim().is_empty()) {
-                                            self.set_entry_preferred_dub(ctx, voice_name);
-                                        }
-                                    }
+                                    self.save_entry_player_source(
+                                        ctx,
+                                        ev.source.as_deref(),
+                                        ev.voice.as_deref(),
+                                        ev.translation_id.as_deref(),
+                                        ev.save_dub,
+                                    );
                                     if ev.episode > 0 && ev.time > 0 {
                                         self.record_player_progress(
                                             ctx,
                                             ev.episode,
                                             ev.time,
                                             ev.duration,
+                                            false,
                                             false,
                                             false,
                                             false,
@@ -1645,7 +1715,7 @@ impl AniLibertyApp {
                         self.payment_next_poll = None;
                     }
                     if !was_loaded {
-                        self.sync_public_status_async(ctx, None);
+                        self.sync_public_status_async(ctx, firebase::CurrentWatchingUpdate::Keep);
                     }
                     if !was_loaded || was_premium != eff_prem {
                         self.player_sources_dirty = true;
@@ -1784,7 +1854,9 @@ impl AniLibertyApp {
                     self.dirty_push_deadline = None;
                     self.pending_cloud_flush_after_busy = false;
                     self.last_cloud_progress_write = None;
-                    self.pending_explicit_current_watching = None;
+                    self.pending_current_watching_update = firebase::CurrentWatchingUpdate::Keep;
+                    self.current_watching_is_set = false;
+                    self.last_pushed_current_watching_key = None;
                     self.player_session_had_change = false;
                     self.admin_2fa_token = None;
                     self.two_fa_checking_device = false;
@@ -2128,43 +2200,42 @@ impl AniLibertyApp {
                     self.session = Some(session);
                     self.refresh_profile_async(ctx);
 
-                    match cloud_entries {
-                        Some(items) if !items.is_empty() => {
-                            let count = items.len();
-                            self.watched = storage::sanitize_and_dedup_watched(items);
-                            let _ = storage::save_watched(&self.watched);
-                            self.sync_note_buffer_from_watched();
-                            self.local_updated_at = cloud_updated_at;
-                            self.is_dirty = false;
-                            self.dirty_push_deadline = None;
-                            storage::save_sync_meta(&storage::SyncMeta {
-                                local_updated_at: self.local_updated_at,
-                                last_synced_at: firebase::now_unix(),
-                            });
-                            let hhmm = local_hh_mm();
-                            self.last_sync_hhmm = Some(hhmm.clone());
-                            self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
-                            debug_log(&format!(
-                                "[LainySync] pull_success items={} cloud_updated_at={}",
-                                count, cloud_updated_at
-                            ));
-                            self.start_ongoing_check(ctx);
-                        }
-                        _ => {
-                            if !self.watched.is_empty() {
-                                debug_log(&format!(
-                                    "[LainySync] pull_empty -> pushing local items={}",
-                                    self.watched.len()
-                                ));
-                                self.is_dirty = true;
-                                self.push_cloud_async(ctx);
-                            } else {
-                                let hhmm = local_hh_mm();
-                                self.last_sync_hhmm = Some(hhmm.clone());
-                                self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
-                                debug_log("[LainySync] pull_empty local_empty");
-                            }
-                        }
+                    let cloud_items = cloud_entries.unwrap_or_default();
+                    let merge = storage::merge_watched_for_sync(
+                        "pull",
+                        &self.watched,
+                        self.local_updated_at,
+                        self.is_dirty,
+                        &cloud_items,
+                        cloud_updated_at,
+                    );
+                    for line in &merge.logs {
+                        debug_log(line);
+                    }
+                    if merge.local_changed || self.watched.len() != merge.entries.len() {
+                        self.watched = merge.entries;
+                        let _ = storage::save_watched(&self.watched);
+                        storage::sync_local_playback_timecodes_from_entries(&self.watched);
+                        self.sync_note_buffer_from_watched();
+                    }
+                    self.local_updated_at = merge.merged_updated_at;
+                    storage::save_sync_meta(&storage::SyncMeta {
+                        local_updated_at: self.local_updated_at,
+                        last_synced_at: firebase::now_unix(),
+                    });
+                    if merge.cloud_needs_push {
+                        self.is_dirty = true;
+                        self.dirty_push_deadline = None;
+                        self.push_cloud_async(ctx);
+                    } else {
+                        self.is_dirty = false;
+                        self.dirty_push_deadline = None;
+                        let hhmm = local_hh_mm();
+                        self.last_sync_hhmm = Some(hhmm.clone());
+                        self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
+                    }
+                    if !self.watched.is_empty() {
+                        self.start_ongoing_check(ctx);
                     }
                 }
                 FirebaseMsg::AutoSyncPulled {
@@ -2176,13 +2247,28 @@ impl AniLibertyApp {
                     let _ = firebase::save_session(&session);
                     self.session = Some(session);
                     self.refresh_profile_async(ctx);
-                    let count = cloud_entries.len();
-                    self.watched = storage::sanitize_and_dedup_watched(cloud_entries);
-                    let _ = storage::save_watched(&self.watched);
-                    self.sync_note_buffer_from_watched();
-                    self.local_updated_at = cloud_updated_at;
-                    self.is_dirty = false;
-                    self.dirty_push_deadline = None;
+                    let merge = storage::merge_watched_for_sync(
+                        "auto_sync_apply",
+                        &self.watched,
+                        self.local_updated_at,
+                        self.is_dirty,
+                        &cloud_entries,
+                        cloud_updated_at,
+                    );
+                    for line in &merge.logs {
+                        debug_log(line);
+                    }
+                    if merge.local_changed || self.watched.len() != merge.entries.len() {
+                        self.watched = merge.entries;
+                        let _ = storage::save_watched(&self.watched);
+                        storage::sync_local_playback_timecodes_from_entries(&self.watched);
+                        self.sync_note_buffer_from_watched();
+                    }
+                    self.local_updated_at = merge.merged_updated_at;
+                    if !merge.cloud_needs_push {
+                        self.is_dirty = false;
+                        self.dirty_push_deadline = None;
+                    }
                     storage::save_sync_meta(&storage::SyncMeta {
                         local_updated_at: self.local_updated_at,
                         last_synced_at: firebase::now_unix(),
@@ -2190,11 +2276,12 @@ impl AniLibertyApp {
                     let hhmm = local_hh_mm();
                     self.last_sync_hhmm = Some(hhmm.clone());
                     self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
-                    debug_log(&format!(
-                        "[LainySync] auto_sync_pulled items={} cloud_updated_at={}",
-                        count, cloud_updated_at
-                    ));
-                    self.start_ongoing_check(ctx);
+                    if merge.cloud_needs_push {
+                        self.is_dirty = true;
+                        self.push_cloud_async(ctx);
+                    } else if !self.watched.is_empty() {
+                        self.start_ongoing_check(ctx);
+                    }
                 }
                 FirebaseMsg::AutoSyncUpToDate(session) => {
                     self.cloud_busy = false;
@@ -2208,14 +2295,45 @@ impl AniLibertyApp {
                         self.local_updated_at
                     ));
                 }
-                FirebaseMsg::SyncPushSuccess { session, pushed_at } => {
+                FirebaseMsg::SyncPushSuccess {
+                    session,
+                    pushed_at,
+                    sent_local_updated_at,
+                    merged_entries,
+                    merged_local_changed,
+                } => {
                     self.cloud_busy = false;
                     let _ = firebase::save_session(&session);
                     self.session = Some(session);
                     self.last_cloud_progress_write = Some(Instant::now());
-                    if pushed_at >= self.local_updated_at {
+                    if self.local_updated_at <= sent_local_updated_at {
+                        if merged_local_changed {
+                            self.watched = merged_entries;
+                            let _ = storage::save_watched(&self.watched);
+                            storage::sync_local_playback_timecodes_from_entries(&self.watched);
+                            self.sync_note_buffer_from_watched();
+                        }
+                        self.local_updated_at = self.local_updated_at.max(pushed_at);
                         self.is_dirty = false;
                         self.dirty_push_deadline = None;
+                    } else if merged_local_changed {
+                        let rec = storage::merge_watched_for_sync(
+                            "push_reconcile",
+                            &self.watched,
+                            self.local_updated_at,
+                            true,
+                            &merged_entries,
+                            pushed_at,
+                        );
+                        for line in &rec.logs {
+                            debug_log(line);
+                        }
+                        if rec.local_changed {
+                            self.watched = rec.entries;
+                            let _ = storage::save_watched(&self.watched);
+                            storage::sync_local_playback_timecodes_from_entries(&self.watched);
+                            self.sync_note_buffer_from_watched();
+                        }
                     }
                     storage::save_sync_meta(&storage::SyncMeta {
                         local_updated_at: self.local_updated_at,
@@ -2645,6 +2763,102 @@ impl AniLibertyApp {
         }
     }
 
+    fn collect_player_source_keys(&self, release: &AnimeRelease) -> Vec<String> {
+        let mut keys = storage::player_source_keys(
+            release.id,
+            release.source,
+            release.effective_shikimori_id(),
+            release.display_title(),
+        );
+        if let Some(idx) = self.find_watched_index(release) {
+            let w = &self.watched[idx];
+            for k in storage::player_source_keys(w.id, w.source, w.shikimori_id, &w.title) {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+        keys
+    }
+
+    fn save_entry_player_source(
+        &mut self,
+        ctx: &egui::Context,
+        player_source: Option<&str>,
+        dub: Option<&str>,
+        translation_id: Option<&str>,
+        save_dub: bool,
+    ) {
+        let release = match &self.screen {
+            Screen::Detail(r) => r.clone(),
+            Screen::Home => return,
+        };
+        let raw_dub = dub.map(str::trim).unwrap_or("");
+        let norm_src = player_source
+            .and_then(storage::normalize_player_source)
+            .or_else(|| {
+                if storage::is_anilibria_dub_label(raw_dub) {
+                    Some(storage::PLAYER_SOURCE_ANILIBRIA)
+                } else if !raw_dub.is_empty() {
+                    Some(storage::PLAYER_SOURCE_KODIK)
+                } else {
+                    None
+                }
+            });
+        let Some(norm_src) = norm_src else {
+            return;
+        };
+        let clean_dub = if norm_src == storage::PLAYER_SOURCE_KODIK {
+            if storage::is_generic_kodik_dub_label(raw_dub) {
+                String::new()
+            } else {
+                raw_dub.to_string()
+            }
+        } else if !raw_dub.is_empty() {
+            raw_dub.to_string()
+        } else {
+            "AniLiberty (1080p HLS)".to_string()
+        };
+        let clean_tr_id = if norm_src == storage::PLAYER_SOURCE_KODIK {
+            translation_id.map(str::trim).unwrap_or("").to_string()
+        } else {
+            String::new()
+        };
+
+        self.restored_player_source = norm_src.to_string();
+        self.restored_preferred_dub = clean_dub.clone();
+        self.restored_translation_id = clean_tr_id.clone();
+
+        let keys = self.collect_player_source_keys(&release);
+        storage::save_local_player_source(
+            &keys,
+            norm_src,
+            &clean_dub,
+            &clean_tr_id,
+            firebase::now_unix(),
+        );
+
+        if save_dub && !clean_dub.is_empty() {
+            self.set_entry_preferred_dub(ctx, clean_dub.clone());
+        } else if norm_src == storage::PLAYER_SOURCE_KODIK {
+            if let Some(idx) = self.find_watched_index(&release) {
+                if storage::is_anilibria_dub_label(&self.watched[idx].preferred_dub) {
+                    self.watched[idx].preferred_dub.clear();
+                    self.mark_dirty_and_save(ctx);
+                }
+            }
+        }
+
+        debug_log(&format!(
+            "[LainyPlayer] save_player_source source={} preferred_dub={} translation_id={} anime_id={} shikimori_id={:?}",
+            norm_src,
+            clean_dub,
+            clean_tr_id,
+            release.id,
+            release.effective_shikimori_id()
+        ));
+    }
+
     fn toggle_always_on_top(&mut self, ctx: &egui::Context) {
         self.is_always_on_top = !self.is_always_on_top;
         let level = if self.is_always_on_top {
@@ -2691,6 +2905,9 @@ impl AniLibertyApp {
         self.last_webview_bounds = None;
         self.pending_resume_episode = None;
         self.pending_resume_sec = 0;
+        self.restored_player_source = storage::PLAYER_SOURCE_ANILIBRIA.to_string();
+        self.restored_preferred_dub.clear();
+        self.restored_translation_id.clear();
         self.current_note_dirty = false;
         self.note_save_deadline = None;
         self.current_note_buffer = String::new();
@@ -2729,10 +2946,22 @@ impl AniLibertyApp {
             let local_tc = storage::load_local_playback_timecode(&tc_key)
                 .or_else(|| (title_key != tc_key).then(|| storage::load_local_playback_timecode(&title_key)).flatten());
             if let Some(local) = local_tc {
+                let entry_ts = self.watched[idx].effective_updated_at();
+                let local_ts = normalize_timestamp_secs(local.updated_at);
+                let zero_blocked = pos > 0 && local.sec == 0;
                 if local.episode > 0
+                    && !zero_blocked
                     && (resume_ep == 0
-                        || local.updated_at > self.watched[idx].last_watched_at
-                        || (local.episode == resume_ep && local.sec > pos))
+                        || local_ts > entry_ts
+                        || (local_ts == entry_ts && local.episode == resume_ep && local.sec > pos)
+                        || (pos == 0
+                            && local.sec > 0
+                            && !storage::is_legitimate_zero_override(
+                                resume_ep,
+                                &self.watched[idx].status,
+                                &self.watched[idx].watched_episodes,
+                                local.episode,
+                            )))
                 {
                     resume_ep = local.episode;
                     pos = local.sec;
@@ -2770,10 +2999,57 @@ impl AniLibertyApp {
             }
         }
 
-        let pref_dub = self
+        let watched_pref_dub = self
             .find_watched_index(&release)
-            .map(|i| self.watched[i].preferred_dub.as_str())
-            .unwrap_or("");
+            .map(|i| self.watched[i].preferred_dub.trim().to_string())
+            .unwrap_or_default();
+        let src_keys = self.collect_player_source_keys(&release);
+        let local_src = storage::load_best_local_player_source(&src_keys);
+        if let Some(saved) = local_src {
+            self.restored_player_source = saved.source.clone();
+            if saved.source == storage::PLAYER_SOURCE_KODIK {
+                self.restored_translation_id = saved.translation_id;
+                self.restored_preferred_dub =
+                    if !saved.preferred_dub.is_empty() && !storage::is_generic_kodik_dub_label(&saved.preferred_dub) {
+                        saved.preferred_dub
+                    } else if !watched_pref_dub.is_empty()
+                        && !storage::is_generic_kodik_dub_label(&watched_pref_dub)
+                        && !storage::is_anilibria_dub_label(&watched_pref_dub)
+                    {
+                        watched_pref_dub.clone()
+                    } else {
+                        String::new()
+                    };
+            } else {
+                self.restored_translation_id.clear();
+                self.restored_preferred_dub = saved.preferred_dub;
+            }
+        } else if !watched_pref_dub.is_empty() && !storage::is_generic_kodik_dub_label(&watched_pref_dub) {
+            if storage::is_anilibria_dub_label(&watched_pref_dub) {
+                self.restored_player_source = storage::PLAYER_SOURCE_ANILIBRIA.to_string();
+                self.restored_preferred_dub = watched_pref_dub.clone();
+                self.restored_translation_id.clear();
+            } else {
+                self.restored_player_source = storage::PLAYER_SOURCE_KODIK.to_string();
+                self.restored_preferred_dub = watched_pref_dub.clone();
+                self.restored_translation_id.clear();
+            }
+        } else {
+            self.restored_player_source = storage::PLAYER_SOURCE_ANILIBRIA.to_string();
+            self.restored_preferred_dub.clear();
+            self.restored_translation_id.clear();
+        }
+
+        debug_log(&format!(
+            "[LainyPlayer] restored_source={} preferred_dub={} translation_id={} anime_id={} shikimori_id={:?} resume_ep={:?} resume_sec={}",
+            self.restored_player_source,
+            self.restored_preferred_dub,
+            self.restored_translation_id,
+            release.id,
+            release.effective_shikimori_id(),
+            self.pending_resume_episode,
+            self.pending_resume_sec
+        ));
         debug_log(&format!(
             "[LainyPlayer] open_detail anime_id={} shikimori_id={:?} title='{}' resume_ep={:?} resume_sec={} timecode={} preferred_dub='{}'",
             release.id,
@@ -2782,14 +3058,116 @@ impl AniLibertyApp {
             self.pending_resume_episode,
             self.pending_resume_sec,
             format_timecode(self.pending_resume_sec),
-            pref_dub
+            self.restored_preferred_dub
         ));
 
+        self.last_pushed_current_watching_key = None;
         self.detail_anim_at = Instant::now();
         self.screen = Screen::Detail(release);
     }
 
+    fn build_current_watching_for_detail(
+        &self,
+        release: &AnimeRelease,
+        episode: u32,
+    ) -> firebase::CurrentWatchingInfo {
+        let now_ts = firebase::now_unix();
+        let ep_count_hint = self.al_episodes.len() as u32;
+        if let Some(idx) = self.find_watched_index(release) {
+            let entry = &self.watched[idx];
+            let total = entry.effective_total_episodes().max(ep_count_hint);
+            let sh_id = entry
+                .shikimori_id
+                .or_else(|| release.effective_shikimori_id())
+                .unwrap_or(0);
+            firebase::CurrentWatchingInfo {
+                title: entry.title.clone(),
+                episode: episode.max(entry.current_episode).max(1),
+                episodes_total: total,
+                poster_url: entry
+                    .poster_url
+                    .clone()
+                    .or_else(|| entry.thumb_url.clone())
+                    .or_else(|| release.poster_full_url())
+                    .or_else(|| release.poster_thumb_url())
+                    .unwrap_or_default(),
+                updated_at: now_ts,
+                shikimori_id: sh_id,
+                anime_id: entry.id,
+                source: match entry.source {
+                    AnimeSource::Shikimori => "Shikimori".to_string(),
+                    AnimeSource::AniLiberty => "AniLiberty".to_string(),
+                },
+            }
+        } else {
+            let total = release.episodes_total.unwrap_or(0).max(ep_count_hint);
+            firebase::CurrentWatchingInfo {
+                title: release.display_title().to_string(),
+                episode: episode.max(1),
+                episodes_total: total,
+                poster_url: release
+                    .poster_full_url()
+                    .or_else(|| release.poster_thumb_url())
+                    .unwrap_or_default(),
+                updated_at: now_ts,
+                shikimori_id: release.effective_shikimori_id().unwrap_or(0),
+                anime_id: release.id,
+                source: match release.source {
+                    AnimeSource::Shikimori => "Shikimori".to_string(),
+                    AnimeSource::AniLiberty => "AniLiberty".to_string(),
+                },
+            }
+        }
+    }
+
+    fn mark_current_watching_active(&mut self, ctx: &egui::Context, episode: u32, reason: &str) {
+        let release = match &self.screen {
+            Screen::Detail(r) => r.clone(),
+            Screen::Home => return,
+        };
+        if self.profile.hide_watching_status {
+            return;
+        }
+        let ep = episode
+            .max(self.last_player_ep)
+            .max(self.pending_resume_episode.unwrap_or(0))
+            .max(1);
+        let key = (
+            release.effective_shikimori_id().unwrap_or(release.id),
+            storage::normalize_title_key(release.display_title()),
+            ep,
+        );
+        if self.current_watching_is_set && self.last_pushed_current_watching_key.as_ref() == Some(&key)
+        {
+            return;
+        }
+        let cw = self.build_current_watching_for_detail(&release, ep);
+        self.current_watching_is_set = true;
+        self.last_pushed_current_watching_key = Some(key);
+        self.pending_current_watching_update = firebase::CurrentWatchingUpdate::Keep;
+        debug_log(&format!(
+            "[LainySync] current_watching set reason={reason} title=\"{}\" ep={}",
+            cw.title, cw.episode
+        ));
+        self.sync_public_status_async(ctx, firebase::CurrentWatchingUpdate::Set(cw));
+    }
+
+    fn clear_current_watching_now(&mut self, ctx: &egui::Context, reason: &str) {
+        self.current_watching_is_set = false;
+        self.last_pushed_current_watching_key = None;
+        self.pending_current_watching_update = firebase::CurrentWatchingUpdate::Keep;
+        debug_log(&format!("[LainySync] current_watching clear reason={reason}"));
+        self.sync_public_status_async(ctx, firebase::CurrentWatchingUpdate::Clear);
+    }
+
     fn close_detail(&mut self, ctx: &egui::Context) {
+        let should_clear_cw = self.current_watching_is_set
+            || self.last_player_ep > 0
+            || self.player_session_had_change
+            || matches!(self.screen, Screen::Detail(_));
+        if should_clear_cw {
+            self.pending_current_watching_update = firebase::CurrentWatchingUpdate::Clear;
+        }
         self.flush_current_note(ctx);
         if self.player_session_had_change && self.last_player_ep > 0 {
             self.record_player_progress(
@@ -2800,6 +3178,7 @@ impl AniLibertyApp {
                 false,
                 true,
                 false,
+                true,
             );
         } else if self.is_dirty {
             let _ = storage::save_watched(&self.watched);
@@ -2808,6 +3187,18 @@ impl AniLibertyApp {
                 last_synced_at: 0,
             });
             self.flush_cloud_progress_if_dirty(ctx);
+        }
+        if should_clear_cw {
+            if matches!(
+                self.pending_current_watching_update,
+                firebase::CurrentWatchingUpdate::Clear
+            ) {
+                self.clear_current_watching_now(ctx, "close_detail");
+            } else {
+                self.current_watching_is_set = false;
+                self.last_pushed_current_watching_key = None;
+                debug_log("[LainySync] current_watching clear reason=close_detail_with_push");
+            }
         }
         self.last_player_ep = 0;
         self.last_player_pos_sec = 0;
@@ -2845,9 +3236,11 @@ impl AniLibertyApp {
 
     fn set_entry_status(&mut self, ctx: &egui::Context, release: &AnimeRelease, new_status: &str) {
         let norm = normalize_status(new_status);
+        let now_ts = firebase::now_unix();
         let sync_target = if let Some(idx) = self.find_watched_index(release) {
             if self.watched[idx].status != norm {
                 self.watched[idx].status = norm.clone();
+                self.watched[idx].updated_at = now_ts;
                 if norm == STATUS_WATCHING {
                     self.watched[idx].has_new_episode = false;
                 }
@@ -2862,7 +3255,8 @@ impl AniLibertyApp {
                 None
             }
         } else {
-            let entry = WatchedEntry::from_release_with_status(release, &norm);
+            let mut entry = WatchedEntry::from_release_with_status(release, &norm);
+            entry.updated_at = now_ts;
             let sh_id = entry.shikimori_id.or_else(|| release.effective_shikimori_id());
             let ep = entry.current_episode;
             let rating = entry.rating;
@@ -2892,6 +3286,7 @@ impl AniLibertyApp {
         let clean = rating.filter(|&r| (1..=10).contains(&r));
         if self.watched[idx].rating != clean {
             self.watched[idx].rating = clean;
+            self.watched[idx].updated_at = firebase::now_unix();
             self.mark_dirty_and_save(ctx);
         }
     }
@@ -2908,6 +3303,7 @@ impl AniLibertyApp {
         };
         if self.watched[idx].note != note {
             self.watched[idx].note = note;
+            self.watched[idx].updated_at = firebase::now_unix();
             self.mark_dirty_and_save(ctx);
         }
     }
@@ -2928,6 +3324,7 @@ impl AniLibertyApp {
         ended: bool,
         immediate_push: bool,
         force_mark_watched: bool,
+        closing: bool,
     ) {
         let release = match &self.screen {
             Screen::Detail(r) => r.clone(),
@@ -2952,10 +3349,28 @@ impl AniLibertyApp {
         let prev_dur = self.watched[idx].duration_sec;
         let had_new_ep = self.watched[idx].has_new_episode;
 
+        if !ended && time_sec == 0 && !force_mark_watched && prev_pos > 0 {
+            debug_log(&format!(
+                "[LainySync] skip_zero_overwrite title=\"{}\" ep={} prev_ep={} kept_sec={}",
+                self.watched[idx].title, episode, prev_ep, prev_pos
+            ));
+            if immediate_push && self.is_dirty {
+                let _ = storage::save_watched(&self.watched);
+                storage::save_sync_meta(&storage::SyncMeta {
+                    local_updated_at: self.local_updated_at,
+                    last_synced_at: 0,
+                });
+                self.flush_cloud_progress_if_dirty(ctx);
+            }
+            return;
+        }
+
         let saved_pos = if ended {
             0
-        } else if time_sec > 0 || prev_ep != episode || !force_mark_watched {
+        } else if time_sec > 0 {
             time_sec
+        } else if prev_ep != episode {
+            0
         } else {
             prev_pos
         };
@@ -2995,6 +3410,10 @@ impl AniLibertyApp {
             || had_new_ep
             || ended;
 
+        if !closing && !ended && (time_sec > 0 || force_mark_watched || prev_ep != episode) {
+            self.mark_current_watching_active(ctx, episode, "progress");
+        }
+
         if !progress_changed {
             if immediate_push && self.is_dirty {
                 let _ = storage::save_watched(&self.watched);
@@ -3022,6 +3441,7 @@ impl AniLibertyApp {
             entry.duration_sec = duration_sec;
         }
         entry.last_watched_at = now_ts;
+        entry.updated_at = now_ts;
         entry.has_new_episode = false;
 
         let mut newly_marked_watched = false;
@@ -3056,23 +3476,6 @@ impl AniLibertyApp {
         let sh_status = entry.status.clone();
         let sh_rating = entry.rating;
 
-        let cw_info = firebase::CurrentWatchingInfo {
-            title: entry.title.clone(),
-            episode,
-            episodes_total: total,
-            poster_url: entry
-                .poster_url
-                .clone()
-                .or_else(|| entry.thumb_url.clone())
-                .unwrap_or_default(),
-            updated_at: now_ts,
-            shikimori_id: sh_id,
-            anime_id: entry.id,
-            source: match entry.source {
-                AnimeSource::Shikimori => "Shikimori".to_string(),
-                AnimeSource::AniLiberty => "AniLiberty".to_string(),
-            },
-        };
         let tc_key = storage::playback_timecode_key(
             self.watched[idx].id,
             self.watched[idx].source,
@@ -3082,18 +3485,29 @@ impl AniLibertyApp {
         let title_tc_key = format!("t:{}", storage::normalize_title_key(&self.watched[idx].title));
         let saved_dur = self.watched[idx].duration_sec;
 
-        // Во время воспроизведения сохраняем текущий таймкод ТОЛЬКО в лёгкий локальный кэш
-        // (playback_timecodes.json) без записи в Firestore.
-        storage::save_local_playback_timecode(&tc_key, episode, saved_pos, saved_dur, now_ts);
+        // Во время воспроизведения сохраняем текущий таймкод в лёгкий локальный кэш
+        // (playback_timecodes.json) с защитой от перезаписи нулём.
+        storage::save_local_playback_timecode_with_opts(
+            &tc_key,
+            episode,
+            saved_pos,
+            saved_dur,
+            now_ts,
+            ended,
+        );
         if title_tc_key != tc_key {
-            storage::save_local_playback_timecode(&title_tc_key, episode, saved_pos, saved_dur, now_ts);
+            storage::save_local_playback_timecode_with_opts(
+                &title_tc_key,
+                episode,
+                saved_pos,
+                saved_dur,
+                now_ts,
+                ended,
+            );
         }
         self.local_updated_at = now_ts.max(self.local_updated_at + 1);
         self.is_dirty = true;
         self.player_session_had_change = true;
-        if !self.profile.hide_watching_status {
-            self.pending_explicit_current_watching = Some(cw_info);
-        }
 
         if self.last_cloud_progress_write.is_none() {
             self.last_cloud_progress_write = Some(Instant::now());
@@ -3137,15 +3551,20 @@ impl AniLibertyApp {
         let finished = total > 0 && next_ep >= total;
         {
             let entry = &mut self.watched[idx];
+            let prev_ep = entry.current_episode;
+            if prev_ep > 0 && !entry.watched_episodes.contains(&prev_ep) {
+                entry.watched_episodes.push(prev_ep);
+            }
             entry.current_episode = next_ep;
             entry.timestamp_sec = 0;
             entry.last_position_sec = 0;
             entry.last_watched_at = now_ts;
+            entry.updated_at = now_ts;
             entry.has_new_episode = false;
             if !entry.watched_episodes.contains(&next_ep) {
                 entry.watched_episodes.push(next_ep);
-                entry.watched_episodes.sort_unstable();
             }
+            entry.watched_episodes.sort_unstable();
             entry.status = if finished {
                 STATUS_WATCHED.to_string()
             } else {
@@ -3155,26 +3574,6 @@ impl AniLibertyApp {
         let sh_id = self.watched[idx].shikimori_id.unwrap_or(0);
         let sh_status = self.watched[idx].status.clone();
         let sh_rating = self.watched[idx].rating;
-        let cw_info = firebase::CurrentWatchingInfo {
-            title: self.watched[idx].title.clone(),
-            episode: next_ep,
-            episodes_total: total,
-            poster_url: self.watched[idx]
-                .poster_url
-                .clone()
-                .or_else(|| self.watched[idx].thumb_url.clone())
-                .unwrap_or_default(),
-            updated_at: now_ts,
-            shikimori_id: sh_id,
-            anime_id: self.watched[idx].id,
-            source: match self.watched[idx].source {
-                AnimeSource::Shikimori => "Shikimori".to_string(),
-                AnimeSource::AniLiberty => "AniLiberty".to_string(),
-            },
-        };
-        if !self.profile.hide_watching_status {
-            self.pending_explicit_current_watching = Some(cw_info);
-        }
         self.mark_dirty_and_save(ctx);
         if sh_id > 0 {
             self.sync_shikimori_rate_async(ctx, sh_id, sh_status, next_ep, sh_rating);
@@ -3361,11 +3760,10 @@ impl AniLibertyApp {
         let local_entries = self.watched.clone();
         let profile = self.profile.clone();
         let include_is_premium = self.profile_loaded;
-        let explicit_current = if profile.hide_watching_status {
-            None
-        } else {
-            self.pending_explicit_current_watching.clone()
-        };
+        let cw_update = std::mem::replace(
+            &mut self.pending_current_watching_update,
+            firebase::CurrentWatchingUpdate::Keep,
+        );
         let local_updated_at = self.local_updated_at;
         let is_dirty = self.is_dirty;
         let tx = self.firebase_tx.clone();
@@ -3376,46 +3774,48 @@ impl AniLibertyApp {
         thread::spawn(move || {
             match firebase::fetch_cloud_watched(&cfg, &session) {
                 Ok((fresh_session, snap)) => {
-                    let has_cloud_items = snap
-                        .entries
-                        .as_ref()
-                        .map(|e| !e.is_empty())
-                        .unwrap_or(false);
-                    if !is_dirty && has_cloud_items && snap.updated_at > local_updated_at {
-                        let _ = tx.send(FirebaseMsg::AutoSyncPulled {
-                            session: fresh_session,
-                            cloud_entries: snap.entries.unwrap_or_default(),
-                            cloud_updated_at: snap.updated_at,
-                        });
-                    } else if is_dirty
-                        || (!local_entries.is_empty() && local_updated_at > snap.updated_at)
-                        || (!local_entries.is_empty() && !has_cloud_items)
-                    {
-                        let push_ts = local_updated_at.max(firebase::now_unix());
+                    let cloud_items = snap.entries.unwrap_or_default();
+                    let merge = storage::merge_watched_for_sync(
+                        "auto_sync",
+                        &local_entries,
+                        local_updated_at,
+                        is_dirty,
+                        &cloud_items,
+                        snap.updated_at,
+                    );
+                    for line in &merge.logs {
+                        debug_log(line);
+                    }
+                    let has_cw_update = !matches!(cw_update, firebase::CurrentWatchingUpdate::Keep);
+                    if merge.cloud_needs_push || has_cw_update {
+                        let push_ts = merge.merged_updated_at.max(firebase::now_unix());
                         match firebase::push_cloud_watched_and_status(
                             &cfg,
                             &fresh_session,
                             &profile,
-                            &local_entries,
+                            &merge.entries,
                             push_ts,
-                            explicit_current,
+                            cw_update,
                             include_is_premium,
                         ) {
                             Ok((s2, ts)) => {
                                 let _ = tx.send(FirebaseMsg::SyncPushSuccess {
                                     session: s2,
                                     pushed_at: ts,
+                                    sent_local_updated_at: local_updated_at,
+                                    merged_entries: merge.entries,
+                                    merged_local_changed: merge.local_changed,
                                 });
                             }
                             Err(err) => {
                                 let _ = tx.send(FirebaseMsg::SyncError(err));
                             }
                         }
-                    } else if has_cloud_items && local_entries.is_empty() {
+                    } else if merge.local_changed {
                         let _ = tx.send(FirebaseMsg::AutoSyncPulled {
                             session: fresh_session,
-                            cloud_entries: snap.entries.unwrap_or_default(),
-                            cloud_updated_at: snap.updated_at,
+                            cloud_entries: merge.entries,
+                            cloud_updated_at: merge.merged_updated_at,
                         });
                     } else {
                         let _ = tx.send(FirebaseMsg::AutoSyncUpToDate(fresh_session));
@@ -3442,7 +3842,11 @@ impl AniLibertyApp {
     }
 
     fn push_cloud_async(&mut self, ctx: &egui::Context) {
-        if !self.is_dirty && self.pending_explicit_current_watching.is_none() {
+        let has_cw_update = !matches!(
+            self.pending_current_watching_update,
+            firebase::CurrentWatchingUpdate::Keep
+        );
+        if !self.is_dirty && !has_cw_update {
             return;
         }
         let Some(session) = self.session.clone() else {
@@ -3450,14 +3854,15 @@ impl AniLibertyApp {
         };
         let cfg = self.firebase_cfg.clone();
         let entries = self.watched.clone();
+        let local_updated_at = self.local_updated_at;
+        let is_dirty = self.is_dirty;
         let profile = self.profile.clone();
         let include_is_premium = self.profile_loaded;
-        let explicit_current = if profile.hide_watching_status {
-            None
-        } else {
-            self.pending_explicit_current_watching.take()
-        };
-        let push_ts = self.local_updated_at.max(firebase::now_unix());
+        let cw_update = std::mem::replace(
+            &mut self.pending_current_watching_update,
+            firebase::CurrentWatchingUpdate::Keep,
+        );
+        let push_ts_floor = self.local_updated_at.max(firebase::now_unix());
         let tx = self.firebase_tx.clone();
         let ctx_clone = ctx.clone();
         self.pending_cloud_flush_after_busy = false;
@@ -3466,29 +3871,57 @@ impl AniLibertyApp {
         self.last_cloud_progress_write = Some(Instant::now());
         self.cloud_status = Some("Сохранение в облако...".to_string());
         debug_log(&format!(
-            "[LainySync] push_start entries={} push_ts={} has_current_watching={}",
+            "[LainySync] push_start entries={} local_updated_at={} cw_update={:?}",
             entries.len(),
-            push_ts,
-            explicit_current.is_some()
+            local_updated_at,
+            match &cw_update {
+                firebase::CurrentWatchingUpdate::Keep => "keep",
+                firebase::CurrentWatchingUpdate::Set(_) => "set",
+                firebase::CurrentWatchingUpdate::Clear => "clear",
+            }
         ));
 
         thread::spawn(move || {
-            match firebase::push_cloud_watched_and_status(
-                &cfg,
-                &session,
-                &profile,
-                &entries,
-                push_ts,
-                explicit_current,
-                include_is_premium,
-            ) {
-                Ok((fresh_session, ts)) => {
-                    let _ = tx.send(FirebaseMsg::SyncPushSuccess {
-                        session: fresh_session,
-                        pushed_at: ts,
-                    });
+            match firebase::fetch_cloud_watched(&cfg, &session) {
+                Ok((active_session, snap)) => {
+                    let cloud_items = snap.entries.unwrap_or_default();
+                    let merge = storage::merge_watched_for_sync(
+                        "push",
+                        &entries,
+                        local_updated_at,
+                        is_dirty,
+                        &cloud_items,
+                        snap.updated_at,
+                    );
+                    for line in &merge.logs {
+                        debug_log(line);
+                    }
+                    let push_ts = merge.merged_updated_at.max(push_ts_floor);
+                    match firebase::push_cloud_watched_and_status(
+                        &cfg,
+                        &active_session,
+                        &profile,
+                        &merge.entries,
+                        push_ts,
+                        cw_update,
+                        include_is_premium,
+                    ) {
+                        Ok((fresh_session, ts)) => {
+                            let _ = tx.send(FirebaseMsg::SyncPushSuccess {
+                                session: fresh_session,
+                                pushed_at: ts,
+                                sent_local_updated_at: local_updated_at,
+                                merged_entries: merge.entries,
+                                merged_local_changed: merge.local_changed,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(FirebaseMsg::SyncError(err));
+                        }
+                    }
                 }
                 Err(err) => {
+                    debug_log(&format!("[LainySync] push_preflight_fetch_err err='{err}'"));
                     let _ = tx.send(FirebaseMsg::SyncError(err));
                 }
             }
@@ -3499,7 +3932,7 @@ impl AniLibertyApp {
     fn sync_public_status_async(
         &self,
         ctx: &egui::Context,
-        explicit_current: Option<firebase::CurrentWatchingInfo>,
+        current_watching: firebase::CurrentWatchingUpdate,
     ) {
         let Some(session) = self.session.clone() else {
             return;
@@ -3507,8 +3940,10 @@ impl AniLibertyApp {
         if !self.firebase_cfg.is_configured() {
             return;
         }
-        // Stealth mode: do not update public current_watching on player open / episode switch
-        if self.profile.hide_watching_status && explicit_current.is_some() {
+        // Stealth mode: do not set public current_watching on player start
+        if self.profile.hide_watching_status
+            && matches!(current_watching, firebase::CurrentWatchingUpdate::Set(_))
+        {
             return;
         }
         let cfg = self.firebase_cfg.clone();
@@ -3519,9 +3954,9 @@ impl AniLibertyApp {
         let ctx_clone = ctx.clone();
         thread::spawn(move || {
             let effective_current = if profile.hide_watching_status {
-                None
+                firebase::CurrentWatchingUpdate::Clear
             } else {
-                explicit_current
+                current_watching
             };
             let res = firebase::push_public_status(
                 &cfg,
@@ -3626,6 +4061,7 @@ impl AniLibertyApp {
             thumb_url: (!item.poster_url.is_empty()).then_some(item.poster_url.clone()),
             shikimori_id: (item.shikimori_id > 0).then_some(item.shikimori_id),
             status: STATUS_PLANNED.to_string(),
+            updated_at: firebase::now_unix(),
             ..Default::default()
         });
         self.mark_dirty_and_save(ctx);
@@ -3733,34 +4169,42 @@ impl AniLibertyApp {
         self.push_profile_email_async(ctx);
         self.refresh_friends_async(ctx);
 
-        match cloud_entries {
-            Some(items) if !items.is_empty() => {
-                self.watched = storage::sanitize_and_dedup_watched(items);
-                let _ = storage::save_watched(&self.watched);
-                self.sync_note_buffer_from_watched();
-                self.local_updated_at = cloud_updated_at.max(firebase::now_unix());
-                self.is_dirty = false;
-                self.dirty_push_deadline = None;
-                storage::save_sync_meta(&storage::SyncMeta {
-                    local_updated_at: self.local_updated_at,
-                    last_synced_at: firebase::now_unix(),
-                });
-                let hhmm = local_hh_mm();
-                self.last_sync_hhmm = Some(hhmm.clone());
-                self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
-                if !self.ongoing_check_started {
-                    self.start_ongoing_check(ctx);
-                }
-            }
-            _ => {
-                if !self.watched.is_empty() {
-                    self.push_cloud_async(ctx);
-                } else {
-                    let hhmm = local_hh_mm();
-                    self.last_sync_hhmm = Some(hhmm.clone());
-                    self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
-                }
-            }
+        let cloud_items = cloud_entries.unwrap_or_default();
+        let merge = storage::merge_watched_for_sync(
+            "login",
+            &self.watched,
+            self.local_updated_at,
+            self.is_dirty,
+            &cloud_items,
+            cloud_updated_at,
+        );
+        for line in &merge.logs {
+            debug_log(line);
+        }
+        if merge.local_changed || self.watched.len() != merge.entries.len() {
+            self.watched = merge.entries;
+            let _ = storage::save_watched(&self.watched);
+            storage::sync_local_playback_timecodes_from_entries(&self.watched);
+            self.sync_note_buffer_from_watched();
+        }
+        self.local_updated_at = merge.merged_updated_at;
+        storage::save_sync_meta(&storage::SyncMeta {
+            local_updated_at: self.local_updated_at,
+            last_synced_at: firebase::now_unix(),
+        });
+        if merge.cloud_needs_push {
+            self.is_dirty = true;
+            self.dirty_push_deadline = None;
+            self.push_cloud_async(ctx);
+        } else {
+            self.is_dirty = false;
+            self.dirty_push_deadline = None;
+            let hhmm = local_hh_mm();
+            self.last_sync_hhmm = Some(hhmm.clone());
+            self.cloud_status = Some(format!("Автосинхронизация • {hhmm}"));
+        }
+        if !self.watched.is_empty() && !self.ongoing_check_started {
+            self.start_ongoing_check(ctx);
         }
     }
 
@@ -3925,7 +4369,9 @@ impl AniLibertyApp {
         self.cloud_busy = false;
         self.pending_cloud_flush_after_busy = false;
         self.last_cloud_progress_write = None;
-        self.pending_explicit_current_watching = None;
+        self.pending_current_watching_update = firebase::CurrentWatchingUpdate::Keep;
+        self.current_watching_is_set = false;
+        self.last_pushed_current_watching_key = None;
         self.player_session_had_change = false;
         self.is_dirty = false;
         self.dirty_push_deadline = None;
@@ -4803,23 +5249,34 @@ impl AniLibertyApp {
             };
 
             ui.add_space(8.0);
-            egui::Frame::none()
-                .fill(Color32::from_rgb(18, 24, 41))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(0, 195, 225)))
+            let cw_hov_id = ui.id().with("continue_watching_card_hovered");
+            let cw_hovered = ctx.data(|d| d.get_temp::<bool>(cw_hov_id)).unwrap_or(false);
+            let cw_fill = if cw_hovered {
+                Color32::from_rgb(24, 33, 56)
+            } else {
+                Color32::from_rgb(18, 24, 41)
+            };
+            let cw_stroke = if cw_hovered {
+                Stroke::new(1.2, Color32::from_rgb(0, 229, 255))
+            } else {
+                Stroke::new(1.0, Color32::from_rgb(0, 195, 225))
+            };
+            let mut cw_btn_clicked = false;
+            let mut cw_btn_hovered = false;
+            let cw_card_resp = egui::Frame::none()
+                .fill(cw_fill)
+                .stroke(cw_stroke)
                 .rounding(Rounding::same(10.0))
                 .inner_margin(egui::Margin::symmetric(12.0, 8.0))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width().max(0.0));
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         if let Some(tex_id) = poster_tex_id {
-                            let img_resp = ui.add(
+                            ui.add(
                                 egui::Image::new((tex_id, Vec2::new(40.0, 56.0)))
-                                    .rounding(Rounding::same(6.0))
-                                    .sense(egui::Sense::click()),
+                                    .rounding(Rounding::same(6.0)),
                             );
-                            if img_resp.clicked() {
-                                open_cw = true;
-                            }
                         } else {
                             let (rect, _) = ui.allocate_exact_size(
                                 Vec2::new(40.0, 56.0),
@@ -4922,7 +5379,7 @@ impl AniLibertyApp {
                                 "Продолжить с {} серии ({})",
                                 cw_ep, cw_pos_str
                             );
-                            if ui
+                            let btn_resp = ui
                                 .add(
                                     egui::Button::new(
                                         RichText::new(btn_text)
@@ -4934,14 +5391,26 @@ impl AniLibertyApp {
                                     .rounding(Rounding::same(8.0))
                                     .min_size(Vec2::new(0.0, 32.0)),
                                 )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                open_cw = true;
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if btn_resp.hovered() {
+                                cw_btn_hovered = true;
+                            }
+                            if btn_resp.clicked() {
+                                cw_btn_clicked = true;
                             }
                         });
                     });
-                });
+                })
+                .response
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+            ctx.data_mut(|d| d.insert_temp(cw_hov_id, cw_card_resp.hovered() || cw_btn_hovered));
+            if cw_btn_clicked {
+                open_cw = true;
+            } else if cw_card_resp.clicked() {
+                open_cw = true;
+            }
 
             if open_cw {
                 self.open_detail(ctx, AnimeRelease::from(&cw_entry));
@@ -7588,7 +8057,7 @@ impl AniLibertyApp {
             ctx_c.request_repaint();
         });
         if !hide {
-            self.sync_public_status_async(ctx, None);
+            self.sync_public_status_async(ctx, firebase::CurrentWatchingUpdate::Keep);
         }
     }
 
@@ -10596,9 +11065,11 @@ impl eframe::App for AniLibertyApp {
                 };
                 if let Some(i) = idx {
                     if self.watched[i].note != note {
+                        let now_ts = firebase::now_unix();
                         self.watched[i].note = note;
+                        self.watched[i].updated_at = now_ts;
                         let _ = storage::save_watched(&self.watched);
-                        self.local_updated_at = firebase::now_unix().max(self.local_updated_at + 1);
+                        self.local_updated_at = now_ts.max(self.local_updated_at + 1);
                         self.is_dirty = true;
                     }
                 }
@@ -10612,29 +11083,81 @@ impl eframe::App for AniLibertyApp {
                 last_synced_at: 0,
             });
         }
-        if self.is_dirty && self.firebase_cfg.is_configured() {
-            if let Some(session) = &self.session {
-                let ts = self.local_updated_at.max(firebase::now_unix());
-                let explicit_current = if self.profile.hide_watching_status {
-                    None
-                } else {
-                    self.pending_explicit_current_watching.take()
-                };
-                if let Ok((fresh_sess, pushed_ts)) = firebase::push_cloud_watched_and_status(
-                    &self.firebase_cfg,
-                    session,
-                    &self.profile,
-                    &self.watched,
-                    ts,
-                    explicit_current,
-                    self.profile_loaded,
-                ) {
-                    let _ = firebase::save_session(&fresh_sess);
-                    self.is_dirty = false;
-                    storage::save_sync_meta(&storage::SyncMeta {
-                        local_updated_at: self.local_updated_at,
-                        last_synced_at: pushed_ts,
-                    });
+        let should_clear_cw = self.current_watching_is_set
+            || matches!(self.screen, Screen::Detail(_))
+            || matches!(
+                self.pending_current_watching_update,
+                firebase::CurrentWatchingUpdate::Clear
+            );
+        if self.firebase_cfg.is_configured() {
+            if let Some(session) = self.session.clone() {
+                if self.is_dirty {
+                    let cw_update = if should_clear_cw {
+                        debug_log("[LainySync] current_watching clear reason=on_exit");
+                        firebase::CurrentWatchingUpdate::Clear
+                    } else {
+                        firebase::CurrentWatchingUpdate::Keep
+                    };
+                    if let Ok((s1, snap)) = firebase::fetch_cloud_watched(&self.firebase_cfg, &session)
+                    {
+                        let cloud_items = snap.entries.unwrap_or_default();
+                        let merge = storage::merge_watched_for_sync(
+                            "on_exit",
+                            &self.watched,
+                            self.local_updated_at,
+                            true,
+                            &cloud_items,
+                            snap.updated_at,
+                        );
+                        for line in &merge.logs {
+                            debug_log(line);
+                        }
+                        self.watched = merge.entries;
+                        let _ = storage::save_watched(&self.watched);
+                        storage::sync_local_playback_timecodes_from_entries(&self.watched);
+                        let ts = merge.merged_updated_at.max(firebase::now_unix());
+                        if let Ok((fresh_sess, pushed_ts)) = firebase::push_cloud_watched_and_status(
+                            &self.firebase_cfg,
+                            &s1,
+                            &self.profile,
+                            &self.watched,
+                            ts,
+                            cw_update,
+                            self.profile_loaded,
+                        ) {
+                            let _ = firebase::save_session(&fresh_sess);
+                            self.local_updated_at = pushed_ts;
+                            self.is_dirty = false;
+                            self.current_watching_is_set = false;
+                            storage::save_sync_meta(&storage::SyncMeta {
+                                local_updated_at: self.local_updated_at,
+                                last_synced_at: pushed_ts,
+                            });
+                        }
+                    } else if should_clear_cw {
+                        let _ = firebase::push_public_status(
+                            &self.firebase_cfg,
+                            &session,
+                            &self.profile,
+                            &self.watched,
+                            firebase::CurrentWatchingUpdate::Clear,
+                            self.profile_loaded,
+                        );
+                        self.current_watching_is_set = false;
+                    }
+                } else if should_clear_cw {
+                    debug_log("[LainySync] current_watching clear reason=on_exit");
+                    if let Ok(fresh_sess) = firebase::push_public_status(
+                        &self.firebase_cfg,
+                        &session,
+                        &self.profile,
+                        &self.watched,
+                        firebase::CurrentWatchingUpdate::Clear,
+                        self.profile_loaded,
+                    ) {
+                        let _ = firebase::save_session(&fresh_sess);
+                    }
+                    self.current_watching_is_set = false;
                 }
             }
         }
@@ -11067,6 +11590,17 @@ impl AniLibertyApp {
             .max(self.al_episodes.len() as u32)
             .max(kodik_max_eps);
 
+        let effective_preferred_dub = if !self.restored_preferred_dub.is_empty() {
+            self.restored_preferred_dub.clone()
+        } else if self.restored_player_source == storage::PLAYER_SOURCE_KODIK
+            && !storage::is_anilibria_dub_label(&preferred_dub)
+            && !storage::is_generic_kodik_dub_label(&preferred_dub)
+        {
+            preferred_dub
+        } else {
+            String::new()
+        };
+
         let is_prem = self.profile.is_premium_active();
         json!({
             "token": self.detail_session_token,
@@ -11075,7 +11609,9 @@ impl AniLibertyApp {
             "episodesTotal": known_total_eps,
             "initialEpisode": self.pending_resume_episode.unwrap_or(1).max(1),
             "initialTimeSec": self.pending_resume_sec,
-            "preferredDub": preferred_dub,
+            "preferredSource": self.restored_player_source,
+            "preferredDub": effective_preferred_dub,
+            "preferredTranslationId": self.restored_translation_id,
             "loadingAl": self.al_episodes_loading,
             "loadingKodik": loading_kodik,
             "kodikError": kodik_error,
@@ -11843,8 +12379,12 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
   let lastKodikReportMs = 0;
   let kodikCurrentTimeSec = 0;
   let kodikDurationSec = 0;
-  let kodikActiveTranslationId = null;
-  let kodikActiveTranslationTitle = '';
+  let kodikActiveTranslationId = (String(state.preferredSource || '').toLowerCase() === 'kodik' && state.preferredTranslationId)
+    ? String(state.preferredTranslationId).trim()
+    : null;
+  let kodikActiveTranslationTitle = (String(state.preferredSource || '').toLowerCase() === 'kodik' && state.preferredDub)
+    ? String(state.preferredDub).trim()
+    : '';
   let kodikActiveEmbedUrl = '';
   let kodikDiscoveredTranslations = [];
   let kodikReportedMaxEp = 0;
@@ -12576,24 +13116,39 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       .trim();
   }}
 
-  function findVoiceByPreferredDub(pref) {{
-    const p = (pref || '').trim().toLowerCase();
-    if (!p || isGenericFallbackVoiceLabel(p)) return null;
-    let found = voices.find(v => !v.isFallback && v.label.trim().toLowerCase() === p);
-    if (found) return found;
-    if ((p.indexOf('anilibria') !== -1 || p.indexOf('aniliberty') !== -1) && p.indexOf('kodik') === -1) {{
-      found = voices.find(v => v.kind === 'al');
-      if (found) return found;
+  function getPreferredSource() {{
+    const raw = String(state.preferredSource || '').trim().toLowerCase();
+    if (raw === 'kodik') return 'kodik';
+    if (raw === 'anilibria' || raw === 'aniliberty' || raw === 'al') return 'anilibria';
+    return 'anilibria';
+  }}
+
+  function findPreferredKodikVoice() {{
+    const cleanTrId = String(state.preferredTranslationId || '').trim();
+    if (cleanTrId) {{
+      const byId = voices.find(v => v.kind === 'kodik' && !v.isFallback && v.translationId && String(v.translationId).trim() === cleanTrId);
+      if (byId) return byId;
     }}
+    const p = String(state.preferredDub || '').trim().toLowerCase();
+    if (!p || isGenericFallbackVoiceLabel(p)) return null;
+    let found = voices.find(v => v.kind === 'kodik' && !v.isFallback && v.label.trim().toLowerCase() === p);
+    if (found) return found;
     const basePref = normalizeDubKey(p);
     if (basePref) {{
       found = voices.find(v => {{
-        if (v.isFallback) return false;
+        if (v.kind !== 'kodik' || v.isFallback) return false;
         const vl = normalizeDubKey(v.label);
         return vl === basePref || vl.indexOf(basePref) === 0 || basePref.indexOf(vl) === 0;
       }});
     }}
     return found || null;
+  }}
+
+  function findVoiceByPreferredDub(pref) {{
+    if (getPreferredSource() === 'kodik') {{
+      return findPreferredKodikVoice();
+    }}
+    return voices.find(v => v.kind === 'al') || null;
   }}
 
   function findMatchingKodikVoice(trId, trTitle, trEmbedUrl) {{
@@ -12750,16 +13305,23 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       const dubToSave = (matchedVoice && !matchedVoice.isFallback)
         ? matchedVoice.label
         : (!isGenericFallbackVoiceLabel(kodikActiveTranslationTitle) ? kodikActiveTranslationTitle : '');
-      if (dubToSave && state.preferredDub !== dubToSave) {{
-        state.preferredDub = dubToSave;
+      const trIdToSave = kodikActiveTranslationId ? String(kodikActiveTranslationId).trim() : '';
+      const dubChanged = !!(dubToSave && state.preferredDub !== dubToSave);
+      const trIdChanged = !!(trIdToSave && String(state.preferredTranslationId || '').trim() !== trIdToSave);
+      if (dubChanged || trIdChanged) {{
+        state.preferredSource = 'kodik';
+        if (dubToSave) state.preferredDub = dubToSave;
+        if (trIdToSave) state.preferredTranslationId = trIdToSave;
         userSelectedVoice = true;
         sendIpc({{
           type: 'voice_change',
           episode: currentEpisode,
           time: getCurrentPreservableSec(),
           duration: Math.max(0, Math.floor(kodikDurationSec || 0)),
-          voice: dubToSave,
-          save_dub: true,
+          source: 'kodik',
+          voice: dubToSave || null,
+          translation_id: trIdToSave || null,
+          save_dub: !!dubToSave,
           browser_url: kodikActiveEmbedUrl || activeKodikSrc || ''
         }});
       }}
@@ -13247,11 +13809,17 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
         : (pickHlsUrl(pickAlEpisodeObject(currentEpisode), selectedQuality) || state.kodikBrowserUrl || '');
       const saveDub = !v.isFallback && !isGenericFallbackVoiceLabel(v.label);
       const preservedForIpc = getEffectiveResumeSec(options.resumeTime);
+      const playerSource = v.kind === 'kodik' ? 'kodik' : 'anilibria';
+      const trId = v.kind === 'kodik'
+        ? (kodikActiveTranslationId || (v.translationId ? String(v.translationId).trim() : ''))
+        : '';
       sendIpc({{
         type: 'voice_change',
         episode: currentEpisode,
         time: preservedForIpc,
+        source: playerSource,
         voice: saveDub ? v.label : null,
+        translation_id: trId || null,
         save_dub: saveDub,
         browser_url: browserUrl
       }});
@@ -13263,63 +13831,98 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     renderVoiceSelect();
     renderEpisodeSelect();
 
-    const prefVoice = !userSelectedVoice ? findVoiceByPreferredDub(state.preferredDub) : null;
-    if (prefVoice) {{
-      if (activeVoiceId !== prefVoice.id) {{
-        if (deferredPickTimer) {{ clearTimeout(deferredPickTimer); deferredPickTimer = null; }}
-        activateVoice(prefVoice.id, {{ userAction: false }});
-      }}
+    if (userSelectedVoice && activeVoiceId && voices.some(v => v.id === activeVoiceId)) {{
       return;
     }}
 
-    if (!userSelectedVoice && !preferredWaitExpired && (state.preferredDub || '').trim() && !isGenericFallbackVoiceLabel(state.preferredDub) && (state.loadingAl || state.loadingKodik)) {{
-      const elapsed = Date.now() - openedAtMs;
-      const waitMs = Math.max(0, 2500 - elapsed);
-      if (waitMs > 0) {{
-        showStatus('Восстановление выбранной озвучки...', false);
-        if (!deferredPickTimer) {{
-          deferredPickTimer = setTimeout(() => {{
-            deferredPickTimer = null;
-            preferredWaitExpired = true;
-            evaluateSelection();
-          }}, waitMs);
+    const prefSource = getPreferredSource();
+    const hasShikimoriId = Number(state.shikimoriId) > 0;
+    const alVoice = voices.find(v => v.kind === 'al') || null;
+    const directKodik = voices.find(v => v.kind === 'kodik' && !v.isFallback && isDirectKodikMediaUrl(v.embedUrl))
+      || voices.find(v => v.kind === 'kodik' && !v.isFallback)
+      || null;
+    const anyKodik = voices.find(v => v.kind === 'kodik') || null;
+
+    if (!userSelectedVoice && prefSource === 'kodik') {{
+      const prefKodik = findPreferredKodikVoice();
+      if (prefKodik) {{
+        if (activeVoiceId !== prefKodik.id) {{
+          if (deferredPickTimer) {{ clearTimeout(deferredPickTimer); deferredPickTimer = null; }}
+          activateVoice(prefKodik.id, {{ userAction: false }});
         }}
+        return;
+      }}
+
+      if (state.loadingKodik) {{
+        const hasSpecificDub = !!(String(state.preferredTranslationId || '').trim()
+          || (String(state.preferredDub || '').trim() && !isGenericFallbackVoiceLabel(state.preferredDub)));
+        showStatus(
+          hasSpecificDub
+            ? 'Восстановление озвучки Kodik...'
+            : (hasShikimoriId ? 'Загрузка плеера Kodik...' : 'Поиск Shikimori ID и озвучек Kodik...'),
+          false
+        );
+        return;
+      }}
+
+      if (activeVoiceId && activeKind === 'kodik' && voices.some(v => v.id === activeVoiceId)) {{
+        return;
+      }}
+
+      const chosenKodik = directKodik || anyKodik;
+      if (chosenKodik) {{
+        if (deferredPickTimer) {{ clearTimeout(deferredPickTimer); deferredPickTimer = null; }}
+        activateVoice(chosenKodik.id, {{ userAction: false }});
+        return;
+      }}
+
+      if (alVoice) {{
+        if (deferredPickTimer) {{ clearTimeout(deferredPickTimer); deferredPickTimer = null; }}
+        activateVoice(alVoice.id, {{ userAction: false }});
+        return;
+      }}
+      if (state.loadingAl) {{
+        showStatus('Kodik недоступен — подключение к AniLiberty (1080p)...', false);
+        return;
+      }}
+    }} else if (!userSelectedVoice) {{
+      if (alVoice) {{
+        if (activeVoiceId !== alVoice.id) {{
+          if (deferredPickTimer) {{ clearTimeout(deferredPickTimer); deferredPickTimer = null; }}
+          activateVoice(alVoice.id, {{ userAction: false }});
+        }}
+        return;
+      }}
+
+      if (state.loadingAl && !activeVoiceId) {{
+        showStatus('Подключение к AniLiberty (1080p)...', false);
+        return;
+      }}
+
+      if (activeVoiceId && voices.some(v => v.id === activeVoiceId)) {{
+        return;
+      }}
+
+      if (directKodik) {{
+        if (deferredPickTimer) {{ clearTimeout(deferredPickTimer); deferredPickTimer = null; }}
+        activateVoice(directKodik.id, {{ userAction: false }});
+        return;
+      }}
+
+      if (state.loadingKodik && !activeVoiceId) {{
+        showStatus(hasShikimoriId ? 'Загрузка плеера Kodik...' : 'Поиск Shikimori ID и озвучек...', false);
+        return;
+      }}
+
+      if (anyKodik) {{
+        if (deferredPickTimer) {{ clearTimeout(deferredPickTimer); deferredPickTimer = null; }}
+        activateVoice(anyKodik.id, {{ userAction: false }});
         return;
       }}
     }}
 
     if (activeVoiceId && voices.some(v => v.id === activeVoiceId)) {{
       return;
-    }}
-
-    const firstKodik = voices.find(v => v.kind === 'kodik');
-    if (firstKodik) {{
-      if (deferredPickTimer) {{ clearTimeout(deferredPickTimer); deferredPickTimer = null; }}
-      activateVoice(firstKodik.id, {{ userAction: false }});
-      return;
-    }}
-
-    const hasShikimoriId = Number(state.shikimoriId) > 0;
-    if (hasShikimoriId && state.loadingKodik && !activeVoiceId) {{
-      showStatus('Загрузка плеера Kodik...', false);
-      return;
-    }}
-    if (!hasShikimoriId) {{
-      if (state.loadingKodik) {{
-        showStatus('Поиск Shikimori ID и озвучек...', false);
-        return;
-      }}
-      const alVoice = voices.find(v => v.kind === 'al');
-      if (alVoice) {{
-        if (deferredPickTimer) {{ clearTimeout(deferredPickTimer); deferredPickTimer = null; }}
-        activateVoice(alVoice.id, {{ userAction: false }});
-        showNotice('Shikimori ID не найден — включён AniLiberty (1080p)');
-        return;
-      }}
-      if (state.loadingAl) {{
-        showStatus('Shikimori ID не найден — подключение к AniLiberty (1080p)...', false);
-        return;
-      }}
     }}
 
     if (voices.length > 0) {{
@@ -13393,18 +13996,24 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       const v = voices.find(item => item.id === voiceSelect.value);
       if (v) {{
         if (v.kind === 'kodik') {{
+          state.preferredSource = 'kodik';
           if (!v.isFallback) {{
             kodikActiveTranslationId = v.translationId ? String(v.translationId).trim() : null;
             kodikActiveTranslationTitle = v.label;
             kodikActiveEmbedUrl = isDirectKodikMediaUrl(v.embedUrl) ? canonicalKodikBaseUrl(v.embedUrl) : '';
             state.preferredDub = v.label;
+            state.preferredTranslationId = kodikActiveTranslationId || '';
           }} else {{
             kodikActiveTranslationId = null;
             kodikActiveTranslationTitle = '';
             kodikActiveEmbedUrl = '';
+            state.preferredDub = '';
+            state.preferredTranslationId = '';
           }}
         }} else {{
+          state.preferredSource = 'anilibria';
           state.preferredDub = v.label;
+          state.preferredTranslationId = '';
         }}
       }}
       if (preservedSec > 2) {{
@@ -13466,11 +14075,17 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       ? buildKodikEmbedUrl(v, currentEpisode, activeKodikMirror, {{ autoPlay: options.autoPlay !== false }})
       : (pickHlsUrl(pickAlEpisodeObject(currentEpisode), selectedQuality) || state.kodikBrowserUrl || '');
     logPlayer('[LainyPlayer] switchEpisode ep=' + currentEpisode + ' voice=' + (effectiveVoiceLabel || (v ? v.label : '')) + ' trId=' + (kodikActiveTranslationId || (v && v.translationId) || '') + ' url=' + bUrl);
+    const epPlayerSource = v ? (v.kind === 'kodik' ? 'kodik' : 'anilibria') : null;
+    const epTrId = v && v.kind === 'kodik'
+      ? (kodikActiveTranslationId || (v.translationId ? String(v.translationId).trim() : ''))
+      : '';
     sendIpc({{
       type: 'episode_change',
       episode: currentEpisode,
       time: 0,
+      source: epPlayerSource,
       voice: effectiveVoiceLabel,
+      translation_id: epTrId || null,
       browser_url: bUrl
     }});
     if (v) {{
@@ -13587,6 +14202,18 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       }}
     }} else if (!autoNextEp && !nextEpTimer) {{
       nextEpOverlay.style.display = 'none';
+    }}
+  }});
+
+  video.addEventListener('play', () => {{
+    if (activeKind === 'al') {{
+      sendIpc({{ type: 'playback_state', source: 'al', episode: currentEpisode, playing: true }});
+    }}
+  }});
+
+  video.addEventListener('playing', () => {{
+    if (activeKind === 'al') {{
+      sendIpc({{ type: 'playback_state', source: 'al', episode: currentEpisode, playing: true }});
     }}
   }});
 
@@ -13775,6 +14402,7 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
       pendingKodikAutoPlay = false;
       const wasPlayStarted = kodikPlayStarted;
       kodikPlayStarted = true;
+      sendIpc({{ type: 'playback_state', source: 'kodik', episode: currentEpisode, playing: true }});
       if (pendingKodikSeekSec > 2 && kodikCurrentTimeSec < pendingKodikSeekSec - 5) {{
         if (!wasPlayStarted) {{
           pendingKodikSeekAttempts = 0;
@@ -13987,7 +14615,9 @@ fn build_unified_player_html(initial_state_json: &str, has_local_server: bool) -
     '[LainyPlayer] init ep=' + currentEpisode
     + ' resumeTime=' + Math.floor(pendingSeekSec || 0)
     + ' initialTime=' + Math.floor(state.initialTimeSec || 0)
-    + ' preferredDub=' + String(state.preferredDub || '')
+    + ' restored_source=' + getPreferredSource()
+    + ' preferred_dub=' + String(state.preferredDub || '')
+    + ' translation_id=' + String(state.preferredTranslationId || '')
     + ' loadingAl=' + Boolean(state.loadingAl)
     + ' loadingKodik=' + Boolean(state.loadingKodik)
   );

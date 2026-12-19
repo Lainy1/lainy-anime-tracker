@@ -436,6 +436,8 @@ pub struct WatchedEntry {
     pub duration_sec: u32,
     #[serde(default)]
     pub last_watched_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
     #[serde(default, deserialize_with = "deserialize_rating", skip_serializing_if = "Option::is_none")]
     pub rating: Option<u8>,
     #[serde(default, deserialize_with = "deserialize_string_default", skip_serializing_if = "String::is_empty")]
@@ -474,6 +476,7 @@ impl Default for WatchedEntry {
             last_position_sec: 0,
             duration_sec: 0,
             last_watched_at: 0,
+            updated_at: 0,
             rating: None,
             note: String::new(),
             preferred_dub: String::new(),
@@ -496,6 +499,10 @@ impl WatchedEntry {
         } else {
             self.timestamp_sec
         }
+    }
+
+    pub fn effective_updated_at(&self) -> u64 {
+        normalize_timestamp_secs(self.updated_at).max(normalize_timestamp_secs(self.last_watched_at))
     }
 
     pub fn from_release_with_status(r: &AnimeRelease, status: &str) -> Self {

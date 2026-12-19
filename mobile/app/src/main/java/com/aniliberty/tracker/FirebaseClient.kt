@@ -1406,7 +1406,7 @@ object FirebaseClient {
                     episodesTotal = e.effectiveTotalEpisodes(),
                     posterUrl = e.posterUrl ?: e.thumbUrl ?: "",
                     shikimoriId = e.shikimoriId ?: 0L,
-                    animeId = e.id,
+                    animeId = e.id.takeIf { it > 0L } ?: e.shikimoriId?.takeIf { it > 0L } ?: 0L,
                     source = e.source.jsonValue
                 )
             }
@@ -1443,11 +1443,17 @@ object FirebaseClient {
         }
     }
 
+    sealed class CurrentWatchingUpdate {
+        object Keep : CurrentWatchingUpdate()
+        data class Set(val info: CurrentWatchingInfo) : CurrentWatchingUpdate()
+        object Clear : CurrentWatchingUpdate()
+    }
+
     private fun buildPublicStatusFields(
         session: AuthSession,
         profile: UserProfile,
         entries: List<WatchedEntry>,
-        explicitCurrent: CurrentWatchingInfo?,
+        currentWatching: CurrentWatchingUpdate,
         now: Long,
         includeLastSeen: Boolean,
         includeIsPremium: Boolean,
@@ -1455,28 +1461,19 @@ object FirebaseClient {
         fields: JSONObject
     ) {
         val watchingItems = buildWatchingItems(entries)
-        val current = if (profile.hideWatchingStatus) {
-            null
+        val effectiveCw = if (profile.hideWatchingStatus) {
+            CurrentWatchingUpdate.Clear
         } else {
-            explicitCurrent ?: watchingItems.firstOrNull()?.let { w ->
-                CurrentWatchingInfo(
-                    title = w.title,
-                    episode = w.currentEpisode,
-                    episodesTotal = w.episodesTotal,
-                    posterUrl = w.posterUrl,
-                    updatedAt = now,
-                    shikimoriId = w.shikimoriId,
-                    animeId = w.animeId,
-                    source = w.source
-                )
-            }
+            currentWatching
         }
 
         if ("email" !in mask) mask.add("email")
         if (includeIsPremium && "is_premium" !in mask) mask.add("is_premium")
         if (includeLastSeen && "last_seen" !in mask) mask.add("last_seen")
         if ("hide_watching_status" !in mask) mask.add("hide_watching_status")
-        if ("current_watching" !in mask) mask.add("current_watching")
+        if (effectiveCw !is CurrentWatchingUpdate.Keep && "current_watching" !in mask) {
+            mask.add("current_watching")
+        }
         if ("watching_list" !in mask) mask.add("watching_list")
 
         fields.put("email", JSONObject().put("stringValue", session.email.trim().lowercase()))
@@ -1494,19 +1491,24 @@ object FirebaseClient {
             fields.put("last_seen", JSONObject().put("integerValue", now.toString()))
         }
         fields.put("hide_watching_status", JSONObject().put("booleanValue", profile.hideWatchingStatus))
-        if (current != null) {
-            fields.put("current_watching", JSONObject().put("mapValue", JSONObject().put("fields", JSONObject().apply {
-                put("title", JSONObject().put("stringValue", current.title))
-                put("episode", JSONObject().put("integerValue", current.episode.toString()))
-                put("episodes_total", JSONObject().put("integerValue", current.episodesTotal.toString()))
-                put("poster_url", JSONObject().put("stringValue", current.posterUrl))
-                put("updated_at", JSONObject().put("integerValue", (if (current.updatedAt > 0L) current.updatedAt else now).toString()))
-                put("shikimori_id", JSONObject().put("integerValue", current.shikimoriId.toString()))
-                put("anime_id", JSONObject().put("integerValue", current.animeId.toString()))
-                put("source", JSONObject().put("stringValue", current.source))
-            })))
-        } else {
-            fields.put("current_watching", JSONObject().put("nullValue", JSONObject.NULL))
+        when (effectiveCw) {
+            is CurrentWatchingUpdate.Set -> {
+                val current = effectiveCw.info
+                fields.put("current_watching", JSONObject().put("mapValue", JSONObject().put("fields", JSONObject().apply {
+                    put("title", JSONObject().put("stringValue", current.title))
+                    put("episode", JSONObject().put("integerValue", current.episode.toString()))
+                    put("episodes_total", JSONObject().put("integerValue", current.episodesTotal.toString()))
+                    put("poster_url", JSONObject().put("stringValue", current.posterUrl))
+                    put("updated_at", JSONObject().put("integerValue", (if (current.updatedAt > 0L) current.updatedAt else now).toString()))
+                    put("shikimori_id", JSONObject().put("integerValue", current.shikimoriId.toString()))
+                    put("anime_id", JSONObject().put("integerValue", current.animeId.toString()))
+                    put("source", JSONObject().put("stringValue", current.source))
+                })))
+            }
+            is CurrentWatchingUpdate.Clear -> {
+                fields.put("current_watching", JSONObject().put("nullValue", JSONObject.NULL))
+            }
+            is CurrentWatchingUpdate.Keep -> Unit
         }
         val arrVals = org.json.JSONArray()
         for (w in watchingItems) {
@@ -1528,7 +1530,7 @@ object FirebaseClient {
         profile: UserProfile,
         entries: List<WatchedEntry>,
         updatedAt: Long = nowUnix(),
-        explicitCurrent: CurrentWatchingInfo? = null,
+        currentWatching: CurrentWatchingUpdate = CurrentWatchingUpdate.Keep,
         includeIsPremium: Boolean = true
     ): ApiResult<Pair<AuthSession, Long>> {
         val now = nowUnix()
@@ -1549,7 +1551,7 @@ object FirebaseClient {
             session = session,
             profile = profile,
             entries = entries,
-            explicitCurrent = explicitCurrent,
+            currentWatching = currentWatching,
             now = now,
             includeLastSeen = includeLastSeen,
             includeIsPremium = includeIsPremium,
@@ -1577,13 +1579,13 @@ object FirebaseClient {
         session: AuthSession,
         profile: UserProfile,
         entries: List<WatchedEntry>,
-        explicitCurrent: CurrentWatchingInfo? = null,
+        currentWatching: CurrentWatchingUpdate = CurrentWatchingUpdate.Keep,
         includeIsPremium: Boolean = true
     ): ApiResult<AuthSession> {
         val now = nowUnix()
         val claimedLastSeenPrev = tryClaimLastSeen(now)
         val includeLastSeen = claimedLastSeenPrev != null
-        if (explicitCurrent == null && !includeLastSeen) {
+        if (currentWatching is CurrentWatchingUpdate.Keep && !profile.hideWatchingStatus && !includeLastSeen) {
             return ApiResult.Ok(session)
         }
 
@@ -1593,7 +1595,7 @@ object FirebaseClient {
             session = session,
             profile = profile,
             entries = entries,
-            explicitCurrent = explicitCurrent,
+            currentWatching = currentWatching,
             now = now,
             includeLastSeen = includeLastSeen,
             includeIsPremium = includeIsPremium,
