@@ -335,13 +335,39 @@ pub fn send_password_reset(config: &FirebaseConfig, email: &str) -> Result<(), S
     if !config.is_configured() {
         return Err("Firebase API_KEY и PROJECT_ID не настроены.".to_string());
     }
+    let clean_email = email.trim();
+
+    // 1. Сначала пробуем отправить красивое HTML-письмо через Yandex Cloud Function
+    let cloud_url = format!("{CLOUD_BACKEND_URL}?route=api/auth/reset-password");
+    let cloud_payload = json!({
+        "email": clean_email
+    })
+    .to_string();
+
+    if let Ok((status, body)) = execute_with_retry(|ag| {
+        ag.post(&cloud_url)
+            .set("Content-Type", "application/json")
+            .send_string(&cloud_payload)
+    }) {
+        if (200..300).contains(&status) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                    return Ok(());
+                }
+            }
+        } else if status == 400 || status == 429 {
+            return Err(extract_cloud_error(&body, status));
+        }
+    }
+
+    // 2. Резервный вариант: стандартное письмо Firebase
     let url = format!(
         "https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key={}",
         config.api_key
     );
     let payload = json!({
         "requestType": "PASSWORD_RESET",
-        "email": email.trim()
+        "email": clean_email
     });
     let body_str = payload.to_string();
     let (status, body) = execute_with_retry(|ag| {

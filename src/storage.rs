@@ -524,6 +524,49 @@ pub fn is_generic_kodik_dub_label(dub: &str) -> bool {
     p.is_empty() || p == "kodik" || p == "kodik (все озвучки)"
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPlayerSourceMatch {
+    pub entry: LocalPlayerSource,
+    pub matched_key: String,
+}
+
+fn player_source_key_priority(key: &str) -> u8 {
+    if key.starts_with("sh:") {
+        0
+    } else if key.starts_with("t:") {
+        2
+    } else {
+        1
+    }
+}
+
+pub fn prioritize_player_source_keys<S: AsRef<str>>(raw_keys: &[S]) -> Vec<String> {
+    let mut sh_keys: Vec<String> = Vec::new();
+    let mut id_keys: Vec<String> = Vec::new();
+    let mut title_keys: Vec<String> = Vec::new();
+
+    for raw in raw_keys {
+        let k = raw.as_ref().trim();
+        if k.is_empty() || k == "sh:" || k == "t:" {
+            continue;
+        }
+        let target = match player_source_key_priority(k) {
+            0 => &mut sh_keys,
+            1 => &mut id_keys,
+            _ => &mut title_keys,
+        };
+        if !target.iter().any(|existing| existing == k) {
+            target.push(k.to_string());
+        }
+    }
+
+    let mut out = Vec::with_capacity(sh_keys.len() + id_keys.len() + title_keys.len());
+    out.extend(sh_keys);
+    out.extend(id_keys);
+    out.extend(title_keys);
+    out
+}
+
 pub fn player_source_keys(
     id: u64,
     source: crate::models::AnimeSource,
@@ -558,7 +601,7 @@ pub fn player_source_keys(
             keys.push(title_key);
         }
     }
-    keys
+    prioritize_player_source_keys(&keys)
 }
 
 fn load_local_player_sources_map() -> HashMap<String, LocalPlayerSource> {
@@ -578,7 +621,8 @@ pub fn save_local_player_source(
     let Some(norm_src) = normalize_player_source(player_source) else {
         return;
     };
-    if keys.is_empty() {
+    let ordered_keys = prioritize_player_source_keys(keys);
+    if ordered_keys.is_empty() {
         return;
     }
     let clean_dub = if norm_src == PLAYER_SOURCE_KODIK {
@@ -602,28 +646,26 @@ pub fn save_local_player_source(
         updated_at,
     };
     let mut map = load_local_player_sources_map();
-    for k in keys {
-        let trimmed = k.trim();
-        if !trimmed.is_empty() {
-            map.insert(trimmed.to_string(), entry.clone());
-        }
+    for k in ordered_keys {
+        map.insert(k, entry.clone());
     }
     if let Ok(json) = serde_json::to_string(&map) {
         let _ = fs::write(player_sources_path(), json.as_bytes());
     }
 }
 
-pub fn load_best_local_player_source(keys: &[String]) -> Option<LocalPlayerSource> {
-    if keys.is_empty() {
+pub fn load_best_local_player_source_with_key(keys: &[String]) -> Option<LocalPlayerSourceMatch> {
+    let ordered_keys = prioritize_player_source_keys(keys);
+    if ordered_keys.is_empty() {
         return None;
     }
     let map = load_local_player_sources_map();
     if map.is_empty() {
         return None;
     }
-    let mut best: Option<LocalPlayerSource> = None;
-    for k in keys {
-        let Some(raw) = map.get(k) else {
+    let mut best: Option<LocalPlayerSourceMatch> = None;
+    for k in ordered_keys {
+        let Some(raw) = map.get(&k) else {
             continue;
         };
         let Some(norm_src) = normalize_player_source(&raw.source) else {
@@ -637,18 +679,30 @@ pub fn load_best_local_player_source(keys: &[String]) -> Option<LocalPlayerSourc
         };
         let replace = match &best {
             None => true,
-            Some(cur) => {
-                candidate.updated_at > cur.updated_at
-                    || (candidate.updated_at == cur.updated_at
-                        && (!candidate.translation_id.is_empty() && cur.translation_id.is_empty()
-                            || (!candidate.preferred_dub.is_empty() && cur.preferred_dub.is_empty())))
+            Some(cur_match) => {
+                let cur = &cur_match.entry;
+                if candidate.updated_at != cur.updated_at {
+                    candidate.updated_at > cur.updated_at
+                } else if candidate.source == cur.source {
+                    (!candidate.translation_id.is_empty() && cur.translation_id.is_empty())
+                        || (!candidate.preferred_dub.is_empty() && cur.preferred_dub.is_empty())
+                } else {
+                    false
+                }
             }
         };
         if replace {
-            best = Some(candidate);
+            best = Some(LocalPlayerSourceMatch {
+                entry: candidate,
+                matched_key: k,
+            });
         }
     }
     best
+}
+
+pub fn load_best_local_player_source(keys: &[String]) -> Option<LocalPlayerSource> {
+    load_best_local_player_source_with_key(keys).map(|m| m.entry)
 }
 
 /// Returns `%APPDATA%\Lainy Anime Tracker` (creating it if needed) so no technical files clutter the Desktop.

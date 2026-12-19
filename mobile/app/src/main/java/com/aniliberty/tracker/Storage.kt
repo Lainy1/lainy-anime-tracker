@@ -428,6 +428,38 @@ object Storage {
         return p.isEmpty() || p == "kodik" || p == "kodik (все озвучки)"
     }
 
+    data class LocalPlayerSourceMatch(
+        val entry: LocalPlayerSource,
+        val matchedKey: String
+    )
+
+    private fun playerSourceKeyPriority(key: String): Int = when {
+        key.startsWith("sh:") -> 0
+        key.startsWith("t:") -> 2
+        else -> 1
+    }
+
+    fun prioritizePlayerSourceKeys(rawKeys: List<String>): List<String> {
+        val shKeys = ArrayList<String>(2)
+        val idKeys = ArrayList<String>(2)
+        val titleKeys = ArrayList<String>(3)
+        for (raw in rawKeys) {
+            val k = raw.trim()
+            if (k.isEmpty() || k == "sh:" || k == "t:") continue
+            val bucket = when (playerSourceKeyPriority(k)) {
+                0 -> shKeys
+                1 -> idKeys
+                else -> titleKeys
+            }
+            if (k !in bucket) bucket.add(k)
+        }
+        val out = ArrayList<String>(shKeys.size + idKeys.size + titleKeys.size)
+        out.addAll(shKeys)
+        out.addAll(idKeys)
+        out.addAll(titleKeys)
+        return out
+    }
+
     fun playerSourceKeys(
         id: Long,
         source: AnimeSource,
@@ -449,7 +481,7 @@ object Storage {
             val titleKey = "t:$normTitle"
             if (titleKey !in keys) keys.add(titleKey)
         }
-        return keys
+        return prioritizePlayerSourceKeys(keys)
     }
 
     fun saveLocalPlayerSource(
@@ -461,7 +493,8 @@ object Storage {
         updatedAt: Long = nowUnix()
     ) {
         val normSrc = normalizePlayerSource(playerSource) ?: return
-        if (keys.isEmpty()) return
+        val orderedKeys = prioritizePlayerSourceKeys(keys)
+        if (orderedKeys.isEmpty()) return
         val cleanDub = if (normSrc == PLAYER_SOURCE_KODIK) {
             val rawDub = preferredDub?.trim().orEmpty()
             if (isGenericKodikDubLabel(rawDub)) "" else rawDub
@@ -482,26 +515,24 @@ object Storage {
                 put("updated_at", safeTs)
             }.toString()
             val editor = context.getSharedPreferences(PLAYER_SOURCE_PREFS, Context.MODE_PRIVATE).edit()
-            for (k in keys) {
-                val trimmed = k.trim()
-                if (trimmed.isNotEmpty()) {
-                    editor.putString(trimmed, payload)
-                }
+            for (k in orderedKeys) {
+                editor.putString(k, payload)
             }
             editor.apply()
         } catch (_: Throwable) {
         }
     }
 
-    fun loadBestLocalPlayerSource(
+    fun loadBestLocalPlayerSourceWithKey(
         context: Context,
         keys: List<String>
-    ): LocalPlayerSource? {
-        if (keys.isEmpty()) return null
+    ): LocalPlayerSourceMatch? {
+        val orderedKeys = prioritizePlayerSourceKeys(keys)
+        if (orderedKeys.isEmpty()) return null
         return try {
             val prefs = context.getSharedPreferences(PLAYER_SOURCE_PREFS, Context.MODE_PRIVATE)
-            var best: LocalPlayerSource? = null
-            for (k in keys) {
+            var best: LocalPlayerSourceMatch? = null
+            for (k in orderedKeys) {
                 val raw = prefs.getString(k, null) ?: continue
                 val obj = try {
                     JSONObject(raw)
@@ -515,14 +546,21 @@ object Storage {
                     translationId = obj.optString("translation_id", "").trim(),
                     updatedAt = obj.optLong("updated_at", 0L).coerceAtLeast(0L)
                 )
-                val cur = best
-                if (cur == null ||
-                    cand.updatedAt > cur.updatedAt ||
-                    (cand.updatedAt == cur.updatedAt &&
-                        ((cand.translationId.isNotEmpty() && cur.translationId.isEmpty()) ||
-                            (cand.preferredDub.isNotEmpty() && cur.preferredDub.isEmpty())))
-                ) {
-                    best = cand
+                val curMatch = best
+                val replace = if (curMatch == null) {
+                    true
+                } else {
+                    val cur = curMatch.entry
+                    when {
+                        cand.updatedAt != cur.updatedAt -> cand.updatedAt > cur.updatedAt
+                        cand.source == cur.source ->
+                            (cand.translationId.isNotEmpty() && cur.translationId.isEmpty()) ||
+                                (cand.preferredDub.isNotEmpty() && cur.preferredDub.isEmpty())
+                        else -> false
+                    }
+                }
+                if (replace) {
+                    best = LocalPlayerSourceMatch(entry = cand, matchedKey = k)
                 }
             }
             best
@@ -530,6 +568,11 @@ object Storage {
             null
         }
     }
+
+    fun loadBestLocalPlayerSource(
+        context: Context,
+        keys: List<String>
+    ): LocalPlayerSource? = loadBestLocalPlayerSourceWithKey(context, keys)?.entry
 
     fun loadWatched(context: Context): MutableList<WatchedEntry> {
         return try {

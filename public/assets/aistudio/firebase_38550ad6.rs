@@ -1,0 +1,2605 @@
+use std::fs;
+use std::io::Read;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::firebase_config::FirebaseConfig;
+use crate::models::WatchedEntry;
+use crate::storage;
+
+const USER_AGENT: &str = concat!("LainyAnimeTracker/", env!("CARGO_PKG_VERSION"));
+pub const CLOUD_BACKEND_URL: &str = "https://functions.yandexcloud.net/d4evspshn7e16uffl7tp";
+const CONNECT_TLS_TIMEOUT_SECS: u64 = 15;
+const READ_TIMEOUT_SECS: u64 = 20;
+const WRITE_TIMEOUT_SECS: u64 = 15;
+const RETRY_DELAYS_MS: [u64; 3] = [700, 1500, 3000];
+pub const AUTH_NETWORK_ERROR_MSG: &str =
+    "Не удалось подключиться к серверу авторизации. Проверьте интернет и повторите попытку";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthSession {
+    pub email: String,
+    pub user_id: String,
+    pub id_token: String,
+    pub refresh_token: String,
+    pub expires_at_unix: u64,
+}
+
+impl AuthSession {
+    pub fn is_expiring_soon(&self) -> bool {
+        now_unix() + 60 >= self.expires_at_unix
+    }
+}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn load_session() -> Option<AuthSession> {
+    let raw = fs::read_to_string(storage::auth_session_path()).ok()?;
+    serde_json::from_str::<AuthSession>(&raw).ok()
+}
+
+pub fn save_session(session: &AuthSession) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(session)
+        .map_err(|e| format!("Ошибка сериализации сессии: {e}"))?;
+    fs::write(storage::auth_session_path(), json.as_bytes())
+        .map_err(|e| format!("Не удалось сохранить сессию: {e}"))
+}
+
+pub fn clear_session() {
+    let _ = fs::remove_file(storage::auth_session_path());
+}
+
+struct Ipv4FallbackResolver {
+    force_ipv4_only: bool,
+}
+
+impl ureq::Resolver for Ipv4FallbackResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+        let mut addrs: Vec<SocketAddr> = netloc.to_socket_addrs()?.collect();
+        if self.force_ipv4_only {
+            let v4: Vec<SocketAddr> = addrs.iter().copied().filter(|a| a.is_ipv4()).collect();
+            if !v4.is_empty() {
+                return Ok(v4);
+            }
+        } else {
+            // Prefer IPv4 before IPv6 to avoid Windows IPv6 blackhole timeouts (os error 10060).
+            addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+        }
+        Ok(addrs)
+    }
+}
+
+fn build_agent(force_ipv4_only: bool) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(CONNECT_TLS_TIMEOUT_SECS))
+        .timeout_read(Duration::from_secs(READ_TIMEOUT_SECS))
+        .timeout_write(Duration::from_secs(WRITE_TIMEOUT_SECS))
+        .resolver(Ipv4FallbackResolver { force_ipv4_only })
+        .user_agent(USER_AGENT)
+        .build()
+}
+
+/// Strips URL query parameters (e.g. `?key=AIzaSy...`) and any Firebase API key tokens
+/// so sensitive keys never appear in UI error messages.
+pub fn sanitize_error_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // Detect URL query start `?` inside an http(s) URL or `key=` parameter
+        if chars[i] == '?' {
+            let tail: String = chars[i + 1..chars.len().min(i + 24)].iter().collect();
+            let tail_lower = tail.to_ascii_lowercase();
+            let lookback_start = i.saturating_sub(80);
+            let lookback: String = chars[lookback_start..i].iter().collect();
+            let in_url = lookback.contains("http://")
+                || lookback.contains("https://")
+                || lookback.contains(".googleapis.com")
+                || tail_lower.starts_with("key=")
+                || tail_lower.contains("aizasy");
+            if in_url {
+                // Skip until whitespace or closing delimiter
+                i += 1;
+                while i < chars.len()
+                    && !chars[i].is_whitespace()
+                    && !matches!(chars[i], '"' | '\'' | ')' | ']' | '>' | ',' | ';')
+                {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        // Also redact bare `AIza...` tokens if present outside a URL query
+        if i + 4 <= chars.len()
+            && chars[i] == 'A'
+            && chars[i + 1] == 'I'
+            && chars[i + 2] == 'z'
+            && chars[i + 3] == 'a'
+        {
+            out.push_str("[hidden]");
+            i += 4;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '-'))
+            {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+pub fn is_network_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("не удалось подключиться")
+        || lower.contains("нет связи с сервером")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("10060")
+        || lower.contains("dns")
+        || lower.contains("connection")
+        || lower.contains("офлайн")
+}
+
+#[derive(Deserialize)]
+struct FirebaseErrorBody {
+    error: Option<FirebaseErrorDetail>,
+}
+
+#[derive(Deserialize)]
+struct FirebaseErrorDetail {
+    message: Option<String>,
+}
+
+fn translate_firebase_error(raw: &str) -> String {
+    let msg = serde_json::from_str::<FirebaseErrorBody>(raw)
+        .ok()
+        .and_then(|b| b.error)
+        .and_then(|e| e.message)
+        .unwrap_or_else(|| raw.to_string());
+
+    let clean_msg = sanitize_error_text(&msg);
+    let code = clean_msg.split(':').next().unwrap_or(&clean_msg).trim();
+    match code {
+        "EMAIL_NOT_FOUND" => "Пользователь с такой почтой не найден.".to_string(),
+        "INVALID_PASSWORD" => "Неверный пароль.".to_string(),
+        "INVALID_LOGIN_CREDENTIALS" => "Неверный Email или пароль.".to_string(),
+        "EMAIL_EXISTS" => "Этот Email уже зарегистрирован.".to_string(),
+        "INVALID_EMAIL" => "Некорректный формат Email.".to_string(),
+        "WEAK_PASSWORD" => "Пароль слишком слабый (минимум 6 символов).".to_string(),
+        "USER_DISABLED" => "Аккаунт отключён.".to_string(),
+        "TOO_MANY_ATTEMPTS_TRY_LATER" => {
+            "Слишком много попыток. Попробуйте позже.".to_string()
+        }
+        "CREDENTIAL_TOO_OLD_LOGIN_AGAIN" => {
+            "Для безопасности сначала выйдите из аккаунта, войдите заново и повторите удаление"
+                .to_string()
+        }
+        _ => format!("Ошибка Firebase: {clean_msg}"),
+    }
+}
+
+enum TransportAttempt {
+    Http(u16, String),
+    RetryableNetwork(String),
+}
+
+fn read_ureq_attempt(res: Result<ureq::Response, ureq::Error>) -> TransportAttempt {
+    match res {
+        Ok(resp) => {
+            let status = resp.status();
+            let mut body = String::new();
+            match resp
+                .into_reader()
+                .take(2 * 1024 * 1024)
+                .read_to_string(&mut body)
+            {
+                Ok(_) => TransportAttempt::Http(status, body),
+                Err(e) => TransportAttempt::RetryableNetwork(sanitize_error_text(&e.to_string())),
+            }
+        }
+        Err(ureq::Error::Status(status, resp)) => {
+            let mut body = String::new();
+            let _ = resp
+                .into_reader()
+                .take(1024 * 1024)
+                .read_to_string(&mut body);
+            TransportAttempt::Http(status, body)
+        }
+        Err(ureq::Error::Transport(t)) => {
+            TransportAttempt::RetryableNetwork(sanitize_error_text(&t.to_string()))
+        }
+    }
+}
+
+fn execute_with_retry<F>(mut make_call: F) -> Result<(u16, String), String>
+where
+    F: FnMut(&ureq::Agent) -> Result<ureq::Response, ureq::Error>,
+{
+    let total_attempts = 1 + RETRY_DELAYS_MS.len();
+    for attempt in 0..total_attempts {
+        // Attempt 0 prefers IPv4; retries force IPv4-only to bypass IPv6 timeouts (os error 10060).
+        let force_ipv4 = attempt > 0;
+        let ag = build_agent(force_ipv4);
+        match read_ureq_attempt(make_call(&ag)) {
+            TransportAttempt::Http(status, body) => return Ok((status, body)),
+            TransportAttempt::RetryableNetwork(_) => {
+                if attempt < RETRY_DELAYS_MS.len() {
+                    thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                }
+            }
+        }
+    }
+    Err(AUTH_NETWORK_ERROR_MSG.to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthResponse {
+    id_token: String,
+    refresh_token: String,
+    expires_in: String,
+    local_id: String,
+    email: Option<String>,
+}
+
+pub fn sign_in(
+    config: &FirebaseConfig,
+    email: &str,
+    password: &str,
+) -> Result<AuthSession, String> {
+    if !config.is_configured() {
+        return Err("Firebase API_KEY и PROJECT_ID не настроены.".to_string());
+    }
+    let url = format!(
+        "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={}",
+        config.api_key
+    );
+    let payload = json!({
+        "email": email.trim(),
+        "password": password,
+        "returnSecureToken": true
+    });
+    let body_str = payload.to_string();
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&body_str)
+    })?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let parsed: AuthResponse =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка разбора ответа входа: {e}"))?;
+    let ttl = parsed.expires_in.parse::<u64>().unwrap_or(3600);
+    Ok(AuthSession {
+        email: parsed.email.unwrap_or_else(|| email.trim().to_string()),
+        user_id: parsed.local_id,
+        id_token: parsed.id_token,
+        refresh_token: parsed.refresh_token,
+        expires_at_unix: now_unix() + ttl,
+    })
+}
+
+pub fn sign_up(
+    config: &FirebaseConfig,
+    email: &str,
+    password: &str,
+) -> Result<AuthSession, String> {
+    if !config.is_configured() {
+        return Err("Firebase API_KEY и PROJECT_ID не настроены.".to_string());
+    }
+    let url = format!(
+        "https://identitytoolkit.googleapis.com/v1/accounts:signUp?key={}",
+        config.api_key
+    );
+    let payload = json!({
+        "email": email.trim(),
+        "password": password,
+        "returnSecureToken": true
+    });
+    let body_str = payload.to_string();
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&body_str)
+    })?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let parsed: AuthResponse = serde_json::from_str(&body)
+        .map_err(|e| format!("Ошибка разбора ответа регистрации: {e}"))?;
+    let ttl = parsed.expires_in.parse::<u64>().unwrap_or(3600);
+    Ok(AuthSession {
+        email: parsed.email.unwrap_or_else(|| email.trim().to_string()),
+        user_id: parsed.local_id,
+        id_token: parsed.id_token,
+        refresh_token: parsed.refresh_token,
+        expires_at_unix: now_unix() + ttl,
+    })
+}
+
+pub fn send_password_reset(config: &FirebaseConfig, email: &str) -> Result<(), String> {
+    if !config.is_configured() {
+        return Err("Firebase API_KEY и PROJECT_ID не настроены.".to_string());
+    }
+    let clean_email = email.trim();
+
+    // 1. Сначала пробуем отправить красивое HTML-письмо через Yandex Cloud Function
+    let cloud_url = format!("{CLOUD_BACKEND_URL}?route=api/auth/reset-password");
+    let cloud_payload = json!({
+        "email": clean_email
+    })
+    .to_string();
+
+    if let Ok((status, body)) = execute_with_retry(|ag| {
+        ag.post(&cloud_url)
+            .set("Content-Type", "application/json")
+            .send_string(&cloud_payload)
+    }) {
+        if (200..300).contains(&status) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                    return Ok(());
+                }
+            }
+        } else if status == 400 || status == 429 {
+            return Err(extract_cloud_error(&body, status));
+        }
+    }
+
+    // 2. Резервный вариант: стандартное письмо Firebase
+    let url = format!(
+        "https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key={}",
+        config.api_key
+    );
+    let payload = json!({
+        "requestType": "PASSWORD_RESET",
+        "email": clean_email
+    });
+    let body_str = payload.to_string();
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&body_str)
+    })?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct RefreshResponse {
+    id_token: String,
+    refresh_token: String,
+    expires_in: String,
+    user_id: String,
+}
+
+pub fn refresh_session(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+) -> Result<AuthSession, String> {
+    let url = format!(
+        "https://securetoken.googleapis.com/v1/token?key={}",
+        config.api_key
+    );
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url).send_form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &session.refresh_token),
+        ])
+    })?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let parsed: RefreshResponse = serde_json::from_str(&body)
+        .map_err(|e| format!("Ошибка обновления токена: {e}"))?;
+    let ttl = parsed.expires_in.parse::<u64>().unwrap_or(3600);
+    Ok(AuthSession {
+        email: session.email.clone(),
+        user_id: parsed.user_id,
+        id_token: parsed.id_token,
+        refresh_token: parsed.refresh_token,
+        expires_at_unix: now_unix() + ttl,
+    })
+}
+
+fn ensure_fresh_session(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+) -> Result<AuthSession, String> {
+    if session.is_expiring_soon() {
+        refresh_session(config, session)
+    } else {
+        Ok(session.clone())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CloudSnapshot {
+    pub entries: Option<Vec<WatchedEntry>>,
+    pub updated_at: u64,
+}
+
+#[derive(Deserialize)]
+struct FirestoreDoc {
+    fields: Option<FirestoreFields>,
+}
+
+#[derive(Deserialize)]
+struct FirestoreFields {
+    watched_json: Option<FirestoreStringVal>,
+    updated_at: Option<FirestoreIntVal>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FirestoreStringVal {
+    string_value: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FirestoreIntVal {
+    integer_value: Option<String>,
+}
+
+fn firestore_doc_url(config: &FirebaseConfig, user_id: &str) -> String {
+    format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/users/{}",
+        config.project_id, user_id
+    )
+}
+
+pub fn fetch_cloud_watched(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+) -> Result<(AuthSession, CloudSnapshot), String> {
+    if !config.is_configured() {
+        return Err("Firebase не настроен.".to_string());
+    }
+    let mut active = ensure_fresh_session(config, session)?;
+    let url = firestore_doc_url(config, &active.user_id);
+
+    let (mut status, mut body) = execute_with_retry(|ag| {
+        ag.get(&url)
+            .set("Authorization", &format!("Bearer {}", active.id_token))
+            .call()
+    })?;
+
+    if status == 401 {
+        active = refresh_session(config, &active)?;
+        let retry = execute_with_retry(|ag| {
+            ag.get(&url)
+                .set("Authorization", &format!("Bearer {}", active.id_token))
+                .call()
+        })?;
+        status = retry.0;
+        body = retry.1;
+    }
+
+    if status == 404 {
+        return Ok((
+            active,
+            CloudSnapshot {
+                entries: None,
+                updated_at: 0,
+            },
+        ));
+    }
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+
+    let doc: FirestoreDoc = serde_json::from_str(&body)
+        .map_err(|e| format!("Ошибка разбора документа Firestore: {e}"))?;
+    let Some(fields) = doc.fields else {
+        return Ok((
+            active,
+            CloudSnapshot {
+                entries: None,
+                updated_at: 0,
+            },
+        ));
+    };
+
+    let updated_at = fields
+        .updated_at
+        .and_then(|v| v.integer_value)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let Some(raw_json) = fields.watched_json.and_then(|v| v.string_value) else {
+        return Ok((
+            active,
+            CloudSnapshot {
+                entries: None,
+                updated_at,
+            },
+        ));
+    };
+
+    let entries = serde_json::from_str::<Vec<WatchedEntry>>(&raw_json)
+        .map_err(|e| format!("Ошибка разбора облачного списка: {e}"))?;
+    Ok((
+        active,
+        CloudSnapshot {
+            entries: Some(entries),
+            updated_at,
+        },
+    ))
+}
+
+pub fn push_cloud_watched(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    entries: &[WatchedEntry],
+    updated_at: u64,
+) -> Result<(AuthSession, u64), String> {
+    if !config.is_configured() {
+        return Err("Firebase не настроен.".to_string());
+    }
+    let mut active = ensure_fresh_session(config, session)?;
+    let url = format!(
+        "{}?updateMask.fieldPaths=watched_json&updateMask.fieldPaths=updated_at",
+        firestore_doc_url(config, &active.user_id)
+    );
+    let ts = if updated_at > 0 { updated_at } else { now_unix() };
+    let watched_json = serde_json::to_string(entries)
+        .map_err(|e| format!("Ошибка сериализации списка: {e}"))?;
+    let payload = json!({
+        "fields": {
+            "watched_json": { "stringValue": watched_json },
+            "updated_at": { "integerValue": ts.to_string() }
+        }
+    });
+
+    let body_str = payload.to_string();
+    let (mut status, mut body) = execute_with_retry(|ag| {
+        ag.patch(&url)
+            .set("Authorization", &format!("Bearer {}", active.id_token))
+            .set("Content-Type", "application/json")
+            .send_string(&body_str)
+    })?;
+
+    if status == 401 {
+        active = refresh_session(config, &active)?;
+        let retry = execute_with_retry(|ag| {
+            ag.patch(&url)
+                .set("Authorization", &format!("Bearer {}", active.id_token))
+                .set("Content-Type", "application/json")
+                .send_string(&body_str)
+        })?;
+        status = retry.0;
+        body = retry.1;
+    }
+
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+
+    Ok((active, ts))
+}
+
+// ===================== v1.7.0: profile, subscription, admin =====================
+
+pub const ADMIN_EMAIL: &str = "aleksandrlapoha53@gmail.com";
+
+pub fn is_admin_email(email: &str) -> bool {
+    email.trim().eq_ignore_ascii_case(ADMIN_EMAIL)
+}
+
+#[derive(Debug, Clone)]
+pub enum AdminGrantError {
+    TokenExpired(String),
+    Failed(String),
+}
+
+fn extract_cloud_error(body: &str, status: u16) -> String {
+    let clean_body = sanitize_error_text(body).trim().to_string();
+    if status == 403 {
+        eprintln!("[cloud] HTTP 403 response body: {clean_body}");
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        let is_app_error = v.get("ok").and_then(|x| x.as_bool()) == Some(false);
+        for key in ["error", "errorMessage", "message", "reason"] {
+            if let Some(msg) = v.get(key).and_then(|x| x.as_str()) {
+                let m = sanitize_error_text(msg).trim().to_string();
+                if !m.is_empty() {
+                    if status == 403 && !is_app_error {
+                        return format!("HTTP 403: {m}");
+                    }
+                    return m;
+                }
+            }
+        }
+    }
+    if !clean_body.is_empty() {
+        let snippet: String = clean_body.chars().take(300).collect();
+        return format!("Сервер вернул ошибку (HTTP {status}): {snippet}");
+    }
+    format!("Сервер вернул ошибку (HTTP {status})")
+}
+
+#[derive(Debug, Clone)]
+pub enum TwoFaCheckResult {
+    Trusted(String),
+    Untrusted(String),
+}
+
+/// POST ?route=api/2fa/check -> checks whether (uid, device_id, IP) is a trusted device
+pub fn check_admin_2fa_trusted(
+    uid: &str,
+    email: &str,
+    device_id: &str,
+) -> Result<TwoFaCheckResult, String> {
+    let url = format!("{CLOUD_BACKEND_URL}?route=api/2fa/check");
+    let payload = json!({
+        "uid": uid.trim(),
+        "email": email.trim().to_lowercase(),
+        "device_id": device_id.trim(),
+    })
+    .to_string();
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&payload)
+    })?;
+    if status >= 400 {
+        return Err(extract_cloud_error(&body, status));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка ответа 2FA check: {e}"))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(extract_cloud_error(&body, status));
+    }
+    if v.get("trusted").and_then(|x| x.as_bool()) == Some(true) {
+        let token = v
+            .get("session_2fa_token")
+            .or_else(|| v.get("token"))
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Сервер не вернул session_2fa_token".to_string())?
+            .to_string();
+        Ok(TwoFaCheckResult::Trusted(token))
+    } else {
+        let reason = v
+            .get("reason")
+            .and_then(|x| x.as_str())
+            .unwrap_or("new_device_or_ip")
+            .to_string();
+        Ok(TwoFaCheckResult::Untrusted(reason))
+    }
+}
+
+/// POST ?route=api/2fa/send -> returns verified admin UID
+pub fn send_admin_2fa_code(email: &str, uid: &str, action: &str) -> Result<String, String> {
+    let url = format!("{CLOUD_BACKEND_URL}?route=api/2fa/send");
+    let payload = json!({
+        "email": email.trim().to_lowercase(),
+        "uid": uid.trim(),
+        "action": action,
+    })
+    .to_string();
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&payload)
+    })?;
+    if status >= 400 {
+        return Err(extract_cloud_error(&body, status));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка ответа 2FA: {e}"))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(extract_cloud_error(&body, status));
+    }
+    let resolved_uid = v
+        .get("uid")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(uid)
+        .to_string();
+    Ok(resolved_uid)
+}
+
+/// POST ?route=api/2fa/verify -> returns session_2fa_token and registers trusted device
+pub fn verify_admin_2fa_code(
+    uid: &str,
+    email: &str,
+    code: &str,
+    device_id: &str,
+    device_name: &str,
+) -> Result<String, String> {
+    let url = format!("{CLOUD_BACKEND_URL}?route=api/2fa/verify");
+    let payload = json!({
+        "uid": uid.trim(),
+        "email": email.trim().to_lowercase(),
+        "code": code.trim(),
+        "device_id": device_id.trim(),
+        "device_name": device_name.trim(),
+    })
+    .to_string();
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&payload)
+    })?;
+    if status >= 400 {
+        return Err(extract_cloud_error(&body, status));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка ответа 2FA: {e}"))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(extract_cloud_error(&body, status));
+    }
+    let token = v
+        .get("session_2fa_token")
+        .or_else(|| v.get("token"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Сервер не вернул session_2fa_token".to_string())?
+        .to_string();
+    Ok(token)
+}
+
+/// POST ?route=api/admin/grant -> grant or revoke subscription using session_2fa_token
+pub fn admin_grant_via_cloud(
+    session_2fa_token: &str,
+    target_email: &str,
+    grant: bool,
+    days: u64,
+    permanent: bool,
+) -> Result<String, AdminGrantError> {
+    let url = format!("{CLOUD_BACKEND_URL}?route=api/admin/grant");
+    let clean_email = target_email.trim().to_lowercase();
+    let payload = if grant {
+        json!({
+            "session_2fa_token": session_2fa_token,
+            "email": clean_email,
+            "action": "grant",
+            "tier": "special",
+            "days": days,
+            "permanent": permanent,
+        })
+    } else {
+        json!({
+            "session_2fa_token": session_2fa_token,
+            "email": clean_email,
+            "action": "revoke",
+        })
+    }
+    .to_string();
+
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
+            .set("Content-Type", "application/json")
+            .set("X-2FA-Token", session_2fa_token)
+            .send_string(&payload)
+    })
+    .map_err(AdminGrantError::Failed)?;
+
+    if status == 401 {
+        return Err(AdminGrantError::TokenExpired(extract_cloud_error(&body, status)));
+    }
+    if status >= 400 {
+        return Err(AdminGrantError::Failed(extract_cloud_error(&body, status)));
+    }
+    let v: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| AdminGrantError::Failed(format!("Ошибка ответа сервера: {e}")))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(AdminGrantError::Failed(extract_cloud_error(&body, status)));
+    }
+    if grant {
+        let label = if permanent {
+            "Навсегда".to_string()
+        } else {
+            format!("{days} дн.")
+        };
+        Ok(format!("Выдан «Специальный» ({label}) для {clean_email}"))
+    } else {
+        Ok(format!("Подписка отозвана у {clean_email}"))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProfileData {
+    #[serde(default)]
+    pub nickname: String,
+    /// base64 of 256x256 JPEG (no data: prefix)
+    #[serde(default)]
+    pub avatar: String,
+    /// "free" | "premium" | "special"
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default)]
+    pub expires_at: u64,
+    #[serde(default)]
+    pub permanent: bool,
+    #[serde(default)]
+    pub is_premium: bool,
+    #[serde(default)]
+    pub hide_watching_status: bool,
+    #[serde(default)]
+    pub notify_new_episodes: bool,
+    #[serde(default)]
+    pub telegram_id: u64,
+    #[serde(default)]
+    pub watch_streak_days: u32,
+    #[serde(default)]
+    pub last_watch_date: String,
+    /// "default" | "cyberpunk_pink" | "emerald" | "gold"
+    #[serde(default)]
+    pub accent_theme: String,
+    /// "none" | "neon_cyber" | "emerald_pulse" | "solar_gold" | "aurora"
+    #[serde(default)]
+    pub avatar_frame: String,
+}
+
+impl ProfileData {
+    pub fn expires_at_ms(&self) -> u64 {
+        crate::models::normalize_timestamp_ms(self.expires_at)
+    }
+
+    pub fn is_premium_active(&self) -> bool {
+        crate::models::is_user_premium(
+            self.is_premium,
+            self.permanent,
+            &self.tier,
+            self.expires_at,
+            crate::models::now_unix_ms(),
+        )
+    }
+
+    /// Effective active tier: "premium" / "special" or "free" when absent/expired.
+    pub fn effective_tier(&self) -> &'static str {
+        if !self.is_premium_active() {
+            return "free";
+        }
+        let t = self.tier.trim().to_lowercase();
+        match t.as_str() {
+            "special" => "special",
+            _ => "premium",
+        }
+    }
+
+    pub fn tier_label(&self) -> &'static str {
+        match self.effective_tier() {
+            "premium" => "Premium",
+            "special" => "Специальный",
+            _ => "Бесплатный",
+        }
+    }
+
+    pub fn days_left(&self) -> Option<u64> {
+        if !self.is_premium_active() || self.permanent {
+            return None;
+        }
+        let exp_ms = self.expires_at_ms();
+        if exp_ms == 0 {
+            return None;
+        }
+        let left_ms = exp_ms.saturating_sub(crate::models::now_unix_ms());
+        Some(left_ms.div_ceil(86_400_000))
+    }
+
+    pub fn effective_accent_theme(&self) -> &str {
+        if !self.is_premium_active() {
+            return "default";
+        }
+        match self.accent_theme.trim() {
+            "cyberpunk_pink" => "cyberpunk_pink",
+            "emerald" => "emerald",
+            "gold" => "gold",
+            _ => "default",
+        }
+    }
+
+    pub fn effective_avatar_frame(&self) -> &str {
+        if !self.is_premium_active() {
+            return "none";
+        }
+        match self.avatar_frame.trim() {
+            "neon_cyber" => "neon_cyber",
+            "emerald_pulse" => "emerald_pulse",
+            "solar_gold" => "solar_gold",
+            "aurora" => "aurora",
+            _ => "none",
+        }
+    }
+
+    /// Updates `watch_streak_days` and `last_watch_date` for a watch event today (UTC YYYY-MM-DD).
+    /// Returns `true` if the streak or date changed and should be persisted to Firestore.
+    pub fn record_watch_today(&mut self) -> bool {
+        let (today, yesterday) = today_and_yesterday_ymd_utc();
+        if self.last_watch_date == today {
+            if self.watch_streak_days == 0 {
+                self.watch_streak_days = 1;
+                return true;
+            }
+            return false;
+        }
+        if self.last_watch_date == yesterday {
+            self.watch_streak_days = self.watch_streak_days.max(1).saturating_add(1);
+        } else {
+            self.watch_streak_days = 1;
+        }
+        self.last_watch_date = today;
+        true
+    }
+}
+
+fn unix_secs_to_ymd_utc(secs: i64) -> String {
+    let days = secs.div_euclid(86400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+pub fn today_and_yesterday_ymd_utc() -> (String, String) {
+    let now = now_unix() as i64;
+    (unix_secs_to_ymd_utc(now), unix_secs_to_ymd_utc(now - 86400))
+}
+
+pub fn profile_cache_path() -> std::path::PathBuf {
+    storage::data_dir().join("profile.json")
+}
+
+pub fn avatar_cache_path() -> std::path::PathBuf {
+    storage::data_dir().join("avatar.jpg")
+}
+
+pub fn load_profile_cache() -> ProfileData {
+    fs::read_to_string(profile_cache_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<ProfileData>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_profile_cache(p: &ProfileData) {
+    if let Ok(s) = serde_json::to_string(p) {
+        let _ = fs::write(profile_cache_path(), s);
+    }
+}
+
+pub fn clear_profile_cache() {
+    let _ = fs::remove_file(profile_cache_path());
+    let _ = fs::remove_file(avatar_cache_path());
+}
+
+/// Authorized Firestore/REST call with auto refresh on 401.
+fn authed_call(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+) -> Result<(AuthSession, u16, String), String> {
+    if !config.is_configured() {
+        return Err("Firebase не настроен.".to_string());
+    }
+    let mut active = ensure_fresh_session(config, session)?;
+    let do_call = |token: &str| {
+        execute_with_retry(|ag| {
+            let req = ag
+                .request(method, url)
+                .set("Authorization", &format!("Bearer {token}"))
+                .set("Content-Type", "application/json");
+            match body {
+                Some(b) => req.send_string(b),
+                None => req.call(),
+            }
+        })
+    };
+    let (mut status, mut resp) = do_call(&active.id_token)?;
+    if status == 401 {
+        active = refresh_session(config, &active)?;
+        let retry = do_call(&active.id_token)?;
+        status = retry.0;
+        resp = retry.1;
+    }
+    Ok((active, status, resp))
+}
+
+fn fv_string(fields: &serde_json::Value, key: &str) -> Option<String> {
+    fields
+        .get(key)?
+        .get("stringValue")?
+        .as_str()
+        .map(|s| s.to_string())
+}
+
+fn parse_iso8601_to_unix_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    // Expect at least "YYYY-MM-DDTHH:MM:SS"
+    if s.len() < 19 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
+        || bytes[13] != b':' || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let minute: i64 = s[14..16].parse().ok()?;
+    let second: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let mut rest = &s[19..];
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits: String = after_dot.chars().take_while(|c| c.is_ascii_digit()).collect();
+        rest = &after_dot[digits.len()..];
+        if !digits.is_empty() {
+            let ms_str = match digits.len() {
+                1 => format!("{digits}00"),
+                2 => format!("{digits}0"),
+                _ => digits[0..3].to_string(),
+            };
+            millis = ms_str.parse::<i64>().unwrap_or(0);
+        }
+    }
+    let tz_offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else if (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 6 && rest.as_bytes()[3] == b':' {
+        let sign: i64 = if rest.starts_with('+') { 1 } else { -1 };
+        let tz_h: i64 = rest[1..3].parse().ok()?;
+        let tz_m: i64 = rest[4..6].parse().ok()?;
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        0
+    };
+    // Howard Hinnant civil_from_days inverse: days since 1970-01-01
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + hour * 3600 + minute * 60 + second - tz_offset_secs;
+    if secs < 0 {
+        return None;
+    }
+    Some((secs as u64).saturating_mul(1000).saturating_add(millis.max(0) as u64))
+}
+
+fn parse_numeric_u64_str(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(n) = trimmed.parse::<u64>() {
+        return Some(n);
+    }
+    if let Ok(f) = trimmed.parse::<f64>() {
+        if f.is_finite() && f >= 0.0 {
+            return Some(f as u64);
+        }
+    }
+    None
+}
+
+fn fv_int(fields: &serde_json::Value, key: &str) -> Option<u64> {
+    let field = fields.get(key)?;
+    if let Some(v) = field.get("integerValue") {
+        if let Some(n) = v
+            .as_str()
+            .and_then(parse_numeric_u64_str)
+            .or_else(|| v.as_u64())
+        {
+            return Some(n);
+        }
+    }
+    if let Some(v) = field.get("doubleValue") {
+        if let Some(f) = v.as_f64().filter(|f| f.is_finite() && *f >= 0.0) {
+            return Some(f as u64);
+        }
+        if let Some(n) = v.as_str().and_then(parse_numeric_u64_str) {
+            return Some(n);
+        }
+    }
+    if let Some(v) = field.get("timestampValue") {
+        if let Some(ms) = v.as_str().and_then(parse_iso8601_to_unix_ms) {
+            return Some(ms);
+        }
+    }
+    if let Some(v) = field.get("stringValue") {
+        if let Some(s) = v.as_str() {
+            if let Some(n) = parse_numeric_u64_str(s) {
+                return Some(n);
+            }
+            if let Some(ms) = parse_iso8601_to_unix_ms(s) {
+                return Some(ms);
+            }
+        }
+    }
+    None
+}
+
+fn fv_timestamp_ms(fields: &serde_json::Value, key: &str) -> Option<u64> {
+    fv_int(fields, key).map(crate::models::normalize_timestamp_ms)
+}
+
+fn fv_bool(fields: &serde_json::Value, key: &str) -> Option<bool> {
+    let field = fields.get(key)?;
+    if let Some(b) = field.get("booleanValue").and_then(|v| v.as_bool()) {
+        return Some(b);
+    }
+    if let Some(s) = field.get("stringValue").and_then(|v| v.as_str()) {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => return Some(true),
+            "false" | "0" | "no" => return Some(false),
+            _ => {}
+        }
+    }
+    if let Some(n) = field
+        .get("integerValue")
+        .and_then(|v| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()).or_else(|| v.as_i64()))
+    {
+        return Some(n != 0);
+    }
+    None
+}
+
+fn parse_profile_fields(fields: &serde_json::Value) -> ProfileData {
+    ProfileData {
+        nickname: fv_string(fields, "nickname").unwrap_or_default(),
+        avatar: fv_string(fields, "avatar").unwrap_or_default(),
+        tier: fv_string(fields, "subscription_tier").unwrap_or_default(),
+        expires_at: fv_timestamp_ms(fields, "subscription_expires_at").unwrap_or(0),
+        permanent: fv_bool(fields, "subscription_permanent").unwrap_or(false),
+        is_premium: fv_bool(fields, "is_premium").unwrap_or(false),
+        hide_watching_status: fv_bool(fields, "hide_watching_status").unwrap_or(false),
+        notify_new_episodes: fv_bool(fields, "notify_new_episodes").unwrap_or(false),
+        telegram_id: fv_int(fields, "telegram_id").unwrap_or(0),
+        watch_streak_days: fv_int(fields, "watch_streak_days").unwrap_or(0) as u32,
+        last_watch_date: fv_string(fields, "last_watch_date").unwrap_or_default(),
+        accent_theme: fv_string(fields, "accent_theme").unwrap_or_default(),
+        avatar_frame: fv_string(fields, "avatar_frame").unwrap_or_default(),
+    }
+}
+
+pub fn fetch_profile(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+) -> Result<(AuthSession, ProfileData), String> {
+    let url = firestore_doc_url(config, &session.user_id);
+    let (active, status, body) = authed_call(config, session, "GET", &url, None)?;
+    if status == 404 {
+        crate::debug_log(&format!(
+            "[LainyPremium] fetch_profile uid={} status=404 (default free) effectivePremium=false",
+            session.user_id
+        ));
+        return Ok((active, ProfileData::default()));
+    }
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let doc: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка разбора профиля: {e}"))?;
+    let fields_opt = doc.get("fields");
+    let profile = fields_opt
+        .map(parse_profile_fields)
+        .unwrap_or_default();
+    let raw_is_prem = fields_opt
+        .and_then(|f| f.get("is_premium"))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let raw_tier = fields_opt
+        .and_then(|f| f.get("subscription_tier"))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let raw_perm = fields_opt
+        .and_then(|f| f.get("subscription_permanent"))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let raw_exp = fields_opt
+        .and_then(|f| f.get("subscription_expires_at"))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let now_ms = crate::models::now_unix_ms();
+    let effective_premium = crate::models::is_user_premium(
+        profile.is_premium,
+        profile.permanent,
+        &profile.tier,
+        profile.expires_at,
+        now_ms,
+    );
+    crate::debug_log(&format!(
+        "[LainyPremium] fetch_profile uid={} raw_is_premium={} parsed_is_premium={} raw_tier={} parsed_tier='{}' raw_permanent={} parsed_permanent={} raw_expires_at={} parsed_expires_at_ms={} now_ms={} effectivePremium={}",
+        session.user_id,
+        raw_is_prem,
+        profile.is_premium,
+        raw_tier,
+        profile.tier,
+        raw_perm,
+        profile.permanent,
+        raw_exp,
+        profile.expires_at_ms(),
+        now_ms,
+        effective_premium,
+    ));
+    Ok((active, profile))
+}
+
+/// Writes only nickname / avatar / email (never subscription fields).
+pub fn push_profile_fields(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    nickname: Option<&str>,
+    avatar_b64: Option<&str>,
+) -> Result<AuthSession, String> {
+    let mut mask = vec!["email".to_string()];
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "email".into(),
+        json!({ "stringValue": session.email.trim().to_lowercase() }),
+    );
+    if let Some(n) = nickname {
+        mask.push("nickname".into());
+        fields.insert("nickname".into(), json!({ "stringValue": n }));
+        mask.push("nickname_lower".into());
+        fields.insert(
+            "nickname_lower".into(),
+            json!({ "stringValue": n.trim().to_lowercase() }),
+        );
+    }
+    if let Some(a) = avatar_b64 {
+        mask.push("avatar".into());
+        fields.insert("avatar".into(), json!({ "stringValue": a }));
+    }
+    let query = mask
+        .iter()
+        .map(|m| format!("updateMask.fieldPaths={m}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let url = format!("{}?{}", firestore_doc_url(config, &session.user_id), query);
+    let payload = json!({ "fields": serde_json::Value::Object(fields) }).to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+/// Saves `hide_watching_status` in `users/{uid}` and clears `current_watching` when enabling stealth mode.
+pub fn push_hide_watching_status(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    hide: bool,
+) -> Result<AuthSession, String> {
+    let mut mask = vec!["hide_watching_status"];
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "hide_watching_status".into(),
+        json!({ "booleanValue": hide }),
+    );
+    if hide {
+        mask.push("current_watching");
+        fields.insert("current_watching".into(), json!({ "nullValue": null }));
+    }
+    let query = mask
+        .iter()
+        .map(|m| format!("updateMask.fieldPaths={m}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let url = format!("{}?{}", firestore_doc_url(config, &session.user_id), query);
+    let payload = json!({ "fields": serde_json::Value::Object(fields) }).to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+/// Saves `notify_new_episodes` and `telegram_id` in `users/{uid}`.
+pub fn push_telegram_notify_settings(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    notify: bool,
+    telegram_id: u64,
+) -> Result<AuthSession, String> {
+    let mut mask = vec!["notify_new_episodes"];
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "notify_new_episodes".into(),
+        json!({ "booleanValue": notify }),
+    );
+    if telegram_id > 0 {
+        mask.push("telegram_id");
+        fields.insert(
+            "telegram_id".into(),
+            json!({ "integerValue": telegram_id.to_string() }),
+        );
+    }
+    let query = mask
+        .iter()
+        .map(|m| format!("updateMask.fieldPaths={m}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let url = format!("{}?{}", firestore_doc_url(config, &session.user_id), query);
+    let payload = json!({ "fields": serde_json::Value::Object(fields) }).to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+/// Saves `watch_streak_days` and `last_watch_date` (`YYYY-MM-DD`) in `users/{uid}`.
+pub fn push_watch_streak(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    streak_days: u32,
+    last_watch_date: &str,
+) -> Result<AuthSession, String> {
+    let url = format!(
+        "{}?updateMask.fieldPaths=watch_streak_days&updateMask.fieldPaths=last_watch_date",
+        firestore_doc_url(config, &session.user_id)
+    );
+    let payload = json!({
+        "fields": {
+            "watch_streak_days": { "integerValue": streak_days.to_string() },
+            "last_watch_date": { "stringValue": last_watch_date }
+        }
+    })
+    .to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+/// Saves Premium cosmetic preferences (`accent_theme` and `avatar_frame`) in `users/{uid}`.
+pub fn push_premium_cosmetics(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    accent_theme: &str,
+    avatar_frame: &str,
+) -> Result<AuthSession, String> {
+    let url = format!(
+        "{}?updateMask.fieldPaths=accent_theme&updateMask.fieldPaths=avatar_frame",
+        firestore_doc_url(config, &session.user_id)
+    );
+    let payload = json!({
+        "fields": {
+            "accent_theme": { "stringValue": accent_theme },
+            "avatar_frame": { "stringValue": avatar_frame }
+        }
+    })
+    .to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+/// POST ?route=api/promo/redeem -> activates a promo code via Yandex Cloud Function (Firebase Admin SDK)
+pub fn redeem_promo_code(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    code: &str,
+) -> Result<(AuthSession, String), String> {
+    let clean_code = code.trim().to_uppercase();
+    if clean_code.is_empty() {
+        return Err("Введите промокод.".to_string());
+    }
+    if session.refresh_token.trim().is_empty() {
+        return Err("Сессия Firebase устарела. Перезайдите в аккаунт.".to_string());
+    }
+
+    // Always force-refresh Firebase Auth idToken via securetoken.googleapis.com/v1/token before promo activation
+    let mut active = refresh_session(config, session)?;
+    let url = format!("{CLOUD_BACKEND_URL}?route=api/promo/redeem");
+
+    let send_promo_request = |sess: &AuthSession, include_bearer_header: bool| -> Result<(u16, String), String> {
+        let payload = json!({
+            "code": clean_code,
+            "id_token": sess.id_token,
+        })
+        .to_string();
+        execute_with_retry(|ag| {
+            let mut req = ag
+                .post(&url)
+                .set("Content-Type", "application/json")
+                .set("X-Firebase-Token", &sess.id_token);
+            if include_bearer_header {
+                req = req.set("Authorization", &format!("Bearer {}", sess.id_token));
+            }
+            req.send_string(&payload)
+        })
+    };
+
+    let (mut status, mut body) = send_promo_request(&active, true)?;
+
+    // Yandex Cloud Functions gateway rejects non-IAM `Authorization: Bearer <firebase_jwt>` with HTTP 403.
+    // If 403 is not a business-logic JSON response from our handler (`{"ok": false, ...}`), retry using X-Firebase-Token + body.id_token.
+    if status == 403 {
+        let clean_body = sanitize_error_text(&body);
+        eprintln!("[promo/redeem] HTTP 403 with Authorization header: {clean_body}");
+        let is_app_json_rejection = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("ok").and_then(|x| x.as_bool()))
+            == Some(false);
+        if !is_app_json_rejection {
+            let retry = send_promo_request(&active, false)?;
+            status = retry.0;
+            body = retry.1;
+        }
+    }
+
+    if status == 401 {
+        active = refresh_session(config, &active)?;
+        let retry = send_promo_request(&active, true)?;
+        status = retry.0;
+        body = retry.1;
+        if status == 403 {
+            let is_app_json_rejection = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("ok").and_then(|x| x.as_bool()))
+                == Some(false);
+            if !is_app_json_rejection {
+                let retry2 = send_promo_request(&active, false)?;
+                status = retry2.0;
+                body = retry2.1;
+            }
+        }
+    }
+
+    if status == 403 {
+        let clean_body = sanitize_error_text(&body).trim().to_string();
+        eprintln!("[promo/redeem] Final HTTP 403 body: {clean_body}");
+        return Err(extract_cloud_error(&body, status));
+    }
+    if status >= 400 {
+        return Err(extract_cloud_error(&body, status));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка ответа сервера: {e}"))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(extract_cloud_error(&body, status));
+    }
+    let msg = v
+        .get("message")
+        .and_then(|x| x.as_str())
+        .unwrap_or("Промокод успешно активирован!")
+        .to_string();
+    Ok((active, msg))
+}
+
+/// POST ?route=api/promo/create -> admin generates a promo code (days, max_uses: 1 = one-time, 0 = unlimited)
+pub fn create_promo_code_via_cloud(
+    session_2fa_token: &str,
+    days: u64,
+    max_uses: u32,
+) -> Result<String, AdminGrantError> {
+    let url = format!("{CLOUD_BACKEND_URL}?route=api/promo/create");
+    let payload = json!({
+        "session_2fa_token": session_2fa_token,
+        "days": days,
+        "max_uses": max_uses,
+    })
+    .to_string();
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
+            .set("Content-Type", "application/json")
+            .set("X-2FA-Token", session_2fa_token)
+            .send_string(&payload)
+    })
+    .map_err(AdminGrantError::Failed)?;
+    if status == 401 {
+        return Err(AdminGrantError::TokenExpired(extract_cloud_error(&body, status)));
+    }
+    if status >= 400 {
+        return Err(AdminGrantError::Failed(extract_cloud_error(&body, status)));
+    }
+    let v: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| AdminGrantError::Failed(format!("Ошибка ответа сервера: {e}")))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(AdminGrantError::Failed(extract_cloud_error(&body, status)));
+    }
+    let code = v
+        .get("code")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AdminGrantError::Failed("Сервер не вернул промокод".to_string()))?
+        .to_string();
+    Ok(code)
+}
+
+/// POST ?route=api/promo/delete -> admin deletes a promo code from Firestore `promo_codes`
+pub fn delete_promo_code_via_cloud(
+    session_2fa_token: &str,
+    code: &str,
+) -> Result<String, AdminGrantError> {
+    let clean_code = code.trim().to_uppercase();
+    if clean_code.is_empty() {
+        return Err(AdminGrantError::Failed("Введите промокод для удаления.".to_string()));
+    }
+    let url = format!("{CLOUD_BACKEND_URL}?route=api/promo/delete");
+    let payload = json!({
+        "session_2fa_token": session_2fa_token,
+        "code": clean_code,
+    })
+    .to_string();
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
+            .set("Content-Type", "application/json")
+            .set("X-2FA-Token", session_2fa_token)
+            .send_string(&payload)
+    })
+    .map_err(AdminGrantError::Failed)?;
+    if status == 401 {
+        return Err(AdminGrantError::TokenExpired(extract_cloud_error(&body, status)));
+    }
+    if status >= 400 {
+        return Err(AdminGrantError::Failed(extract_cloud_error(&body, status)));
+    }
+    let v: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| AdminGrantError::Failed(format!("Ошибка ответа сервера: {e}")))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(AdminGrantError::Failed(extract_cloud_error(&body, status)));
+    }
+    let msg = v
+        .get("message")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Промокод {clean_code} удалён."));
+    Ok(msg)
+}
+
+/// Admin: find a user's uid by email field (structured runQuery on `users`).
+pub fn lookup_uid_by_email(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    email: &str,
+) -> Result<(AuthSession, Option<String>), String> {
+    let url = format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents:runQuery",
+        config.project_id
+    );
+    let payload = json!({
+        "structuredQuery": {
+            "from": [{ "collectionId": "users" }],
+            "where": { "fieldFilter": {
+                "field": { "fieldPath": "email" },
+                "op": "EQUAL",
+                "value": { "stringValue": email.trim().to_lowercase() }
+            }},
+            "limit": 1
+        }
+    })
+    .to_string();
+    let (active, status, body) = authed_call(config, session, "POST", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let arr: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка разбора поиска: {e}"))?;
+    let uid = arr
+        .as_array()
+        .and_then(|a| {
+            a.iter().find_map(|item| {
+                item.get("document")?
+                    .get("name")?
+                    .as_str()
+                    .and_then(|n| n.rsplit('/').next())
+                    .map(|s| s.to_string())
+            })
+        });
+    Ok((active, uid))
+}
+
+/// Admin: grant ("special") or revoke ("free") subscription on another user's doc.
+pub fn admin_set_subscription(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    target_uid: &str,
+    tier: &str,
+    expires_at: u64,
+    permanent: bool,
+) -> Result<AuthSession, String> {
+    let url = format!(
+        "{}?updateMask.fieldPaths=subscription_tier&updateMask.fieldPaths=subscription_expires_at&updateMask.fieldPaths=subscription_permanent&updateMask.fieldPaths=granted_by",
+        firestore_doc_url(config, target_uid)
+    );
+    let payload = json!({ "fields": {
+        "subscription_tier": { "stringValue": tier },
+        "subscription_expires_at": { "integerValue": expires_at.to_string() },
+        "subscription_permanent": { "booleanValue": permanent },
+        "granted_by": { "stringValue": ADMIN_EMAIL }
+    }})
+    .to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+/// POST {api}/create-payment -> (confirmation_url, payment_id)
+pub fn create_payment(
+    api_url: &str,
+    session: &AuthSession,
+    plan: &str,
+    return_url: &str,
+) -> Result<(String, String), String> {
+    let url = format!("{}/create-payment", api_url.trim_end_matches('/'));
+    let payload = json!({
+        "uid": session.user_id,
+        "email": session.email.trim().to_lowercase(),
+        "plan": plan,
+        "return_url": return_url
+    })
+    .to_string();
+    let (status, body) = execute_with_retry(|ag| {
+        ag.post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&payload)
+    })?;
+    if status >= 400 {
+        return Err(format!("Платёжный сервис вернул ошибку ({status}): {body}"));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка ответа платёжного сервиса: {e}"))?;
+    let conf = v
+        .get("confirmation_url")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "В ответе нет confirmation_url".to_string())?
+        .to_string();
+    let pid = v
+        .get("payment_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    Ok((conf, pid))
+}
+
+// ===================== v1.8.0: friends & live watching status =====================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CurrentWatchingInfo {
+    pub title: String,
+    pub episode: u32,
+    pub episodes_total: u32,
+    pub poster_url: String,
+    pub updated_at: u64,
+    pub shikimori_id: u64,
+    pub anime_id: u64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FriendWatchingItem {
+    pub title: String,
+    pub current_episode: u32,
+    pub episodes_total: u32,
+    pub poster_url: String,
+    pub shikimori_id: u64,
+    pub anime_id: u64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FriendProfile {
+    pub uid: String,
+    pub nickname: String,
+    pub email: String,
+    pub avatar_b64: String,
+    pub avatar_url: String,
+    pub is_premium: bool,
+    pub tier: String,
+    pub last_seen: u64,
+    /// "accepted" | "pending_in" | "pending_out" | "" (search result)
+    pub status: String,
+    pub created_at: u64,
+    pub hide_watching_status: bool,
+    pub current_watching: Option<CurrentWatchingInfo>,
+    pub watching_list: Vec<FriendWatchingItem>,
+    pub all_entries: Vec<WatchedEntry>,
+    pub avatar_frame: String,
+    pub watch_streak_days: u32,
+}
+
+impl FriendProfile {
+    pub fn display_name(&self) -> &str {
+        let n = self.nickname.trim();
+        if !n.is_empty() {
+            n
+        } else if !self.email.trim().is_empty() {
+            self.email.trim()
+        } else {
+            &self.uid
+        }
+    }
+
+    pub fn is_online_recently(&self) -> bool {
+        let now = now_unix();
+        self.last_seen > 0 && now.saturating_sub(self.last_seen) <= 900
+    }
+}
+
+fn firestore_friend_doc_url(config: &FirebaseConfig, uid: &str, friend_uid: &str) -> String {
+    format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/users/{}/friends/{}",
+        config.project_id, uid, friend_uid
+    )
+}
+
+fn firestore_friends_col_url(config: &FirebaseConfig, uid: &str) -> String {
+    format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/users/{}/friends?pageSize=100",
+        config.project_id, uid
+    )
+}
+
+fn build_watching_items(entries: &[WatchedEntry]) -> Vec<FriendWatchingItem> {
+    entries
+        .iter()
+        .filter(|e| crate::models::normalize_status(&e.status) == crate::models::STATUS_WATCHING)
+        .take(10)
+        .map(|e| FriendWatchingItem {
+            title: e.title.clone(),
+            current_episode: e.current_episode,
+            episodes_total: e.effective_total_episodes(),
+            poster_url: e
+                .poster_url
+                .clone()
+                .or_else(|| e.thumb_url.clone())
+                .unwrap_or_default(),
+            shikimori_id: e.shikimori_id.unwrap_or(0),
+            anime_id: e.id,
+            source: match e.source {
+                crate::models::AnimeSource::Shikimori => "Shikimori".to_string(),
+                crate::models::AnimeSource::AniLiberty => "AniLiberty".to_string(),
+            },
+        })
+        .collect()
+}
+
+pub const LAST_SEEN_THROTTLE_SECS: u64 = 300;
+
+static LAST_SEEN_PUSHED_AT: AtomicU64 = AtomicU64::new(0);
+
+pub fn reset_last_seen_throttle() {
+    LAST_SEEN_PUSHED_AT.store(0, Ordering::Relaxed);
+}
+
+fn try_claim_last_seen(now: u64) -> Option<u64> {
+    loop {
+        let prev = LAST_SEEN_PUSHED_AT.load(Ordering::Acquire);
+        if prev > 0 && now.saturating_sub(prev) < LAST_SEEN_THROTTLE_SECS {
+            return None;
+        }
+        if LAST_SEEN_PUSHED_AT
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Some(prev);
+        }
+    }
+}
+
+fn rollback_last_seen(claimed_now: u64, prev: u64) {
+    let _ = LAST_SEEN_PUSHED_AT.compare_exchange(
+        claimed_now,
+        prev,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
+
+fn build_public_status_fields(
+    session: &AuthSession,
+    profile: &ProfileData,
+    entries: &[WatchedEntry],
+    explicit_current: Option<CurrentWatchingInfo>,
+    now: u64,
+    include_last_seen: bool,
+    include_is_premium: bool,
+    mask: &mut Vec<&'static str>,
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    let watching_items = build_watching_items(entries);
+
+    let current = if profile.hide_watching_status {
+        None
+    } else {
+        explicit_current.or_else(|| {
+            watching_items.first().map(|w| CurrentWatchingInfo {
+                title: w.title.clone(),
+                episode: w.current_episode,
+                episodes_total: w.episodes_total,
+                poster_url: w.poster_url.clone(),
+                updated_at: now,
+                shikimori_id: w.shikimori_id,
+                anime_id: w.anime_id,
+                source: w.source.clone(),
+            })
+        })
+    };
+
+    let nick = profile.nickname.trim();
+    for key in [
+        "email",
+        "hide_watching_status",
+        "current_watching",
+        "watching_list",
+    ] {
+        if !mask.contains(&key) {
+            mask.push(key);
+        }
+    }
+    if include_is_premium && !mask.contains(&"is_premium") {
+        mask.push("is_premium");
+    }
+    if include_last_seen && !mask.contains(&"last_seen") {
+        mask.push("last_seen");
+    }
+
+    fields.insert(
+        "email".into(),
+        json!({ "stringValue": session.email.trim().to_lowercase() }),
+    );
+    if !nick.is_empty() {
+        if !mask.contains(&"nickname") {
+            mask.push("nickname");
+        }
+        if !mask.contains(&"nickname_lower") {
+            mask.push("nickname_lower");
+        }
+        fields.insert("nickname".into(), json!({ "stringValue": nick }));
+        fields.insert(
+            "nickname_lower".into(),
+            json!({ "stringValue": nick.to_lowercase() }),
+        );
+    }
+    if include_is_premium {
+        fields.insert(
+            "is_premium".into(),
+            json!({ "booleanValue": profile.is_premium_active() }),
+        );
+    }
+    if include_last_seen {
+        fields.insert("last_seen".into(), json!({ "integerValue": now.to_string() }));
+    }
+    fields.insert(
+        "hide_watching_status".into(),
+        json!({ "booleanValue": profile.hide_watching_status }),
+    );
+
+    if let Some(cw) = current {
+        fields.insert(
+            "current_watching".into(),
+            json!({
+                "mapValue": {
+                    "fields": {
+                        "title": { "stringValue": cw.title },
+                        "episode": { "integerValue": cw.episode.to_string() },
+                        "episodes_total": { "integerValue": cw.episodes_total.to_string() },
+                        "poster_url": { "stringValue": cw.poster_url },
+                        "updated_at": { "integerValue": (if cw.updated_at > 0 { cw.updated_at } else { now }).to_string() },
+                        "shikimori_id": { "integerValue": cw.shikimori_id.to_string() },
+                        "anime_id": { "integerValue": cw.anime_id.to_string() },
+                        "source": { "stringValue": cw.source }
+                    }
+                }
+            }),
+        );
+    } else {
+        fields.insert("current_watching".into(), json!({ "nullValue": null }));
+    }
+
+    let arr_vals: Vec<serde_json::Value> = watching_items
+        .into_iter()
+        .map(|w| {
+            json!({
+                "mapValue": {
+                    "fields": {
+                        "title": { "stringValue": w.title },
+                        "current_episode": { "integerValue": w.current_episode.to_string() },
+                        "episodes_total": { "integerValue": w.episodes_total.to_string() },
+                        "poster_url": { "stringValue": w.poster_url },
+                        "shikimori_id": { "integerValue": w.shikimori_id.to_string() },
+                        "anime_id": { "integerValue": w.anime_id.to_string() },
+                        "source": { "stringValue": w.source }
+                    }
+                }
+            })
+        })
+        .collect();
+    fields.insert(
+        "watching_list".into(),
+        json!({ "arrayValue": { "values": arr_vals } }),
+    );
+}
+
+pub fn push_cloud_watched_and_status(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    profile: &ProfileData,
+    entries: &[WatchedEntry],
+    updated_at: u64,
+    explicit_current: Option<CurrentWatchingInfo>,
+    include_is_premium: bool,
+) -> Result<(AuthSession, u64), String> {
+    if !config.is_configured() {
+        return Err("Firebase не настроен.".to_string());
+    }
+    let now = now_unix();
+    let ts = if updated_at > 0 { updated_at } else { now };
+    let claimed_last_seen_prev = try_claim_last_seen(now);
+    let include_last_seen = claimed_last_seen_prev.is_some();
+    let watched_json = match serde_json::to_string(entries) {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(prev) = claimed_last_seen_prev {
+                rollback_last_seen(now, prev);
+            }
+            return Err(format!("Ошибка сериализации списка: {e}"));
+        }
+    };
+
+    let mut mask = vec!["watched_json", "updated_at"];
+    let mut fields = serde_json::Map::new();
+    fields.insert("watched_json".into(), json!({ "stringValue": watched_json }));
+    fields.insert("updated_at".into(), json!({ "integerValue": ts.to_string() }));
+
+    build_public_status_fields(
+        session,
+        profile,
+        entries,
+        explicit_current,
+        now,
+        include_last_seen,
+        include_is_premium,
+        &mut mask,
+        &mut fields,
+    );
+
+    let query = mask
+        .iter()
+        .map(|m| format!("updateMask.fieldPaths={m}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let url = format!("{}?{}", firestore_doc_url(config, &session.user_id), query);
+    let payload = json!({ "fields": serde_json::Value::Object(fields) }).to_string();
+    let (active, status, body) = match authed_call(config, session, "PATCH", &url, Some(&payload)) {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(prev) = claimed_last_seen_prev {
+                rollback_last_seen(now, prev);
+            }
+            return Err(err);
+        }
+    };
+    if status >= 400 {
+        if let Some(prev) = claimed_last_seen_prev {
+            rollback_last_seen(now, prev);
+        }
+        return Err(translate_firebase_error(&body));
+    }
+    Ok((active, ts))
+}
+
+pub fn push_public_status(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    profile: &ProfileData,
+    entries: &[WatchedEntry],
+    explicit_current: Option<CurrentWatchingInfo>,
+    include_is_premium: bool,
+) -> Result<AuthSession, String> {
+    let now = now_unix();
+    let claimed_last_seen_prev = try_claim_last_seen(now);
+    let include_last_seen = claimed_last_seen_prev.is_some();
+    if explicit_current.is_none() && !include_last_seen {
+        return Ok(session.clone());
+    }
+
+    let mut mask = Vec::new();
+    let mut fields = serde_json::Map::new();
+    build_public_status_fields(
+        session,
+        profile,
+        entries,
+        explicit_current,
+        now,
+        include_last_seen,
+        include_is_premium,
+        &mut mask,
+        &mut fields,
+    );
+
+    let query = mask
+        .iter()
+        .map(|m| format!("updateMask.fieldPaths={m}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let url = format!("{}?{}", firestore_doc_url(config, &session.user_id), query);
+    let payload = json!({ "fields": serde_json::Value::Object(fields) }).to_string();
+    let (active, status, body) = match authed_call(config, session, "PATCH", &url, Some(&payload)) {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(prev) = claimed_last_seen_prev {
+                rollback_last_seen(now, prev);
+            }
+            return Err(err);
+        }
+    };
+    if status >= 400 {
+        if let Some(prev) = claimed_last_seen_prev {
+            rollback_last_seen(now, prev);
+        }
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+fn parse_friend_user_doc(
+    uid: String,
+    fields: &serde_json::Value,
+    status: String,
+    created_at: u64,
+) -> FriendProfile {
+    let profile = parse_profile_fields(fields);
+    let tier = profile.effective_tier().to_string();
+    let is_prem = fv_bool(fields, "is_premium").unwrap_or_else(|| profile.is_premium_active())
+        || profile.is_premium_active();
+    let hide_watching_status =
+        profile.hide_watching_status || fv_bool(fields, "hide_watching_status").unwrap_or(false);
+    let current_watching = if hide_watching_status {
+        None
+    } else {
+        fields
+            .get("current_watching")
+            .and_then(|v| v.get("mapValue"))
+            .and_then(|m| m.get("fields"))
+            .and_then(|f| {
+                let title = fv_string(f, "title").unwrap_or_default();
+                if title.trim().is_empty() {
+                    None
+                } else {
+                    Some(CurrentWatchingInfo {
+                        title,
+                        episode: fv_int(f, "episode").unwrap_or(0) as u32,
+                        episodes_total: fv_int(f, "episodes_total").unwrap_or(0) as u32,
+                        poster_url: fv_string(f, "poster_url").unwrap_or_default(),
+                        updated_at: fv_int(f, "updated_at").unwrap_or(0),
+                        shikimori_id: fv_int(f, "shikimori_id").unwrap_or(0),
+                        anime_id: fv_int(f, "anime_id").unwrap_or(0),
+                        source: fv_string(f, "source").unwrap_or_else(|| "AniLiberty".to_string()),
+                    })
+                }
+            })
+    };
+
+    let mut watching_list = Vec::new();
+    if let Some(vals) = fields
+        .get("watching_list")
+        .and_then(|v| v.get("arrayValue"))
+        .and_then(|a| a.get("values"))
+        .and_then(|v| v.as_array())
+    {
+        for item in vals {
+            if let Some(f) = item.get("mapValue").and_then(|m| m.get("fields")) {
+                let title = fv_string(f, "title").unwrap_or_default();
+                if !title.trim().is_empty() {
+                    watching_list.push(FriendWatchingItem {
+                        title,
+                        current_episode: fv_int(f, "current_episode").unwrap_or(0) as u32,
+                        episodes_total: fv_int(f, "episodes_total").unwrap_or(0) as u32,
+                        poster_url: fv_string(f, "poster_url").unwrap_or_default(),
+                        shikimori_id: fv_int(f, "shikimori_id").unwrap_or(0),
+                        anime_id: fv_int(f, "anime_id").unwrap_or(0),
+                        source: fv_string(f, "source").unwrap_or_else(|| "AniLiberty".to_string()),
+                    });
+                }
+            }
+        }
+    }
+
+    let all_entries: Vec<WatchedEntry> = fv_string(fields, "watched_json")
+        .and_then(|raw| serde_json::from_str::<Vec<WatchedEntry>>(&raw).ok())
+        .unwrap_or_default();
+
+    FriendProfile {
+        uid,
+        nickname: profile.nickname,
+        email: fv_string(fields, "email").unwrap_or_default(),
+        avatar_b64: profile.avatar,
+        avatar_url: fv_string(fields, "avatar_url").unwrap_or_default(),
+        is_premium: is_prem,
+        tier,
+        last_seen: fv_int(fields, "last_seen")
+            .or_else(|| fv_int(fields, "updated_at"))
+            .unwrap_or(0),
+        status,
+        created_at,
+        hide_watching_status,
+        current_watching,
+        watching_list,
+        all_entries,
+        avatar_frame: if is_prem {
+            profile.avatar_frame
+        } else {
+            "none".to_string()
+        },
+        watch_streak_days: profile.watch_streak_days,
+    }
+}
+
+pub fn search_users_for_friends(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    raw_query: &str,
+) -> Result<(AuthSession, Vec<FriendProfile>), String> {
+    let q = raw_query.trim().to_lowercase();
+    if q.is_empty() {
+        return Ok((session.clone(), Vec::new()));
+    }
+    let url = format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents:runQuery",
+        config.project_id
+    );
+    let where_clause = if q.contains('@') {
+        json!({
+            "fieldFilter": {
+                "field": { "fieldPath": "email" },
+                "op": "EQUAL",
+                "value": { "stringValue": q }
+            }
+        })
+    } else {
+        json!({
+            "compositeFilter": {
+                "op": "AND",
+                "filters": [
+                    {
+                        "fieldFilter": {
+                            "field": { "fieldPath": "nickname_lower" },
+                            "op": "GREATER_THAN_OR_EQUAL",
+                            "value": { "stringValue": q }
+                        }
+                    },
+                    {
+                        "fieldFilter": {
+                            "field": { "fieldPath": "nickname_lower" },
+                            "op": "LESS_THAN_OR_EQUAL",
+                            "value": { "stringValue": format!("{q}\u{f8ff}") }
+                        }
+                    }
+                ]
+            }
+        })
+    };
+    let payload = json!({
+        "structuredQuery": {
+            "from": [{ "collectionId": "users" }],
+            "where": where_clause,
+            "limit": 15
+        }
+    })
+    .to_string();
+
+    let (mut active, status, body) = authed_call(config, session, "POST", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+
+    let mut results = Vec::new();
+    if let Ok(arr) = serde_json::from_str::<serde_json::Value>(&body) {
+        if let Some(items) = arr.as_array() {
+            for item in items {
+                let Some(doc) = item.get("document") else { continue };
+                let Some(uid) = doc
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .and_then(|n| n.rsplit('/').next())
+                    .map(|s| s.to_string())
+                else {
+                    continue;
+                };
+                if uid == active.user_id {
+                    continue;
+                }
+                if let Some(fields) = doc.get("fields") {
+                    results.push(parse_friend_user_doc(uid, fields, String::new(), 0));
+                }
+            }
+        }
+    }
+
+    // Fallback exact match on `nickname` if user hasn't saved `nickname_lower` yet
+    if results.is_empty() && !q.contains('@') {
+        let fb_payload = json!({
+            "structuredQuery": {
+                "from": [{ "collectionId": "users" }],
+                "where": {
+                    "fieldFilter": {
+                        "field": { "fieldPath": "nickname" },
+                        "op": "EQUAL",
+                        "value": { "stringValue": raw_query.trim() }
+                    }
+                },
+                "limit": 10
+            }
+        })
+        .to_string();
+        if let Ok((s2, st2, body2)) = authed_call(config, &active, "POST", &url, Some(&fb_payload)) {
+            active = s2;
+            if st2 < 400 {
+                if let Ok(arr) = serde_json::from_str::<serde_json::Value>(&body2) {
+                    if let Some(items) = arr.as_array() {
+                        for item in items {
+                            let Some(doc) = item.get("document") else { continue };
+                            let Some(uid) = doc
+                                .get("name")
+                                .and_then(|n| n.as_str())
+                                .and_then(|n| n.rsplit('/').next())
+                                .map(|s| s.to_string())
+                            else {
+                                continue;
+                            };
+                            if uid == active.user_id {
+                                continue;
+                            }
+                            if let Some(fields) = doc.get("fields") {
+                                results.push(parse_friend_user_doc(uid, fields, String::new(), 0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((active, results))
+}
+
+pub fn fetch_friends_list(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+) -> Result<(AuthSession, Vec<FriendProfile>), String> {
+    let url = firestore_friends_col_url(config, &session.user_id);
+    let (mut active, status, body) = authed_call(config, session, "GET", &url, None)?;
+    if status == 404 {
+        return Ok((active, Vec::new()));
+    }
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка разбора списка друзей: {e}"))?;
+    let mut relations: Vec<(String, String, u64)> = Vec::new();
+    if let Some(docs) = parsed.get("documents").and_then(|d| d.as_array()) {
+        for doc in docs {
+            let Some(fuid) = doc
+                .get("name")
+                .and_then(|n| n.as_str())
+                .and_then(|n| n.rsplit('/').next())
+                .map(|s| s.to_string())
+            else {
+                continue;
+            };
+            let fields = doc.get("fields");
+            let st = fields
+                .and_then(|f| fv_string(f, "status"))
+                .unwrap_or_else(|| "accepted".to_string());
+            let created_at = fields.and_then(|f| fv_int(f, "created_at")).unwrap_or(0);
+            relations.push((fuid, st, created_at));
+        }
+    }
+
+    let mut out = Vec::with_capacity(relations.len());
+    for (fuid, st, created_at) in relations {
+        let u_url = firestore_doc_url(config, &fuid);
+        match authed_call(config, &active, "GET", &u_url, None) {
+            Ok((s2, u_status, u_body)) => {
+                active = s2;
+                if u_status < 400 {
+                    if let Ok(u_doc) = serde_json::from_str::<serde_json::Value>(&u_body) {
+                        if let Some(fields) = u_doc.get("fields") {
+                            out.push(parse_friend_user_doc(fuid, fields, st, created_at));
+                            continue;
+                        }
+                    }
+                }
+                out.push(FriendProfile {
+                    uid: fuid,
+                    status: st,
+                    created_at,
+                    ..Default::default()
+                });
+            }
+            Err(_) => {
+                out.push(FriendProfile {
+                    uid: fuid,
+                    status: st,
+                    created_at,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    // Sort: pending_in first, then accepted (online / watching first), then pending_out
+    out.sort_by(|a, b| {
+        let rank = |s: &str| match s {
+            "pending_in" => 0u8,
+            "accepted" => 1u8,
+            "pending_out" => 2u8,
+            _ => 3u8,
+        };
+        rank(&a.status)
+            .cmp(&rank(&b.status))
+            .then_with(|| b.last_seen.cmp(&a.last_seen))
+    });
+
+    Ok((active, out))
+}
+
+pub fn send_friend_request(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    target_uid: &str,
+) -> Result<AuthSession, String> {
+    if target_uid == session.user_id {
+        return Err("Нельзя добавить себя в друзья.".to_string());
+    }
+    let now = now_unix();
+    let out_url = firestore_friend_doc_url(config, &session.user_id, target_uid);
+    let out_payload = json!({
+        "fields": {
+            "status": { "stringValue": "pending_out" },
+            "created_at": { "integerValue": now.to_string() }
+        }
+    })
+    .to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &out_url, Some(&out_payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+
+    let in_url = firestore_friend_doc_url(config, target_uid, &active.user_id);
+    let in_payload = json!({
+        "fields": {
+            "status": { "stringValue": "pending_in" },
+            "created_at": { "integerValue": now.to_string() }
+        }
+    })
+    .to_string();
+    let (active2, status2, body2) = authed_call(config, &active, "PATCH", &in_url, Some(&in_payload))?;
+    if status2 >= 400 {
+        return Err(translate_firebase_error(&body2));
+    }
+    Ok(active2)
+}
+
+pub fn accept_friend_request(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    friend_uid: &str,
+) -> Result<AuthSession, String> {
+    let now = now_unix();
+    let payload = json!({
+        "fields": {
+            "status": { "stringValue": "accepted" },
+            "created_at": { "integerValue": now.to_string() }
+        }
+    })
+    .to_string();
+    let url1 = firestore_friend_doc_url(config, &session.user_id, friend_uid);
+    let (active, status, body) = authed_call(config, session, "PATCH", &url1, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let url2 = firestore_friend_doc_url(config, friend_uid, &active.user_id);
+    let (active2, status2, body2) = authed_call(config, &active, "PATCH", &url2, Some(&payload))?;
+    if status2 >= 400 {
+        return Err(translate_firebase_error(&body2));
+    }
+    Ok(active2)
+}
+
+pub fn remove_friend_or_request(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    friend_uid: &str,
+) -> Result<AuthSession, String> {
+    let url1 = firestore_friend_doc_url(config, &session.user_id, friend_uid);
+    let (active, status, body) = authed_call(config, session, "DELETE", &url1, None)?;
+    if status >= 400 && status != 404 {
+        return Err(translate_firebase_error(&body));
+    }
+    let url2 = firestore_friend_doc_url(config, friend_uid, &active.user_id);
+    let (active2, status2, body2) = authed_call(config, &active, "DELETE", &url2, None)?;
+    if status2 >= 400 && status2 != 404 {
+        return Err(translate_firebase_error(&body2));
+    }
+    Ok(active2)
+}
+
+/// Permanently deletes the user's `friends` subcollection, `users/{uid}` Firestore document,
+/// and Firebase Authentication account.
+pub fn delete_account(config: &FirebaseConfig, session: &AuthSession) -> Result<(), String> {
+    if !config.is_configured() {
+        return Err("Firebase не настроен.".to_string());
+    }
+    let mut active = ensure_fresh_session(config, session)?;
+
+    // 1. Delete all documents in `users/{uid}/friends` (and reciprocal links in friends' subcollections)
+    let friends_url = format!(
+        "{}?pageSize=200",
+        firestore_friends_col_url(config, &active.user_id)
+    );
+    if let Ok((s1, st1, body1)) = authed_call(config, &active, "GET", &friends_url, None) {
+        active = s1;
+        if st1 == 200 {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body1) {
+                if let Some(docs) = val.get("documents").and_then(|d| d.as_array()) {
+                    for doc in docs {
+                        if let Some(name) = doc.get("name").and_then(|n| n.as_str()) {
+                            if let Some(friend_uid) = name.rsplit('/').next() {
+                                if !friend_uid.is_empty() {
+                                    let own_friend_url =
+                                        firestore_friend_doc_url(config, &active.user_id, friend_uid);
+                                    if let Ok((s2, _, _)) =
+                                        authed_call(config, &active, "DELETE", &own_friend_url, None)
+                                    {
+                                        active = s2;
+                                    }
+                                    let other_friend_url =
+                                        firestore_friend_doc_url(config, friend_uid, &active.user_id);
+                                    if let Ok((s3, _, _)) = authed_call(
+                                        config,
+                                        &active,
+                                        "DELETE",
+                                        &other_friend_url,
+                                        None,
+                                    ) {
+                                        active = s3;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Delete `users/{uid}` document in Cloud Firestore
+    let doc_url = firestore_doc_url(config, &active.user_id);
+    let (s_doc, doc_status, doc_body) = authed_call(config, &active, "DELETE", &doc_url, None)?;
+    active = s_doc;
+    if doc_status >= 400 && doc_status != 404 && doc_status != 403 {
+        return Err(translate_firebase_error(&doc_body));
+    }
+
+    // 3. Delete Firebase Authentication account
+    let auth_url = format!(
+        "https://identitytoolkit.googleapis.com/v1/accounts:delete?key={}",
+        config.api_key
+    );
+    let payload = json!({
+        "idToken": active.id_token
+    })
+    .to_string();
+    let (auth_status, auth_body) = execute_with_retry(|ag| {
+        ag.post(&auth_url)
+            .set("Content-Type", "application/json")
+            .send_string(&payload)
+    })?;
+    if auth_status >= 400 {
+        return Err(translate_firebase_error(&auth_body));
+    }
+
+    Ok(())
+}
+
+/// Saves or updates a trusted 2FA device entry in `users/{uid}.trusted_devices` in Firestore.
+pub fn push_trusted_device(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    device_id: &str,
+    device_name: &str,
+    trusted_until: u64,
+) -> Result<AuthSession, String> {
+    let clean_id = device_id.trim();
+    if clean_id.is_empty() {
+        return Ok(session.clone());
+    }
+    let now = now_unix();
+    let doc_url = firestore_doc_url(config, &session.user_id);
+
+    // Preserve existing trusted devices for other platforms (e.g. PC + Android)
+    let mut devices_map = serde_json::Map::new();
+    let mut active = session.clone();
+    if let Ok((s1, st, body)) = authed_call(config, session, "GET", &doc_url, None) {
+        active = s1;
+        if st == 200 {
+            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&body) {
+                if let Some(existing) = doc
+                    .get("fields")
+                    .and_then(|f| f.get("trusted_devices"))
+                    .and_then(|v| v.get("mapValue"))
+                    .and_then(|m| m.get("fields"))
+                    .and_then(|f| f.as_object())
+                {
+                    for (k, v) in existing {
+                        devices_map.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    devices_map.insert(
+        clean_id.to_string(),
+        json!({
+            "mapValue": {
+                "fields": {
+                    "trusted_device_id": { "stringValue": clean_id },
+                    "device_name": { "stringValue": device_name.trim() },
+                    "trusted_until": { "integerValue": trusted_until.to_string() },
+                    "updated_at": { "integerValue": now.to_string() }
+                }
+            }
+        }),
+    );
+
+    let patch_url = format!("{doc_url}?updateMask.fieldPaths=trusted_devices");
+    let payload = json!({
+        "fields": {
+            "trusted_devices": {
+                "mapValue": {
+                    "fields": serde_json::Value::Object(devices_map)
+                }
+            }
+        }
+    })
+    .to_string();
+    let (active2, status, body) = authed_call(config, &active, "PATCH", &patch_url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active2)
+}

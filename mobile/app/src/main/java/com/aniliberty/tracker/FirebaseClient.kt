@@ -494,10 +494,36 @@ object FirebaseClient {
     }
 
     fun sendPasswordReset(email: String): ApiResult<Unit> {
+        val cleanEmail = email.trim()
+
+        // 1. Сначала пробуем отправить красивое HTML-письмо через Yandex Cloud Function
+        val cloudUrl = "$CLOUD_BACKEND_URL?route=api/auth/reset-password"
+        val cloudPayload = JSONObject().put("email", cleanEmail).toString()
+        val cloudRes = executeHttp(
+            cloudUrl,
+            "POST",
+            mapOf("Content-Type" to "application/json"),
+            cloudPayload
+        )
+        if (cloudRes is ApiResult.Ok) {
+            val (cStatus, cBody) = cloudRes.value
+            if (cStatus in 200..299) {
+                try {
+                    if (JSONObject(cBody).optBoolean("ok", false)) {
+                        return ApiResult.Ok(Unit)
+                    }
+                } catch (_: Exception) {
+                }
+            } else if (cStatus == 400 || cStatus == 429) {
+                return ApiResult.Err(extractCloudError(cBody, cStatus))
+            }
+        }
+
+        // 2. Резервный вариант: стандартное письмо Firebase
         val url = "https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${FirebaseConfig.API_KEY}"
         val payload = JSONObject().apply {
             put("requestType", "PASSWORD_RESET")
-            put("email", email.trim())
+            put("email", cleanEmail)
         }.toString()
         val resp = when (val r = executeHttp(url, "POST", mapOf("Content-Type" to "application/json"), payload)) {
             is ApiResult.Ok -> r.value
