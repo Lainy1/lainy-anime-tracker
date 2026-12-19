@@ -6,12 +6,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    normalize_status, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED,
-    STATUS_WATCHING,
+    normalize_status, normalize_timestamp_secs, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED,
+    STATUS_WATCHED, STATUS_WATCHING,
 };
 
 const WATCHED_CACHE_JSON: &str = "watched_cache.json";
 const PLAYBACK_TIMECODES_JSON: &str = "playback_timecodes.json";
+const PLAYER_SOURCES_JSON: &str = "player_sources.json";
 const SYNC_META_JSON: &str = "sync_meta.json";
 const DEVICE_CONFIG_JSON: &str = "device_config.json";
 const APP_CONFIG_JSON: &str = "config.json";
@@ -311,21 +312,115 @@ pub fn save_local_playback_timecode(
     duration_sec: u32,
     updated_at: u64,
 ) {
+    save_local_playback_timecode_with_opts(key, episode, sec, duration_sec, updated_at, false);
+}
+
+pub fn save_local_playback_timecode_with_opts(
+    key: &str,
+    episode: u32,
+    sec: u32,
+    duration_sec: u32,
+    updated_at: u64,
+    allow_zero: bool,
+) {
     if key.trim().is_empty() || episode == 0 {
         return;
     }
     let mut map = load_local_playback_timecodes_map();
+    let norm_ts = normalize_timestamp_secs(updated_at);
+    if let Some(prev) = map.get(key) {
+        let prev_ts = normalize_timestamp_secs(prev.updated_at);
+        if prev.sec > 0 && sec == 0 && !allow_zero && episode <= prev.episode {
+            return;
+        }
+        if prev_ts > norm_ts && norm_ts > 0 {
+            return;
+        }
+    }
+    let eff_dur = if duration_sec > 0 {
+        duration_sec
+    } else {
+        map.get(key).map(|p| p.duration_sec).unwrap_or(0)
+    };
     map.insert(
         key.to_string(),
         LocalPlaybackTimecode {
             episode,
             sec,
-            duration_sec,
-            updated_at,
+            duration_sec: eff_dur,
+            updated_at: norm_ts,
         },
     );
     if let Ok(json) = serde_json::to_string(&map) {
         let _ = fs::write(playback_timecodes_path(), json.as_bytes());
+    }
+}
+
+pub fn sync_local_playback_timecodes_from_entries(entries: &[WatchedEntry]) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut map = load_local_playback_timecodes_map();
+    let mut changed = false;
+    for e in entries {
+        if e.current_episode == 0 {
+            continue;
+        }
+        let sec = e.effective_position_sec();
+        let entry_ts = e.effective_updated_at();
+        let primary_key = playback_timecode_key(e.id, e.source, e.shikimori_id, &e.title);
+        let title_key = format!("t:{}", normalize_title_key(&e.title));
+        for key in [primary_key, title_key] {
+            if key.trim().is_empty() || key == "t:" {
+                continue;
+            }
+            let should_write = match map.get(&key) {
+                None => sec > 0 || entry_ts > 0,
+                Some(prev) => {
+                    let prev_ts = normalize_timestamp_secs(prev.updated_at);
+                    let zero_blocked = prev.sec > 0
+                        && sec == 0
+                        && !is_legitimate_zero_override(
+                            e.current_episode,
+                            &e.status,
+                            &e.watched_episodes,
+                            prev.episode,
+                        );
+                    if zero_blocked {
+                        false
+                    } else if entry_ts > prev_ts {
+                        true
+                    } else if entry_ts == prev_ts {
+                        e.current_episode > prev.episode
+                            || (e.current_episode == prev.episode && sec > prev.sec)
+                    } else {
+                        prev.sec == 0 && sec > 0
+                    }
+                }
+            };
+            if should_write {
+                let eff_dur = if e.duration_sec > 0 {
+                    e.duration_sec
+                } else {
+                    map.get(&key).map(|p| p.duration_sec).unwrap_or(0)
+                };
+                map.insert(
+                    key,
+                    LocalPlaybackTimecode {
+                        episode: e.current_episode,
+                        sec,
+                        duration_sec: eff_dur,
+                        updated_at: entry_ts,
+                    },
+                );
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        if let Ok(json) = serde_json::to_string(&map) {
+            let _ = fs::write(playback_timecodes_path(), json.as_bytes());
+        }
     }
 }
 
@@ -354,24 +449,206 @@ pub fn apply_local_playback_timecodes(entries: &mut [WatchedEntry]) {
         if local.episode == 0 {
             continue;
         }
-        if local.updated_at > e.last_watched_at
-            || (local.updated_at == e.last_watched_at
-                && local.episode == e.current_episode
-                && local.sec > e.effective_position_sec())
-        {
+        let existing_pos = e.effective_position_sec();
+        let existing_ts = e.effective_updated_at();
+        let local_ts = normalize_timestamp_secs(local.updated_at);
+        if existing_pos > 0 && local.sec == 0 {
+            continue;
+        }
+        let should_apply = if local_ts > existing_ts {
+            true
+        } else if local_ts == existing_ts {
+            local.episode > e.current_episode
+                || (local.episode == e.current_episode && local.sec > existing_pos)
+        } else {
+            existing_pos == 0
+                && local.sec > 0
+                && !is_legitimate_zero_override(
+                    e.current_episode,
+                    &e.status,
+                    &e.watched_episodes,
+                    local.episode,
+                )
+        };
+        if should_apply {
             e.current_episode = local.episode;
             e.timestamp_sec = local.sec;
             e.last_position_sec = local.sec;
             if local.duration_sec > 0 {
                 e.duration_sec = local.duration_sec;
             }
-            e.last_watched_at = e.last_watched_at.max(local.updated_at);
+            e.last_watched_at = e.last_watched_at.max(local_ts);
+            e.updated_at = e.effective_updated_at().max(local_ts);
         }
     }
 }
 
 pub fn clear_local_playback_timecodes() {
     let _ = fs::remove_file(playback_timecodes_path());
+}
+
+pub const PLAYER_SOURCE_KODIK: &str = "kodik";
+pub const PLAYER_SOURCE_ANILIBRIA: &str = "anilibria";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalPlayerSource {
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub preferred_dub: String,
+    #[serde(default)]
+    pub translation_id: String,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+fn player_sources_path() -> PathBuf {
+    data_dir().join(PLAYER_SOURCES_JSON)
+}
+
+pub fn normalize_player_source(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_lowercase().as_str() {
+        "kodik" => Some(PLAYER_SOURCE_KODIK),
+        "anilibria" | "aniliberty" | "al" => Some(PLAYER_SOURCE_ANILIBRIA),
+        _ => None,
+    }
+}
+
+pub fn is_anilibria_dub_label(dub: &str) -> bool {
+    let p = dub.trim().to_lowercase();
+    !p.is_empty() && (p.contains("anilibria") || p.contains("aniliberty")) && !p.contains("kodik")
+}
+
+pub fn is_generic_kodik_dub_label(dub: &str) -> bool {
+    let p = dub.trim().to_lowercase();
+    p.is_empty() || p == "kodik" || p == "kodik (все озвучки)"
+}
+
+pub fn player_source_keys(
+    id: u64,
+    source: crate::models::AnimeSource,
+    shikimori_id: Option<u64>,
+    title: &str,
+) -> Vec<String> {
+    let mut keys = Vec::with_capacity(3);
+    let sh = shikimori_id.filter(|&v| v > 0).or_else(|| {
+        if source == crate::models::AnimeSource::Shikimori && id > 0 {
+            Some(id)
+        } else {
+            None
+        }
+    });
+    if let Some(sh_id) = sh {
+        keys.push(format!("sh:{sh_id}"));
+    }
+    if id > 0 {
+        let src = match source {
+            crate::models::AnimeSource::Shikimori => "Shikimori",
+            crate::models::AnimeSource::AniLiberty => "AniLiberty",
+        };
+        let id_key = format!("{src}:{id}");
+        if !keys.contains(&id_key) {
+            keys.push(id_key);
+        }
+    }
+    let norm_title = normalize_title_key(title);
+    if !norm_title.is_empty() {
+        let title_key = format!("t:{norm_title}");
+        if !keys.contains(&title_key) {
+            keys.push(title_key);
+        }
+    }
+    keys
+}
+
+fn load_local_player_sources_map() -> HashMap<String, LocalPlayerSource> {
+    fs::read_to_string(player_sources_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, LocalPlayerSource>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_local_player_source(
+    keys: &[String],
+    player_source: &str,
+    preferred_dub: &str,
+    translation_id: &str,
+    updated_at: u64,
+) {
+    let Some(norm_src) = normalize_player_source(player_source) else {
+        return;
+    };
+    if keys.is_empty() {
+        return;
+    }
+    let clean_dub = if norm_src == PLAYER_SOURCE_KODIK {
+        if is_generic_kodik_dub_label(preferred_dub) {
+            String::new()
+        } else {
+            preferred_dub.trim().to_string()
+        }
+    } else {
+        preferred_dub.trim().to_string()
+    };
+    let clean_tr_id = if norm_src == PLAYER_SOURCE_KODIK {
+        translation_id.trim().to_string()
+    } else {
+        String::new()
+    };
+    let entry = LocalPlayerSource {
+        source: norm_src.to_string(),
+        preferred_dub: clean_dub,
+        translation_id: clean_tr_id,
+        updated_at,
+    };
+    let mut map = load_local_player_sources_map();
+    for k in keys {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() {
+            map.insert(trimmed.to_string(), entry.clone());
+        }
+    }
+    if let Ok(json) = serde_json::to_string(&map) {
+        let _ = fs::write(player_sources_path(), json.as_bytes());
+    }
+}
+
+pub fn load_best_local_player_source(keys: &[String]) -> Option<LocalPlayerSource> {
+    if keys.is_empty() {
+        return None;
+    }
+    let map = load_local_player_sources_map();
+    if map.is_empty() {
+        return None;
+    }
+    let mut best: Option<LocalPlayerSource> = None;
+    for k in keys {
+        let Some(raw) = map.get(k) else {
+            continue;
+        };
+        let Some(norm_src) = normalize_player_source(&raw.source) else {
+            continue;
+        };
+        let candidate = LocalPlayerSource {
+            source: norm_src.to_string(),
+            preferred_dub: raw.preferred_dub.trim().to_string(),
+            translation_id: raw.translation_id.trim().to_string(),
+            updated_at: raw.updated_at,
+        };
+        let replace = match &best {
+            None => true,
+            Some(cur) => {
+                candidate.updated_at > cur.updated_at
+                    || (candidate.updated_at == cur.updated_at
+                        && (!candidate.translation_id.is_empty() && cur.translation_id.is_empty()
+                            || (!candidate.preferred_dub.is_empty() && cur.preferred_dub.is_empty())))
+            }
+        };
+        if replace {
+            best = Some(candidate);
+        }
+    }
+    best
 }
 
 /// Returns `%APPDATA%\Lainy Anime Tracker` (creating it if needed) so no technical files clutter the Desktop.
@@ -788,59 +1065,120 @@ pub fn normalize_title_key(title: &str) -> String {
         .replace('ё', "е")
 }
 
-fn merge_watched_entry(target: &mut WatchedEntry, dup: WatchedEntry) {
-    if target.id == 0 && dup.id > 0 {
-        target.id = dup.id;
-        target.source = dup.source;
+pub fn is_legitimate_zero_override(
+    newer_ep: u32,
+    newer_status: &str,
+    newer_watched_episodes: &[u32],
+    older_ep: u32,
+) -> bool {
+    let norm_status = normalize_status(newer_status);
+    (newer_ep > older_ep
+        && (newer_watched_episodes.contains(&older_ep) || norm_status == STATUS_WATCHED))
+        || (norm_status == STATUS_WATCHED && newer_ep > 0 && newer_ep >= older_ep)
+}
+
+fn fill_missing_metadata(target: &mut WatchedEntry, other: &WatchedEntry) {
+    if target.id == 0 && other.id > 0 {
+        target.id = other.id;
+        target.source = other.source;
     }
     if target.shikimori_id.filter(|&id| id > 0).is_none()
-        && dup.shikimori_id.filter(|&id| id > 0).is_some()
+        && other.shikimori_id.filter(|&id| id > 0).is_some()
     {
-        target.shikimori_id = dup.shikimori_id;
+        target.shikimori_id = other.shikimori_id;
     }
-    if target.english_title.as_deref().unwrap_or("").trim().is_empty()
-        && dup.english_title.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+    if target
+        .english_title
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+        && other
+            .english_title
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
     {
-        target.english_title = dup.english_title;
+        target.english_title = other.english_title.clone();
     }
     if target.year.is_none() {
-        target.year = dup.year;
+        target.year = other.year;
     }
     if target.release_type.is_none() {
-        target.release_type = dup.release_type;
+        target.release_type = other.release_type.clone();
     }
     if target.episodes_total.is_none() {
-        target.episodes_total = dup.episodes_total;
+        target.episodes_total = other.episodes_total;
     }
     if target.age_rating.is_none() {
-        target.age_rating = dup.age_rating;
+        target.age_rating = other.age_rating.clone();
     }
     target.description = None;
     if target.poster_url.as_deref().unwrap_or("").trim().is_empty()
-        && dup.poster_url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+        && other
+            .poster_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
     {
-        target.poster_url = dup.poster_url;
+        target.poster_url = other.poster_url.clone();
     }
     if target.thumb_url.as_deref().unwrap_or("").trim().is_empty()
-        && dup.thumb_url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+        && other
+            .thumb_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
     {
-        target.thumb_url = dup.thumb_url;
+        target.thumb_url = other.thumb_url.clone();
     }
-    if target.genres.is_empty() && !dup.genres.is_empty() {
-        target.genres = dup.genres;
+    if target.genres.is_empty() && !other.genres.is_empty() {
+        target.genres = other.genres.clone();
     }
-    if target.status == STATUS_WATCHED && dup.status != STATUS_WATCHED {
-        target.status = dup.status;
+    if target.duration_sec == 0 && other.duration_sec > 0 {
+        target.duration_sec = other.duration_sec;
     }
+    if target.rating.is_none() && other.rating.is_some() {
+        target.rating = other.rating;
+    }
+    if target.note.trim().is_empty() && !other.note.trim().is_empty() {
+        target.note = other.note.clone();
+    }
+    if target.preferred_dub.trim().is_empty() && !other.preferred_dub.trim().is_empty() {
+        target.preferred_dub = other.preferred_dub.clone();
+    }
+    target.total_episodes = target.total_episodes.max(other.total_episodes);
+    target.known_released_episodes = target
+        .known_released_episodes
+        .max(other.known_released_episodes);
+    target.has_new_episode = target.has_new_episode || other.has_new_episode;
+    if !other.watched_episodes.is_empty() {
+        for &ep in &other.watched_episodes {
+            if ep > 0 && !target.watched_episodes.contains(&ep) {
+                target.watched_episodes.push(ep);
+            }
+        }
+        target.watched_episodes.sort_unstable();
+    }
+}
+
+fn merge_watched_entry(target: &mut WatchedEntry, dup: WatchedEntry) {
+    let target_ts = target.effective_updated_at();
+    let dup_ts = dup.effective_updated_at();
     let target_pos = target.effective_position_sec();
-    let dup_pos = if dup.last_position_sec > 0 {
-        dup.last_position_sec
-    } else {
-        dup.timestamp_sec
-    };
-    if dup.last_watched_at > target.last_watched_at {
-        target.last_watched_at = dup.last_watched_at;
-        if dup.current_episode > 0 {
+    let dup_pos = dup.effective_position_sec();
+
+    if dup_ts > target_ts {
+        // dup is strictly newer by updated_at
+        let zero_blocked = dup_pos == 0
+            && target_pos > 0
+            && !is_legitimate_zero_override(
+                dup.current_episode,
+                &dup.status,
+                &dup.watched_episodes,
+                target.current_episode,
+            );
+        if !zero_blocked && (dup.current_episode > 0 || dup_pos > 0) {
             target.current_episode = dup.current_episode;
             target.timestamp_sec = dup_pos;
             target.last_position_sec = dup_pos;
@@ -848,47 +1186,89 @@ fn merge_watched_entry(target: &mut WatchedEntry, dup: WatchedEntry) {
                 target.duration_sec = dup.duration_sec;
             }
         }
-    } else if dup.current_episode > target.current_episode {
-        target.current_episode = dup.current_episode;
-        target.timestamp_sec = dup_pos;
-        target.last_position_sec = dup_pos;
-        if dup.duration_sec > 0 {
-            target.duration_sec = dup.duration_sec;
+        target.status = normalize_status(&dup.status);
+        if dup.rating.is_some() {
+            target.rating = dup.rating;
         }
-    } else if dup.current_episode == target.current_episode && dup_pos > target_pos {
-        target.timestamp_sec = dup_pos;
-        target.last_position_sec = dup_pos;
-        if dup.duration_sec > 0 {
-            target.duration_sec = dup.duration_sec;
+        if !dup.note.trim().is_empty() {
+            target.note = dup.note.clone();
         }
-    } else if target.duration_sec == 0 && dup.duration_sec > 0 {
-        target.duration_sec = dup.duration_sec;
-    }
-    if target.last_position_sec == 0 && target.timestamp_sec > 0 {
-        target.last_position_sec = target.timestamp_sec;
-    }
-    if target.rating.is_none() && dup.rating.is_some() {
-        target.rating = dup.rating;
-    }
-    if target.note.trim().is_empty() && !dup.note.trim().is_empty() {
-        target.note = dup.note;
-    }
-    if target.preferred_dub.trim().is_empty() && !dup.preferred_dub.trim().is_empty() {
-        target.preferred_dub = dup.preferred_dub;
-    }
-    target.total_episodes = target.total_episodes.max(dup.total_episodes);
-    target.known_released_episodes = target
-        .known_released_episodes
-        .max(dup.known_released_episodes);
-    target.has_new_episode = target.has_new_episode || dup.has_new_episode;
-    if !dup.watched_episodes.is_empty() {
-        for ep in dup.watched_episodes {
-            if ep > 0 && !target.watched_episodes.contains(&ep) {
-                target.watched_episodes.push(ep);
+        if !dup.preferred_dub.trim().is_empty() {
+            target.preferred_dub = dup.preferred_dub.clone();
+        }
+        target.last_watched_at = target.last_watched_at.max(dup.last_watched_at);
+        target.updated_at = dup_ts;
+    } else if target_ts > dup_ts {
+        // target is strictly newer: never overwrite with older record, only rescue non-zero timecode
+        let rescue_zero = target_pos == 0
+            && dup_pos > 0
+            && !is_legitimate_zero_override(
+                target.current_episode,
+                &target.status,
+                &target.watched_episodes,
+                dup.current_episode,
+            );
+        if rescue_zero {
+            target.current_episode = dup.current_episode;
+            target.timestamp_sec = dup_pos;
+            target.last_position_sec = dup_pos;
+            if dup.duration_sec > 0 {
+                target.duration_sec = dup.duration_sec;
             }
         }
-        target.watched_episodes.sort_unstable();
+        target.last_watched_at = target.last_watched_at.max(dup.last_watched_at);
+        target.updated_at = target_ts;
+    } else {
+        // Equal timestamps (including legacy 0 == 0)
+        if target.status == STATUS_WATCHED && dup.status != STATUS_WATCHED {
+            target.status = normalize_status(&dup.status);
+        }
+        if dup.current_episode > target.current_episode {
+            if dup_pos > 0
+                || target_pos == 0
+                || is_legitimate_zero_override(
+                    dup.current_episode,
+                    &dup.status,
+                    &dup.watched_episodes,
+                    target.current_episode,
+                )
+            {
+                target.current_episode = dup.current_episode;
+                target.timestamp_sec = dup_pos;
+                target.last_position_sec = dup_pos;
+                if dup.duration_sec > 0 {
+                    target.duration_sec = dup.duration_sec;
+                }
+            }
+        } else if dup.current_episode == target.current_episode && dup_pos > target_pos {
+            target.timestamp_sec = dup_pos;
+            target.last_position_sec = dup_pos;
+            if dup.duration_sec > 0 {
+                target.duration_sec = dup.duration_sec;
+            }
+        } else if target_pos == 0
+            && dup_pos > 0
+            && !is_legitimate_zero_override(
+                target.current_episode,
+                &target.status,
+                &target.watched_episodes,
+                dup.current_episode,
+            )
+        {
+            target.current_episode = dup.current_episode;
+            target.timestamp_sec = dup_pos;
+            target.last_position_sec = dup_pos;
+            if dup.duration_sec > 0 {
+                target.duration_sec = dup.duration_sec;
+            }
+        }
     }
+
+    fill_missing_metadata(target, &dup);
+
+    let eff_pos = target.effective_position_sec();
+    target.timestamp_sec = eff_pos;
+    target.last_position_sec = eff_pos;
 }
 
 pub fn sanitize_and_dedup_watched(entries: Vec<WatchedEntry>) -> Vec<WatchedEntry> {
@@ -903,6 +1283,13 @@ pub fn sanitize_and_dedup_watched(entries: Vec<WatchedEntry>) -> Vec<WatchedEntr
         }
         entry.status = normalize_status(&entry.status);
         entry.description = None;
+        let eff_pos = entry.effective_position_sec();
+        entry.timestamp_sec = eff_pos;
+        entry.last_position_sec = eff_pos;
+        let eff_ts = entry.effective_updated_at();
+        if entry.updated_at == 0 && eff_ts > 0 {
+            entry.updated_at = eff_ts;
+        }
         let sh_id = entry.shikimori_id.filter(|&id| id > 0).or_else(|| {
             if entry.source == crate::models::AnimeSource::Shikimori && entry.id > 0 {
                 Some(entry.id)
@@ -936,6 +1323,321 @@ pub fn sanitize_and_dedup_watched(entries: Vec<WatchedEntry>) -> Vec<WatchedEntr
     }
 
     result
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncMergeResult {
+    pub entries: Vec<WatchedEntry>,
+    pub merged_updated_at: u64,
+    pub local_changed: bool,
+    pub cloud_needs_push: bool,
+    pub logs: Vec<String>,
+}
+
+fn watched_entry_key(entry: &WatchedEntry) -> (Option<u64>, String) {
+    let sh_id = entry.shikimori_id.filter(|&id| id > 0).or_else(|| {
+        if entry.source == crate::models::AnimeSource::Shikimori && entry.id > 0 {
+            Some(entry.id)
+        } else {
+            None
+        }
+    });
+    (sh_id, normalize_title_key(&entry.title))
+}
+
+fn entries_core_equal(a: &WatchedEntry, b: &WatchedEntry) -> bool {
+    a.status == b.status
+        && a.current_episode == b.current_episode
+        && a.effective_position_sec() == b.effective_position_sec()
+        && a.duration_sec == b.duration_sec
+        && a.rating == b.rating
+        && a.note == b.note
+        && a.preferred_dub == b.preferred_dub
+        && a.watched_episodes == b.watched_episodes
+        && a.effective_updated_at() == b.effective_updated_at()
+}
+
+fn lists_core_equal(a: &[WatchedEntry], b: &[WatchedEntry]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut b_by_sh: HashMap<u64, usize> = HashMap::new();
+    let mut b_by_title: HashMap<String, usize> = HashMap::new();
+    for (idx, item) in b.iter().enumerate() {
+        let (sh, tk) = watched_entry_key(item);
+        if let Some(id) = sh {
+            b_by_sh.insert(id, idx);
+        }
+        b_by_title.insert(tk, idx);
+    }
+    for item in a {
+        let (sh, tk) = watched_entry_key(item);
+        let b_idx = sh
+            .and_then(|id| b_by_sh.get(&id).copied())
+            .or_else(|| b_by_title.get(&tk).copied());
+        let Some(idx) = b_idx else {
+            return false;
+        };
+        if !entries_core_equal(item, &b[idx]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn merge_sync_pair(
+    op: &str,
+    local: &WatchedEntry,
+    cloud: &WatchedEntry,
+    local_snap_ts: u64,
+    cloud_snap_ts: u64,
+) -> (WatchedEntry, Option<String>) {
+    let l_raw_ts = local.effective_updated_at();
+    let c_raw_ts = cloud.effective_updated_at();
+    let l_ts = if l_raw_ts == 0 && c_raw_ts == 0 {
+        local_snap_ts
+    } else {
+        l_raw_ts
+    };
+    let c_ts = if l_raw_ts == 0 && c_raw_ts == 0 {
+        cloud_snap_ts
+    } else {
+        c_raw_ts
+    };
+
+    let l_ep = local.current_episode;
+    let c_ep = cloud.current_episode;
+    let l_sec = local.effective_position_sec();
+    let c_sec = cloud.effective_position_sec();
+
+    let (mut merged, chosen_label) = if c_ts > l_ts {
+        let zero_blocked = c_sec == 0
+            && l_sec > 0
+            && !is_legitimate_zero_override(c_ep, &cloud.status, &cloud.watched_episodes, l_ep);
+        let mut base = cloud.clone();
+        fill_missing_metadata(&mut base, local);
+        if zero_blocked {
+            base.current_episode = l_ep;
+            base.timestamp_sec = l_sec;
+            base.last_position_sec = l_sec;
+            if local.duration_sec > 0 {
+                base.duration_sec = local.duration_sec;
+            }
+            base.last_watched_at = local.last_watched_at.max(cloud.last_watched_at);
+            base.updated_at = c_ts.max(l_ts);
+            (base, "local(zero_guard)")
+        } else {
+            base.last_watched_at = local.last_watched_at.max(cloud.last_watched_at);
+            base.updated_at = c_ts.max(l_ts);
+            (base, "cloud(newer)")
+        }
+    } else if l_ts > c_ts {
+        let zero_blocked = l_sec == 0
+            && c_sec > 0
+            && !is_legitimate_zero_override(l_ep, &local.status, &local.watched_episodes, c_ep);
+        let mut base = local.clone();
+        fill_missing_metadata(&mut base, cloud);
+        if zero_blocked {
+            base.current_episode = c_ep;
+            base.timestamp_sec = c_sec;
+            base.last_position_sec = c_sec;
+            if cloud.duration_sec > 0 {
+                base.duration_sec = cloud.duration_sec;
+            }
+            base.last_watched_at = local.last_watched_at.max(cloud.last_watched_at);
+            base.updated_at = l_ts.max(c_ts);
+            (base, "cloud(zero_guard)")
+        } else {
+            base.last_watched_at = local.last_watched_at.max(cloud.last_watched_at);
+            base.updated_at = l_ts.max(c_ts);
+            (base, "local(newer)")
+        }
+    } else {
+        // Equal updated_at: prefer non-zero timecode / further progress
+        let pick_cloud = if c_sec > 0 && l_sec == 0 && !is_legitimate_zero_override(l_ep, &local.status, &local.watched_episodes, c_ep) {
+            true
+        } else if l_sec > 0 && c_sec == 0 && !is_legitimate_zero_override(c_ep, &cloud.status, &cloud.watched_episodes, l_ep) {
+            false
+        } else if c_ep != l_ep {
+            c_ep > l_ep
+        } else if c_sec != l_sec {
+            c_sec > l_sec
+        } else {
+            cloud_snap_ts > local_snap_ts
+        };
+        if pick_cloud {
+            let mut base = cloud.clone();
+            fill_missing_metadata(&mut base, local);
+            base.last_watched_at = local.last_watched_at.max(cloud.last_watched_at);
+            base.updated_at = c_ts.max(l_ts);
+            (base, "cloud(tie)")
+        } else {
+            let mut base = local.clone();
+            fill_missing_metadata(&mut base, cloud);
+            base.last_watched_at = local.last_watched_at.max(cloud.last_watched_at);
+            base.updated_at = l_ts.max(c_ts);
+            (base, "local(tie)")
+        }
+    };
+
+    let eff_pos = merged.effective_position_sec();
+    merged.timestamp_sec = eff_pos;
+    merged.last_position_sec = eff_pos;
+
+    let differs = l_ep != c_ep || l_sec != c_sec || l_ts != c_ts || local.status != cloud.status;
+    let log = if differs {
+        Some(format!(
+            "[LainySync] merge op={op} title=\"{}\" local=(ep={l_ep}, sec={l_sec}, updated_at={l_ts}) cloud=(ep={c_ep}, sec={c_sec}, updated_at={c_ts}) -> chosen={chosen_label} (ep={}, sec={}, updated_at={})",
+            merged.title,
+            merged.current_episode,
+            merged.effective_position_sec(),
+            merged.effective_updated_at()
+        ))
+    } else {
+        None
+    };
+
+    (merged, log)
+}
+
+/// Deterministic two-way merge for Firebase `watched_json` sync (pull, push, auto-sync, login).
+/// Newer record by `updated_at` wins, and a non-zero timecode (`sec > 0`) is never overwritten
+/// by an older or zero (`0`) record from another device.
+pub fn merge_watched_for_sync(
+    op: &str,
+    local_entries: &[WatchedEntry],
+    local_updated_at: u64,
+    local_is_dirty: bool,
+    cloud_entries: &[WatchedEntry],
+    cloud_updated_at: u64,
+) -> SyncMergeResult {
+    let local_clean = sanitize_and_dedup_watched(local_entries.to_vec());
+    let cloud_clean = sanitize_and_dedup_watched(cloud_entries.to_vec());
+    let local_snap_ts = normalize_timestamp_secs(local_updated_at);
+    let cloud_snap_ts = normalize_timestamp_secs(cloud_updated_at);
+
+    let mut cloud_by_sh: HashMap<u64, usize> = HashMap::new();
+    let mut cloud_by_title: HashMap<String, usize> = HashMap::new();
+    for (idx, c) in cloud_clean.iter().enumerate() {
+        let (sh, tk) = watched_entry_key(c);
+        if let Some(id) = sh {
+            cloud_by_sh.insert(id, idx);
+        }
+        cloud_by_title.insert(tk, idx);
+    }
+
+    let mut matched_cloud = vec![false; cloud_clean.len()];
+    let mut merged: Vec<WatchedEntry> = Vec::with_capacity(local_clean.len().max(cloud_clean.len()));
+    let mut logs: Vec<String> = Vec::new();
+
+    for l in &local_clean {
+        let (sh, tk) = watched_entry_key(l);
+        let c_idx = sh
+            .and_then(|id| cloud_by_sh.get(&id).copied())
+            .or_else(|| cloud_by_title.get(&tk).copied());
+        if let Some(idx) = c_idx {
+            matched_cloud[idx] = true;
+            let (entry, log) = merge_sync_pair(op, l, &cloud_clean[idx], local_snap_ts, cloud_snap_ts);
+            if let Some(line) = log {
+                logs.push(line);
+            }
+            merged.push(entry);
+        } else {
+            let l_ts = l.effective_updated_at();
+            let keep_local_only = local_is_dirty
+                || cloud_snap_ts == 0
+                || local_snap_ts >= cloud_snap_ts
+                || l_ts > cloud_snap_ts
+                || (l.effective_position_sec() > 0 && l_ts >= cloud_snap_ts);
+            if keep_local_only {
+                logs.push(format!(
+                    "[LainySync] merge op={op} title=\"{}\" local=(ep={}, sec={}, updated_at={}) cloud=none -> chosen=local_only",
+                    l.title,
+                    l.current_episode,
+                    l.effective_position_sec(),
+                    l_ts
+                ));
+                merged.push(l.clone());
+            } else {
+                logs.push(format!(
+                    "[LainySync] merge op={op} title=\"{}\" local=(ep={}, sec={}, updated_at={}) cloud=deleted(updated_at={}) -> chosen=cloud_deleted",
+                    l.title,
+                    l.current_episode,
+                    l.effective_position_sec(),
+                    l_ts,
+                    cloud_snap_ts
+                ));
+            }
+        }
+    }
+
+    for (idx, c) in cloud_clean.iter().enumerate() {
+        if matched_cloud[idx] {
+            continue;
+        }
+        let c_ts = c.effective_updated_at();
+        let keep_cloud_only = local_clean.is_empty()
+            || local_snap_ts == 0
+            || cloud_snap_ts >= local_snap_ts
+            || c_ts > local_snap_ts;
+        if keep_cloud_only {
+            logs.push(format!(
+                "[LainySync] merge op={op} title=\"{}\" local=none cloud=(ep={}, sec={}, updated_at={}) -> chosen=cloud_only",
+                c.title,
+                c.current_episode,
+                c.effective_position_sec(),
+                c_ts
+            ));
+            merged.push(c.clone());
+        } else {
+            logs.push(format!(
+                "[LainySync] merge op={op} title=\"{}\" local=deleted(updated_at={}) cloud=(ep={}, sec={}, updated_at={}) -> chosen=local_deleted",
+                c.title,
+                local_snap_ts,
+                c.current_episode,
+                c.effective_position_sec(),
+                c_ts
+            ));
+        }
+    }
+
+    let merged = sanitize_and_dedup_watched(merged);
+    let local_changed = !lists_core_equal(&local_clean, &merged);
+    let cloud_differs = !lists_core_equal(&cloud_clean, &merged);
+    let max_entry_ts = merged
+        .iter()
+        .map(|e| e.effective_updated_at())
+        .max()
+        .unwrap_or(0);
+    let mut merged_updated_at = local_snap_ts.max(cloud_snap_ts).max(max_entry_ts);
+    let cloud_needs_push = cloud_differs || (local_is_dirty && merged_updated_at > cloud_snap_ts);
+    if cloud_needs_push && merged_updated_at <= cloud_snap_ts {
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        merged_updated_at = now_ts.max(cloud_snap_ts.saturating_add(1));
+    }
+
+    logs.push(format!(
+        "[LainySync] sync op={op} local=(items={}, updated_at={}) cloud=(items={}, updated_at={}) -> merged=(items={}, updated_at={}, local_changed={}, cloud_needs_push={})",
+        local_clean.len(),
+        local_snap_ts,
+        cloud_clean.len(),
+        cloud_snap_ts,
+        merged.len(),
+        merged_updated_at,
+        local_changed,
+        cloud_needs_push
+    ));
+
+    SyncMergeResult {
+        entries: merged,
+        merged_updated_at,
+        local_changed,
+        cloud_needs_push,
+        logs,
+    }
 }
 
 fn is_service_or_separator_line(trimmed: &str) -> bool {
@@ -2031,5 +2733,88 @@ mod tests {
             !super::is_invalid_or_404_image_bytes(&poster_buf),
             "Colorful poster should be accepted"
         );
+    }
+
+    #[test]
+    fn sync_merge_prefers_newer_updated_at_and_guards_nonzero_timecode() {
+        let local = vec![WatchedEntry {
+            id: 52991,
+            shikimori_id: Some(52991),
+            title: "Фрирен".to_string(),
+            status: STATUS_WATCHING.to_string(),
+            current_episode: 5,
+            timestamp_sec: 720,
+            last_position_sec: 720,
+            last_watched_at: 1000,
+            updated_at: 1000,
+            ..Default::default()
+        }];
+        // Cloud has newer updated_at but zero timecode (e.g. accidental 00:00:00 from another device)
+        let cloud_zero = vec![WatchedEntry {
+            id: 52991,
+            shikimori_id: Some(52991),
+            title: "Фрирен".to_string(),
+            status: STATUS_WATCHING.to_string(),
+            current_episode: 5,
+            timestamp_sec: 0,
+            last_position_sec: 0,
+            last_watched_at: 2000,
+            updated_at: 2000,
+            ..Default::default()
+        }];
+        let res = super::merge_watched_for_sync("test_zero_guard", &local, 1000, false, &cloud_zero, 2000);
+        assert_eq!(res.entries.len(), 1);
+        assert_eq!(res.entries[0].current_episode, 5);
+        assert_eq!(res.entries[0].effective_position_sec(), 720);
+        assert!(res.cloud_needs_push);
+        assert!(res.logs.iter().any(|l| l.contains("[LainySync]") && l.contains("local(zero_guard)")));
+
+        // Cloud has genuinely newer non-zero rewind timecode
+        let cloud_newer = vec![WatchedEntry {
+            id: 52991,
+            shikimori_id: Some(52991),
+            title: "Фрирен".to_string(),
+            status: STATUS_WATCHING.to_string(),
+            current_episode: 5,
+            timestamp_sec: 410,
+            last_position_sec: 410,
+            last_watched_at: 2500,
+            updated_at: 2500,
+            ..Default::default()
+        }];
+        let res2 = super::merge_watched_for_sync("test_newer", &local, 1000, false, &cloud_newer, 2500);
+        assert_eq!(res2.entries[0].effective_position_sec(), 410);
+        assert!(res2.local_changed);
+        assert!(!res2.cloud_needs_push);
+
+        // Cloud has older higher episode/timecode: must NOT overwrite newer local record
+        let local_newer = vec![WatchedEntry {
+            id: 52991,
+            shikimori_id: Some(52991),
+            title: "Фрирен".to_string(),
+            status: STATUS_WATCHING.to_string(),
+            current_episode: 5,
+            timestamp_sec: 300,
+            last_position_sec: 300,
+            last_watched_at: 3000,
+            updated_at: 3000,
+            ..Default::default()
+        }];
+        let cloud_older = vec![WatchedEntry {
+            id: 52991,
+            shikimori_id: Some(52991),
+            title: "Фрирен".to_string(),
+            status: STATUS_WATCHING.to_string(),
+            current_episode: 6,
+            timestamp_sec: 900,
+            last_position_sec: 900,
+            last_watched_at: 1500,
+            updated_at: 1500,
+            ..Default::default()
+        }];
+        let res3 = super::merge_watched_for_sync("test_older_blocked", &local_newer, 3000, true, &cloud_older, 1500);
+        assert_eq!(res3.entries[0].current_episode, 5);
+        assert_eq!(res3.entries[0].effective_position_sec(), 300);
+        assert!(res3.cloud_needs_push);
     }
 }

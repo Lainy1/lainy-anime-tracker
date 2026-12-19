@@ -189,6 +189,67 @@
           <div class="muted-text">Загрузка списка...</div>
         </div>
       </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>🎟 Промокоды</h2>
+          <span id="admin-promos-count" class="badge badge-premium">0</span>
+        </div>
+        <form id="admin-promo-create-form" class="stack-form">
+          <div class="chip-row" id="admin-promo-days-chips">
+            <button type="button" class="chip" data-days="7">7 дн.</button>
+            <button type="button" class="chip active" data-days="30">30 дн.</button>
+            <button type="button" class="chip" data-days="90">90 дн.</button>
+            <button type="button" class="chip" data-days="365">365 дн.</button>
+          </div>
+          <label class="field-label" for="admin-promo-max-uses">Лимит активаций (0 = безлимит):</label>
+          <div class="inline-form">
+            <input
+              id="admin-promo-max-uses"
+              type="number"
+              class="input"
+              min="0"
+              max="100000"
+              value="1"
+              placeholder="Лимит активаций (0 = безлимит)"
+              aria-label="Лимит активаций промокода"
+            />
+            <button type="submit" class="btn btn-primary btn-compact" id="btn-admin-promo-create">Создать</button>
+          </div>
+        </form>
+        <form id="admin-promo-delete-form" class="inline-form">
+          <input
+            id="admin-promo-delete-input"
+            type="text"
+            class="input"
+            placeholder="Удалить код (LAINY-XXXX-XXXX)"
+            aria-label="Код промокода для удаления"
+            autocomplete="off"
+          />
+          <button type="submit" class="btn btn-danger btn-compact" id="btn-admin-promo-delete">Удалить</button>
+        </form>
+        <div class="card-head">
+          <span class="label-xs">Список промокодов</span>
+          <button id="btn-admin-promos-reload" class="btn btn-ghost btn-sm" type="button">Обновить</button>
+        </div>
+        <div id="admin-promos-list" class="subscribers-list">
+          <div class="muted-text">Загрузка промокодов...</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>🛡 Доверенные устройства (2FA)</h2>
+          <span id="admin-devices-count" class="badge badge-muted">0</span>
+        </div>
+        <div class="card-head">
+          <span class="muted-text">Отозванное устройство сразу потребует повторную 2FA.</span>
+          <button id="btn-admin-devices-reload" class="btn btn-ghost btn-sm" type="button">Обновить</button>
+        </div>
+        <div id="admin-devices-list" class="subscribers-list">
+          <div class="muted-text">Загрузка устройств...</div>
+        </div>
+      </div>
     </section>
   </div>
 
@@ -208,6 +269,18 @@
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" id="btn-days-cancel">Отмена</button>
         <button type="submit" class="btn btn-primary" id="btn-days-save">Сохранить</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Reusable confirmation dialog -->
+  <dialog id="confirm-modal" class="modal">
+    <form method="dialog" class="modal-box" id="confirm-modal-form">
+      <h3 id="confirm-modal-title">Подтверждение</h3>
+      <p id="confirm-modal-text" class="muted-text">—</p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="btn-confirm-cancel">Отмена</button>
+        <button type="submit" class="btn btn-danger" id="btn-confirm-ok">Подтвердить</button>
       </div>
     </form>
   </dialog>

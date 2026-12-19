@@ -30,7 +30,12 @@
 - `docs/privacy.html` — страница политики конфиденциальности с единой адаптивной шапкой.
 - `docs/style.css` — стили сайта и медиа-запросы мобильной шапки (`<= 768px`).
 - `docs/script.js` — логика загрузки релизов GitHub и управления мобильным выпадающим меню.
-- `docs/miniapp/` — Telegram Mini App для подписок Premium (работает через Cloud Functions, без прямой записи `watched_json` в Firestore).
+- `docs/miniapp/` — Telegram Mini App для подписок Premium и админ-панели (управление подписками, промокодами и доверенными устройствами 2FA через Cloud Functions).
+
+## Серверная часть (Yandex Cloud Functions)
+- `server/yandex-cloud-telegram-bot/index.js` — серверный обработчик Telegram Mini App, 2FA (автоочистка `admin_2fa_sessions`, доверенные устройства и их немедленный отзыв), промокодов (единая авторизация `initData` / `session_2fa_token` / Firebase Admin ID Token) и почасового таймера.
+- `server/yandex-cloud-telegram-bot/package.json` — манифест CommonJS-пакета и зависимости Yandex Cloud Function.
+- `server/yandex-cloud-telegram-bot/index.test.mjs` — автотесты (`node:test`) авторизации промокодов, автоочистки `admin_2fa_sessions` и жизненного цикла доверенных устройств.
 
 ## Локальный предпросмотр (AI Studio)
 - `package.json` — скрипты запуска dev-сервера (`dev`, `start`, `build`, `lint`) для среды предпросмотра.

@@ -33,6 +33,12 @@ fun statusLabel(status: String): String = when (normalizeStatus(status)) {
     else -> "Просмотрено"
 }
 
+fun normalizeTimestampSecs(raw: Long): Long = when {
+    raw <= 0L -> 0L
+    raw >= 10_000_000_000L -> raw / 1000L
+    else -> raw
+}
+
 enum class AnimeSource(val jsonValue: String, val badge: String) {
     AniLiberty("AniLiberty", "AniLiberty"),
     Shikimori("Shikimori", "Shikimori");
@@ -109,6 +115,7 @@ data class WatchedEntry(
     val lastPositionSec: Int = 0,
     val durationSec: Int = 0,
     val lastWatchedAt: Long = 0L,
+    val updatedAt: Long = 0L,
     val rating: Int = 0,
     val note: String = "",
     val preferredDub: String = "",
@@ -119,6 +126,8 @@ data class WatchedEntry(
 ) {
     fun effectiveTotalEpisodes(): Int = maxOf(totalEpisodes, episodesTotal ?: 0)
     fun effectivePositionSec(): Int = if (lastPositionSec > 0) lastPositionSec else timestampSec
+    fun effectiveUpdatedAt(): Long =
+        maxOf(normalizeTimestampSecs(updatedAt), normalizeTimestampSecs(lastWatchedAt))
 
     fun toAnimeRelease(): AnimeRelease = AnimeRelease(
         id = id,
@@ -160,6 +169,7 @@ data class WatchedEntry(
         put("last_position_sec", effPos)
         put("duration_sec", durationSec.coerceAtLeast(0))
         put("last_watched_at", lastWatchedAt.coerceAtLeast(0L))
+        put("updated_at", effectiveUpdatedAt())
         if (rating in 1..10) {
             put("rating", rating)
         }
@@ -198,6 +208,9 @@ data class WatchedEntry(
             val rawRating = if (obj.has("rating") && !obj.isNull("rating")) {
                 obj.optInt("rating", 0).let { if (it in 1..10) it else 0 }
             } else 0
+            val parsedLastPos = obj.optInt("last_position_sec", 0).coerceAtLeast(0)
+            val parsedTsSec = obj.optInt("timestamp_sec", 0).coerceAtLeast(0)
+            val resolvedPosSec = if (parsedLastPos > 0) parsedLastPos else parsedTsSec
             return WatchedEntry(
                 id = obj.optLong("id", 0L),
                 source = AnimeSource.fromJson(obj.optStringOrNull("source")),
@@ -214,10 +227,11 @@ data class WatchedEntry(
                 genres = genresList,
                 status = normalizeStatus(obj.optStringOrNull("status")),
                 currentEpisode = obj.optInt("current_episode", 0).coerceAtLeast(0),
-                timestampSec = obj.optInt("last_position_sec", obj.optInt("timestamp_sec", 0)).coerceAtLeast(0),
-                lastPositionSec = obj.optInt("last_position_sec", obj.optInt("timestamp_sec", 0)).coerceAtLeast(0),
+                timestampSec = resolvedPosSec,
+                lastPositionSec = resolvedPosSec,
                 durationSec = obj.optInt("duration_sec", 0).coerceAtLeast(0),
                 lastWatchedAt = obj.optLong("last_watched_at", 0L).coerceAtLeast(0L),
+                updatedAt = obj.optLong("updated_at", 0L).coerceAtLeast(0L),
                 rating = rawRating,
                 note = obj.optStringOrNull("note") ?: "",
                 preferredDub = obj.optStringOrNull("preferred_dub") ?: "",

@@ -32,6 +32,9 @@ object Storage {
     private const val WATCHED_CACHE_FILE = "watched_cache.json"
     private const val SYNC_PREFS = "aniliberty_sync"
     private const val PLAYBACK_TIMECODE_PREFS = "aniliberty_playback_timecodes"
+    private const val PLAYER_SOURCE_PREFS = "aniliberty_player_sources"
+    const val PLAYER_SOURCE_KODIK = "kodik"
+    const val PLAYER_SOURCE_ANILIBRIA = "anilibria"
     private const val DEVICE_PREFS = "aniliberty_device"
     private const val SHIKIMORI_OAUTH_PREFS = "aniliberty_shikimori_oauth"
     private const val KEY_DEVICE_ID = "device_id"
@@ -232,16 +235,33 @@ object Storage {
         episode: Int,
         sec: Int,
         durationSec: Int,
-        updatedAt: Long = nowUnix()
+        updatedAt: Long = nowUnix(),
+        allowZero: Boolean = false,
+        syncCommit: Boolean = false
     ) {
         if (key.isBlank() || episode <= 0) return
         try {
             val safeSec = sec.coerceAtLeast(0)
-            val safeDur = durationSec.coerceAtLeast(0)
+            val existing = loadLocalPlaybackTimecode(context, key)
+            if (safeSec <= 0 && !allowZero && existing != null && existing.sec > 0) {
+                return
+            }
+            val safeDur = if (durationSec > 0) {
+                durationSec
+            } else if (existing != null && existing.episode == episode && existing.durationSec > 0) {
+                existing.durationSec
+            } else {
+                0
+            }
             val safeTs = if (updatedAt > 0L) updatedAt else nowUnix()
-            context.getSharedPreferences(PLAYBACK_TIMECODE_PREFS, Context.MODE_PRIVATE).edit()
+            val editor = context.getSharedPreferences(PLAYBACK_TIMECODE_PREFS, Context.MODE_PRIVATE)
+                .edit()
                 .putString(key, "$episode|$safeSec|$safeDur|$safeTs")
-                .apply()
+            if (syncCommit) {
+                editor.commit()
+            } else {
+                editor.apply()
+            }
         } catch (_: Throwable) {
         }
     }
@@ -263,24 +283,113 @@ object Storage {
         }
     }
 
+    fun loadBestLocalPlaybackTimecode(
+        context: Context,
+        id: Long,
+        source: AnimeSource,
+        shikimoriId: Long?,
+        title: String
+    ): LocalPlaybackTimecode? {
+        val candidates = ArrayList<String>(3)
+        val primary = playbackTimecodeKey(id, source, shikimoriId, title)
+        if (primary.isNotBlank()) candidates.add(primary)
+        if (id > 0L) {
+            val idKey = "${source.jsonValue}:$id"
+            if (idKey != primary) candidates.add(idKey)
+        }
+        val titleKey = "t:${normalizeTitleKey(title)}"
+        if (titleKey != "t:" && titleKey !in candidates) candidates.add(titleKey)
+
+        var best: LocalPlaybackTimecode? = null
+        for (k in candidates) {
+            val tc = loadLocalPlaybackTimecode(context, k) ?: continue
+            val cur = best
+            if (cur == null ||
+                tc.updatedAt > cur.updatedAt ||
+                (tc.updatedAt == cur.updatedAt && tc.sec > cur.sec)
+            ) {
+                best = tc
+            }
+        }
+        return best
+    }
+
+    fun syncLocalPlaybackTimecodesFromEntries(context: Context, entries: List<WatchedEntry>) {
+        if (entries.isEmpty()) return
+        try {
+            val prefs = context.getSharedPreferences(PLAYBACK_TIMECODE_PREFS, Context.MODE_PRIVATE)
+            val editor = prefs.edit()
+            var changed = false
+            for (e in entries) {
+                if (e.currentEpisode <= 0) continue
+                val sec = e.effectivePositionSec()
+                val entryTs = e.effectiveUpdatedAt()
+                val keys = ArrayList<String>(3)
+                val primary = playbackTimecodeKey(e.id, e.source, e.shikimoriId, e.title)
+                if (primary.isNotBlank()) keys.add(primary)
+                if (e.id > 0L) {
+                    val idKey = "${e.source.jsonValue}:${e.id}"
+                    if (idKey != primary) keys.add(idKey)
+                }
+                val titleKey = "t:${normalizeTitleKey(e.title)}"
+                if (titleKey != "t:" && titleKey !in keys) keys.add(titleKey)
+
+                for (key in keys) {
+                    val existing = loadLocalPlaybackTimecode(context, key)
+                    val shouldWrite = if (existing == null) {
+                        sec > 0 || entryTs > 0L
+                    } else {
+                        val prevTs = normalizeTimestampSecs(existing.updatedAt)
+                        val zeroBlocked = existing.sec > 0 && sec <= 0 &&
+                            !isLegitimateZeroOverride(e.currentEpisode, e.status, e.watchedEpisodes, existing.episode)
+                        when {
+                            zeroBlocked -> false
+                            entryTs > prevTs -> true
+                            entryTs == prevTs -> e.currentEpisode > existing.episode ||
+                                (e.currentEpisode == existing.episode && sec > existing.sec)
+                            else -> existing.sec <= 0 && sec > 0
+                        }
+                    }
+                    if (shouldWrite) {
+                        val effDur = if (e.durationSec > 0) e.durationSec else (existing?.durationSec ?: 0)
+                        editor.putString(key, "${e.currentEpisode}|$sec|$effDur|$entryTs")
+                        changed = true
+                    }
+                }
+            }
+            if (changed) {
+                editor.apply()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     fun applyLocalPlaybackTimecodes(context: Context, entries: MutableList<WatchedEntry>) {
         if (entries.isEmpty()) return
         for (i in entries.indices) {
             val e = entries[i]
-            val key = playbackTimecodeKey(e.id, e.source, e.shikimoriId, e.title)
-            val titleKey = "t:${normalizeTitleKey(e.title)}"
-            val local = loadLocalPlaybackTimecode(context, key)
-                ?: (if (titleKey != key) loadLocalPlaybackTimecode(context, titleKey) else null)
+            val local = loadBestLocalPlaybackTimecode(context, e.id, e.source, e.shikimoriId, e.title)
                 ?: continue
-            if (local.updatedAt > e.lastWatchedAt ||
-                (local.updatedAt == e.lastWatchedAt && local.episode == e.currentEpisode && local.sec > e.effectivePositionSec())
-            ) {
+            if (local.episode <= 0) continue
+            val existingPos = e.effectivePositionSec()
+            val existingTs = e.effectiveUpdatedAt()
+            val localTs = normalizeTimestampSecs(local.updatedAt)
+            if (existingPos > 0 && local.sec <= 0) continue
+            val shouldApply = when {
+                localTs > existingTs -> true
+                localTs == existingTs -> local.episode > e.currentEpisode ||
+                    (local.episode == e.currentEpisode && local.sec > existingPos)
+                else -> existingPos <= 0 && local.sec > 0 &&
+                    !isLegitimateZeroOverride(e.currentEpisode, e.status, e.watchedEpisodes, local.episode)
+            }
+            if (shouldApply) {
                 entries[i] = e.copy(
                     currentEpisode = local.episode,
                     timestampSec = local.sec,
                     lastPositionSec = local.sec,
                     durationSec = if (local.durationSec > 0) local.durationSec else e.durationSec,
-                    lastWatchedAt = maxOf(e.lastWatchedAt, local.updatedAt)
+                    lastWatchedAt = maxOf(e.lastWatchedAt, localTs),
+                    updatedAt = maxOf(existingTs, localTs)
                 )
             }
         }
@@ -293,6 +402,132 @@ object Storage {
                 .clear()
                 .apply()
         } catch (_: Throwable) {
+        }
+    }
+
+    data class LocalPlayerSource(
+        val source: String,
+        val preferredDub: String = "",
+        val translationId: String = "",
+        val updatedAt: Long = 0L
+    )
+
+    fun normalizePlayerSource(raw: String?): String? = when (raw?.trim()?.lowercase()) {
+        "kodik" -> PLAYER_SOURCE_KODIK
+        "anilibria", "aniliberty", "al" -> PLAYER_SOURCE_ANILIBRIA
+        else -> null
+    }
+
+    fun isAniLibriaDubLabel(dub: String?): Boolean {
+        val p = dub?.trim()?.lowercase().orEmpty()
+        return p.isNotEmpty() && (p.contains("anilibria") || p.contains("aniliberty")) && !p.contains("kodik")
+    }
+
+    fun isGenericKodikDubLabel(dub: String?): Boolean {
+        val p = dub?.trim()?.lowercase().orEmpty()
+        return p.isEmpty() || p == "kodik" || p == "kodik (все озвучки)"
+    }
+
+    fun playerSourceKeys(
+        id: Long,
+        source: AnimeSource,
+        shikimoriId: Long?,
+        title: String
+    ): List<String> {
+        val keys = ArrayList<String>(3)
+        val sh = shikimoriId?.takeIf { it > 0L }
+            ?: if (source == AnimeSource.Shikimori && id > 0L) id else null
+        if (sh != null) {
+            keys.add("sh:$sh")
+        }
+        if (id > 0L) {
+            val idKey = "${source.jsonValue}:$id"
+            if (idKey !in keys) keys.add(idKey)
+        }
+        val normTitle = normalizeTitleKey(title)
+        if (normTitle.isNotEmpty()) {
+            val titleKey = "t:$normTitle"
+            if (titleKey !in keys) keys.add(titleKey)
+        }
+        return keys
+    }
+
+    fun saveLocalPlayerSource(
+        context: Context,
+        keys: List<String>,
+        playerSource: String?,
+        preferredDub: String?,
+        translationId: String?,
+        updatedAt: Long = nowUnix()
+    ) {
+        val normSrc = normalizePlayerSource(playerSource) ?: return
+        if (keys.isEmpty()) return
+        val cleanDub = if (normSrc == PLAYER_SOURCE_KODIK) {
+            val rawDub = preferredDub?.trim().orEmpty()
+            if (isGenericKodikDubLabel(rawDub)) "" else rawDub
+        } else {
+            preferredDub?.trim().orEmpty()
+        }
+        val cleanTrId = if (normSrc == PLAYER_SOURCE_KODIK) {
+            translationId?.trim().orEmpty()
+        } else {
+            ""
+        }
+        val safeTs = if (updatedAt > 0L) updatedAt else nowUnix()
+        try {
+            val payload = JSONObject().apply {
+                put("source", normSrc)
+                put("preferred_dub", cleanDub)
+                put("translation_id", cleanTrId)
+                put("updated_at", safeTs)
+            }.toString()
+            val editor = context.getSharedPreferences(PLAYER_SOURCE_PREFS, Context.MODE_PRIVATE).edit()
+            for (k in keys) {
+                val trimmed = k.trim()
+                if (trimmed.isNotEmpty()) {
+                    editor.putString(trimmed, payload)
+                }
+            }
+            editor.apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun loadBestLocalPlayerSource(
+        context: Context,
+        keys: List<String>
+    ): LocalPlayerSource? {
+        if (keys.isEmpty()) return null
+        return try {
+            val prefs = context.getSharedPreferences(PLAYER_SOURCE_PREFS, Context.MODE_PRIVATE)
+            var best: LocalPlayerSource? = null
+            for (k in keys) {
+                val raw = prefs.getString(k, null) ?: continue
+                val obj = try {
+                    JSONObject(raw)
+                } catch (_: Throwable) {
+                    continue
+                }
+                val normSrc = normalizePlayerSource(obj.optString("source", "")) ?: continue
+                val cand = LocalPlayerSource(
+                    source = normSrc,
+                    preferredDub = obj.optString("preferred_dub", "").trim(),
+                    translationId = obj.optString("translation_id", "").trim(),
+                    updatedAt = obj.optLong("updated_at", 0L).coerceAtLeast(0L)
+                )
+                val cur = best
+                if (cur == null ||
+                    cand.updatedAt > cur.updatedAt ||
+                    (cand.updatedAt == cur.updatedAt &&
+                        ((cand.translationId.isNotEmpty() && cur.translationId.isEmpty()) ||
+                            (cand.preferredDub.isNotEmpty() && cur.preferredDub.isEmpty())))
+                ) {
+                    best = cand
+                }
+            }
+            best
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -329,36 +564,35 @@ object Storage {
         return title.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ").lowercase().replace('ё', 'е')
     }
 
-    private fun mergeWatchedEntry(target: WatchedEntry, dup: WatchedEntry): WatchedEntry {
-        val nextId = if (target.id == 0L && dup.id > 0L) dup.id else target.id
-        val nextSource = if (target.id == 0L && dup.id > 0L) dup.source else target.source
-        val nextShId = target.shikimoriId?.takeIf { it > 0L } ?: dup.shikimoriId?.takeIf { it > 0L }
-        val nextEng = target.englishTitle?.takeIf { it.isNotBlank() } ?: dup.englishTitle?.takeIf { it.isNotBlank() }
-        val nextYear = target.year ?: dup.year
-        val nextType = target.releaseType ?: dup.releaseType
-        val nextEpTotal = target.episodesTotal ?: dup.episodesTotal
-        val nextAge = target.ageRating ?: dup.ageRating
-        val nextPoster = target.posterUrl?.takeIf { it.isNotBlank() } ?: dup.posterUrl?.takeIf { it.isNotBlank() }
-        val nextThumb = target.thumbUrl?.takeIf { it.isNotBlank() } ?: dup.thumbUrl?.takeIf { it.isNotBlank() }
-        val nextGenres = if (target.genres.isNotEmpty()) target.genres else dup.genres
-        val nextStatus = if (target.status == STATUS_WATCHED && dup.status != STATUS_WATCHED) dup.status else target.status
-        val targetPos = target.effectivePositionSec()
-        val dupPos = dup.effectivePositionSec()
-        val (nextEp, nextSec, nextDur) = when {
-            dup.lastWatchedAt > target.lastWatchedAt && dup.currentEpisode > 0 ->
-                Triple(dup.currentEpisode, dupPos, if (dup.durationSec > 0) dup.durationSec else target.durationSec)
-            dup.currentEpisode > target.currentEpisode ->
-                Triple(dup.currentEpisode, dupPos, if (dup.durationSec > 0) dup.durationSec else target.durationSec)
-            dup.currentEpisode == target.currentEpisode && dupPos > targetPos ->
-                Triple(target.currentEpisode, dupPos, if (dup.durationSec > 0) dup.durationSec else target.durationSec)
-            else ->
-                Triple(target.currentEpisode, targetPos, if (target.durationSec > 0) target.durationSec else dup.durationSec)
-        }
-        val nextLastWatchedAt = maxOf(target.lastWatchedAt, dup.lastWatchedAt)
-        val nextRating = if (target.rating in 1..10) target.rating else dup.rating
-        val nextNote = target.note.takeIf { it.isNotBlank() } ?: dup.note
-        val nextDub = target.preferredDub.takeIf { it.isNotBlank() } ?: dup.preferredDub
-        return target.copy(
+    fun isLegitimateZeroOverride(
+        newerEp: Int,
+        newerStatus: String,
+        newerWatchedEpisodes: List<Int>,
+        olderEp: Int
+    ): Boolean {
+        val normStatus = normalizeStatus(newerStatus)
+        return (newerEp > olderEp && (olderEp in newerWatchedEpisodes || normStatus == STATUS_WATCHED)) ||
+            (normStatus == STATUS_WATCHED && newerEp > 0 && newerEp >= olderEp)
+    }
+
+    private fun fillMissingMetadata(base: WatchedEntry, other: WatchedEntry): WatchedEntry {
+        val nextId = if (base.id == 0L && other.id > 0L) other.id else base.id
+        val nextSource = if (base.id == 0L && other.id > 0L) other.source else base.source
+        val nextShId = base.shikimoriId?.takeIf { it > 0L } ?: other.shikimoriId?.takeIf { it > 0L }
+        val nextEng = base.englishTitle?.takeIf { it.isNotBlank() } ?: other.englishTitle?.takeIf { it.isNotBlank() }
+        val nextYear = base.year ?: other.year
+        val nextType = base.releaseType ?: other.releaseType
+        val nextEpTotal = base.episodesTotal ?: other.episodesTotal
+        val nextAge = base.ageRating ?: other.ageRating
+        val nextPoster = base.posterUrl?.takeIf { it.isNotBlank() } ?: other.posterUrl?.takeIf { it.isNotBlank() }
+        val nextThumb = base.thumbUrl?.takeIf { it.isNotBlank() } ?: other.thumbUrl?.takeIf { it.isNotBlank() }
+        val nextGenres = if (base.genres.isNotEmpty()) base.genres else other.genres
+        val nextDur = if (base.durationSec > 0) base.durationSec else other.durationSec
+        val nextRating = if (base.rating in 1..10) base.rating else other.rating
+        val nextNote = base.note.takeIf { it.isNotBlank() } ?: other.note
+        val nextDub = base.preferredDub.takeIf { it.isNotBlank() } ?: other.preferredDub
+        val mergedWatched = (base.watchedEpisodes + other.watchedEpisodes).filter { it > 0 }.distinct().sorted()
+        return base.copy(
             id = nextId,
             source = nextSource,
             englishTitle = nextEng,
@@ -371,20 +605,95 @@ object Storage {
             thumbUrl = nextThumb,
             shikimoriId = nextShId,
             genres = nextGenres,
-            status = nextStatus,
-            currentEpisode = nextEp,
-            timestampSec = nextSec,
-            lastPositionSec = nextSec,
             durationSec = nextDur,
-            lastWatchedAt = nextLastWatchedAt,
             rating = nextRating,
             note = nextNote,
             preferredDub = nextDub,
-            totalEpisodes = maxOf(target.totalEpisodes, dup.totalEpisodes),
-            knownReleasedEpisodes = maxOf(target.knownReleasedEpisodes, dup.knownReleasedEpisodes),
-            hasNewEpisode = target.hasNewEpisode || dup.hasNewEpisode,
-            watchedEpisodes = (target.watchedEpisodes + dup.watchedEpisodes).distinct().sorted()
+            totalEpisodes = maxOf(base.totalEpisodes, other.totalEpisodes),
+            knownReleasedEpisodes = maxOf(base.knownReleasedEpisodes, other.knownReleasedEpisodes),
+            hasNewEpisode = base.hasNewEpisode || other.hasNewEpisode,
+            watchedEpisodes = mergedWatched
         )
+    }
+
+    private fun mergeWatchedEntry(target: WatchedEntry, dup: WatchedEntry): WatchedEntry {
+        val targetTs = target.effectiveUpdatedAt()
+        val dupTs = dup.effectiveUpdatedAt()
+        val targetPos = target.effectivePositionSec()
+        val dupPos = dup.effectivePositionSec()
+
+        val combined = when {
+            dupTs > targetTs -> {
+                val zeroBlocked = dupPos <= 0 && targetPos > 0 &&
+                    !isLegitimateZeroOverride(dup.currentEpisode, dup.status, dup.watchedEpisodes, target.currentEpisode)
+                val base = fillMissingMetadata(dup, target)
+                if (zeroBlocked) {
+                    base.copy(
+                        currentEpisode = target.currentEpisode,
+                        timestampSec = targetPos,
+                        lastPositionSec = targetPos,
+                        durationSec = if (target.durationSec > 0) target.durationSec else base.durationSec,
+                        lastWatchedAt = maxOf(target.lastWatchedAt, dup.lastWatchedAt),
+                        updatedAt = dupTs
+                    )
+                } else {
+                    base.copy(
+                        lastWatchedAt = maxOf(target.lastWatchedAt, dup.lastWatchedAt),
+                        updatedAt = dupTs
+                    )
+                }
+            }
+            targetTs > dupTs -> {
+                val rescueZero = targetPos <= 0 && dupPos > 0 &&
+                    !isLegitimateZeroOverride(target.currentEpisode, target.status, target.watchedEpisodes, dup.currentEpisode)
+                val base = fillMissingMetadata(target, dup)
+                if (rescueZero) {
+                    base.copy(
+                        currentEpisode = dup.currentEpisode,
+                        timestampSec = dupPos,
+                        lastPositionSec = dupPos,
+                        durationSec = if (dup.durationSec > 0) dup.durationSec else base.durationSec,
+                        lastWatchedAt = maxOf(target.lastWatchedAt, dup.lastWatchedAt),
+                        updatedAt = targetTs
+                    )
+                } else {
+                    base.copy(
+                        lastWatchedAt = maxOf(target.lastWatchedAt, dup.lastWatchedAt),
+                        updatedAt = targetTs
+                    )
+                }
+            }
+            else -> {
+                val nextStatus = if (target.status == STATUS_WATCHED && dup.status != STATUS_WATCHED) {
+                    normalizeStatus(dup.status)
+                } else {
+                    normalizeStatus(target.status)
+                }
+                val (nextEp, nextSec, nextDur) = when {
+                    dup.currentEpisode > target.currentEpisode &&
+                        (dupPos > 0 || targetPos <= 0 || isLegitimateZeroOverride(dup.currentEpisode, dup.status, dup.watchedEpisodes, target.currentEpisode)) ->
+                        Triple(dup.currentEpisode, dupPos, if (dup.durationSec > 0) dup.durationSec else target.durationSec)
+                    dup.currentEpisode == target.currentEpisode && dupPos > targetPos ->
+                        Triple(target.currentEpisode, dupPos, if (dup.durationSec > 0) dup.durationSec else target.durationSec)
+                    targetPos <= 0 && dupPos > 0 &&
+                        !isLegitimateZeroOverride(target.currentEpisode, target.status, target.watchedEpisodes, dup.currentEpisode) ->
+                        Triple(dup.currentEpisode, dupPos, if (dup.durationSec > 0) dup.durationSec else target.durationSec)
+                    else ->
+                        Triple(target.currentEpisode, targetPos, if (target.durationSec > 0) target.durationSec else dup.durationSec)
+                }
+                fillMissingMetadata(target, dup).copy(
+                    status = nextStatus,
+                    currentEpisode = nextEp,
+                    timestampSec = nextSec,
+                    lastPositionSec = nextSec,
+                    durationSec = nextDur,
+                    lastWatchedAt = maxOf(target.lastWatchedAt, dup.lastWatchedAt),
+                    updatedAt = maxOf(targetTs, dupTs)
+                )
+            }
+        }
+        val effPos = combined.effectivePositionSec()
+        return combined.copy(timestampSec = effPos, lastPositionSec = effPos)
     }
 
     fun sanitizeAndDedupWatched(entries: List<WatchedEntry>): MutableList<WatchedEntry> {
@@ -398,11 +707,16 @@ object Storage {
             val normStatus = normalizeStatus(raw.status)
             val shId = raw.shikimoriId?.takeIf { it > 0L }
                 ?: if (raw.source == AnimeSource.Shikimori && raw.id > 0L) raw.id else null
+            val effPos = raw.effectivePositionSec()
+            val effTs = raw.effectiveUpdatedAt()
             val entry = raw.copy(
                 title = cleanTitle,
                 status = normStatus,
                 shikimoriId = shId,
-                description = null
+                description = null,
+                timestampSec = effPos,
+                lastPositionSec = effPos,
+                updatedAt = if (raw.updatedAt == 0L && effTs > 0L) effTs else raw.updatedAt
             )
             val titleKey = normalizeTitleKey(cleanTitle)
             val existingIdx = shId?.let { byShId[it] } ?: byTitle[titleKey]
@@ -419,6 +733,254 @@ object Storage {
             }
         }
         return result
+    }
+
+    data class SyncMergeResult(
+        val entries: MutableList<WatchedEntry>,
+        val mergedUpdatedAt: Long,
+        val localChanged: Boolean,
+        val cloudNeedsPush: Boolean,
+        val logs: List<String>
+    )
+
+    private fun watchedEntryKey(entry: WatchedEntry): Pair<Long?, String> {
+        val shId = entry.shikimoriId?.takeIf { it > 0L }
+            ?: if (entry.source == AnimeSource.Shikimori && entry.id > 0L) entry.id else null
+        return shId to normalizeTitleKey(entry.title)
+    }
+
+    private fun entriesCoreEqual(a: WatchedEntry, b: WatchedEntry): Boolean {
+        return a.status == b.status &&
+            a.currentEpisode == b.currentEpisode &&
+            a.effectivePositionSec() == b.effectivePositionSec() &&
+            a.durationSec == b.durationSec &&
+            a.rating == b.rating &&
+            a.note == b.note &&
+            a.preferredDub == b.preferredDub &&
+            a.watchedEpisodes == b.watchedEpisodes &&
+            a.effectiveUpdatedAt() == b.effectiveUpdatedAt()
+    }
+
+    private fun listsCoreEqual(a: List<WatchedEntry>, b: List<WatchedEntry>): Boolean {
+        if (a.size != b.size) return false
+        val bBySh = HashMap<Long, Int>()
+        val bByTitle = HashMap<String, Int>()
+        for (i in b.indices) {
+            val (sh, tk) = watchedEntryKey(b[i])
+            if (sh != null) bBySh[sh] = i
+            bByTitle[tk] = i
+        }
+        for (item in a) {
+            val (sh, tk) = watchedEntryKey(item)
+            val idx = sh?.let { bBySh[it] } ?: bByTitle[tk] ?: return false
+            if (!entriesCoreEqual(item, b[idx])) return false
+        }
+        return true
+    }
+
+    private fun mergeSyncPair(
+        op: String,
+        local: WatchedEntry,
+        cloud: WatchedEntry,
+        localSnapTs: Long,
+        cloudSnapTs: Long
+    ): Pair<WatchedEntry, String?> {
+        val lRawTs = local.effectiveUpdatedAt()
+        val cRawTs = cloud.effectiveUpdatedAt()
+        val lTs = if (lRawTs == 0L && cRawTs == 0L) localSnapTs else lRawTs
+        val cTs = if (lRawTs == 0L && cRawTs == 0L) cloudSnapTs else cRawTs
+
+        val lEp = local.currentEpisode
+        val cEp = cloud.currentEpisode
+        val lSec = local.effectivePositionSec()
+        val cSec = cloud.effectivePositionSec()
+
+        val (rawMerged, chosenLabel) = when {
+            cTs > lTs -> {
+                val zeroBlocked = cSec <= 0 && lSec > 0 &&
+                    !isLegitimateZeroOverride(cEp, cloud.status, cloud.watchedEpisodes, lEp)
+                val base = fillMissingMetadata(cloud, local)
+                if (zeroBlocked) {
+                    base.copy(
+                        currentEpisode = lEp,
+                        timestampSec = lSec,
+                        lastPositionSec = lSec,
+                        durationSec = if (local.durationSec > 0) local.durationSec else base.durationSec,
+                        lastWatchedAt = maxOf(local.lastWatchedAt, cloud.lastWatchedAt),
+                        updatedAt = maxOf(cTs, lTs)
+                    ) to "local(zero_guard)"
+                } else {
+                    base.copy(
+                        lastWatchedAt = maxOf(local.lastWatchedAt, cloud.lastWatchedAt),
+                        updatedAt = maxOf(cTs, lTs)
+                    ) to "cloud(newer)"
+                }
+            }
+            lTs > cTs -> {
+                val zeroBlocked = lSec <= 0 && cSec > 0 &&
+                    !isLegitimateZeroOverride(lEp, local.status, local.watchedEpisodes, cEp)
+                val base = fillMissingMetadata(local, cloud)
+                if (zeroBlocked) {
+                    base.copy(
+                        currentEpisode = cEp,
+                        timestampSec = cSec,
+                        lastPositionSec = cSec,
+                        durationSec = if (cloud.durationSec > 0) cloud.durationSec else base.durationSec,
+                        lastWatchedAt = maxOf(local.lastWatchedAt, cloud.lastWatchedAt),
+                        updatedAt = maxOf(lTs, cTs)
+                    ) to "cloud(zero_guard)"
+                } else {
+                    base.copy(
+                        lastWatchedAt = maxOf(local.lastWatchedAt, cloud.lastWatchedAt),
+                        updatedAt = maxOf(lTs, cTs)
+                    ) to "local(newer)"
+                }
+            }
+            else -> {
+                val pickCloud = when {
+                    cSec > 0 && lSec <= 0 && !isLegitimateZeroOverride(lEp, local.status, local.watchedEpisodes, cEp) -> true
+                    lSec > 0 && cSec <= 0 && !isLegitimateZeroOverride(cEp, cloud.status, cloud.watchedEpisodes, lEp) -> false
+                    cEp != lEp -> cEp > lEp
+                    cSec != lSec -> cSec > lSec
+                    else -> cloudSnapTs > localSnapTs
+                }
+                if (pickCloud) {
+                    fillMissingMetadata(cloud, local).copy(
+                        lastWatchedAt = maxOf(local.lastWatchedAt, cloud.lastWatchedAt),
+                        updatedAt = maxOf(cTs, lTs)
+                    ) to "cloud(tie)"
+                } else {
+                    fillMissingMetadata(local, cloud).copy(
+                        lastWatchedAt = maxOf(local.lastWatchedAt, cloud.lastWatchedAt),
+                        updatedAt = maxOf(lTs, cTs)
+                    ) to "local(tie)"
+                }
+            }
+        }
+
+        val effPos = rawMerged.effectivePositionSec()
+        val merged = rawMerged.copy(timestampSec = effPos, lastPositionSec = effPos)
+        val differs = lEp != cEp || lSec != cSec || lTs != cTs || local.status != cloud.status
+        val log = if (differs) {
+            "[LainySync] merge op=$op title=\"${merged.title}\" " +
+                "local=(ep=$lEp, sec=$lSec, updated_at=$lTs) " +
+                "cloud=(ep=$cEp, sec=$cSec, updated_at=$cTs) -> " +
+                "chosen=$chosenLabel (ep=${merged.currentEpisode}, sec=${merged.effectivePositionSec()}, updated_at=${merged.effectiveUpdatedAt()})"
+        } else {
+            null
+        }
+        return merged to log
+    }
+
+    /**
+     * Deterministic two-way merge for Firebase `watched_json` sync (pull, push, auto-sync, login).
+     * Newer record by `updated_at` wins, and a non-zero timecode (`sec > 0`) is never overwritten
+     * by an older or zero (`0`) record from another device.
+     */
+    fun mergeWatchedForSync(
+        op: String,
+        localEntries: List<WatchedEntry>,
+        localUpdatedAt: Long,
+        localIsDirty: Boolean,
+        cloudEntries: List<WatchedEntry>,
+        cloudUpdatedAt: Long
+    ): SyncMergeResult {
+        val localClean = sanitizeAndDedupWatched(localEntries)
+        val cloudClean = sanitizeAndDedupWatched(cloudEntries)
+        val localSnapTs = normalizeTimestampSecs(localUpdatedAt)
+        val cloudSnapTs = normalizeTimestampSecs(cloudUpdatedAt)
+
+        val cloudBySh = HashMap<Long, Int>()
+        val cloudByTitle = HashMap<String, Int>()
+        for (i in cloudClean.indices) {
+            val (sh, tk) = watchedEntryKey(cloudClean[i])
+            if (sh != null) cloudBySh[sh] = i
+            cloudByTitle[tk] = i
+        }
+
+        val matchedCloud = BooleanArray(cloudClean.size)
+        val mergedRaw = ArrayList<WatchedEntry>(maxOf(localClean.size, cloudClean.size))
+        val logs = ArrayList<String>()
+
+        for (l in localClean) {
+            val (sh, tk) = watchedEntryKey(l)
+            val cIdx = sh?.let { cloudBySh[it] } ?: cloudByTitle[tk]
+            if (cIdx != null) {
+                matchedCloud[cIdx] = true
+                val (entry, log) = mergeSyncPair(op, l, cloudClean[cIdx], localSnapTs, cloudSnapTs)
+                if (log != null) logs.add(log)
+                mergedRaw.add(entry)
+            } else {
+                val lTs = l.effectiveUpdatedAt()
+                val keepLocalOnly = localIsDirty ||
+                    cloudSnapTs == 0L ||
+                    localSnapTs >= cloudSnapTs ||
+                    lTs > cloudSnapTs ||
+                    (l.effectivePositionSec() > 0 && lTs >= cloudSnapTs)
+                if (keepLocalOnly) {
+                    logs.add(
+                        "[LainySync] merge op=$op title=\"${l.title}\" " +
+                            "local=(ep=${l.currentEpisode}, sec=${l.effectivePositionSec()}, updated_at=$lTs) " +
+                            "cloud=none -> chosen=local_only"
+                    )
+                    mergedRaw.add(l)
+                } else {
+                    logs.add(
+                        "[LainySync] merge op=$op title=\"${l.title}\" " +
+                            "local=(ep=${l.currentEpisode}, sec=${l.effectivePositionSec()}, updated_at=$lTs) " +
+                            "cloud=deleted(updated_at=$cloudSnapTs) -> chosen=cloud_deleted"
+                    )
+                }
+            }
+        }
+
+        for (i in cloudClean.indices) {
+            if (matchedCloud[i]) continue
+            val c = cloudClean[i]
+            val cTs = c.effectiveUpdatedAt()
+            val keepCloudOnly = localClean.isEmpty() ||
+                localSnapTs == 0L ||
+                cloudSnapTs >= localSnapTs ||
+                cTs > localSnapTs
+            if (keepCloudOnly) {
+                logs.add(
+                    "[LainySync] merge op=$op title=\"${c.title}\" local=none " +
+                        "cloud=(ep=${c.currentEpisode}, sec=${c.effectivePositionSec()}, updated_at=$cTs) " +
+                        "-> chosen=cloud_only"
+                )
+                mergedRaw.add(c)
+            } else {
+                logs.add(
+                    "[LainySync] merge op=$op title=\"${c.title}\" local=deleted(updated_at=$localSnapTs) " +
+                        "cloud=(ep=${c.currentEpisode}, sec=${c.effectivePositionSec()}, updated_at=$cTs) " +
+                        "-> chosen=local_deleted"
+                )
+            }
+        }
+
+        val merged = sanitizeAndDedupWatched(mergedRaw)
+        val localChanged = !listsCoreEqual(localClean, merged)
+        val cloudDiffers = !listsCoreEqual(cloudClean, merged)
+        val maxEntryTs = merged.maxOfOrNull { it.effectiveUpdatedAt() } ?: 0L
+        var mergedUpdatedAt = maxOf(localSnapTs, cloudSnapTs, maxEntryTs)
+        val cloudNeedsPush = cloudDiffers || (localIsDirty && mergedUpdatedAt > cloudSnapTs)
+        if (cloudNeedsPush && mergedUpdatedAt <= cloudSnapTs) {
+            mergedUpdatedAt = maxOf(nowUnix(), cloudSnapTs + 1L)
+        }
+
+        logs.add(
+            "[LainySync] sync op=$op local=(items=${localClean.size}, updated_at=$localSnapTs) " +
+                "cloud=(items=${cloudClean.size}, updated_at=$cloudSnapTs) -> " +
+                "merged=(items=${merged.size}, updated_at=$mergedUpdatedAt, local_changed=$localChanged, cloud_needs_push=$cloudNeedsPush)"
+        )
+
+        return SyncMergeResult(
+            entries = merged,
+            mergedUpdatedAt = mergedUpdatedAt,
+            localChanged = localChanged,
+            cloudNeedsPush = cloudNeedsPush,
+            logs = logs
+        )
     }
 
     fun buildExportTxt(entries: List<WatchedEntry>): String {

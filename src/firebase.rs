@@ -1799,11 +1799,18 @@ fn rollback_last_seen(claimed_now: u64, prev: u64) {
     );
 }
 
+#[derive(Debug, Clone)]
+pub enum CurrentWatchingUpdate {
+    Keep,
+    Set(CurrentWatchingInfo),
+    Clear,
+}
+
 fn build_public_status_fields(
     session: &AuthSession,
     profile: &ProfileData,
     entries: &[WatchedEntry],
-    explicit_current: Option<CurrentWatchingInfo>,
+    current_watching: CurrentWatchingUpdate,
     now: u64,
     include_last_seen: bool,
     include_is_premium: bool,
@@ -1812,33 +1819,20 @@ fn build_public_status_fields(
 ) {
     let watching_items = build_watching_items(entries);
 
-    let current = if profile.hide_watching_status {
-        None
+    let effective_cw = if profile.hide_watching_status {
+        CurrentWatchingUpdate::Clear
     } else {
-        explicit_current.or_else(|| {
-            watching_items.first().map(|w| CurrentWatchingInfo {
-                title: w.title.clone(),
-                episode: w.current_episode,
-                episodes_total: w.episodes_total,
-                poster_url: w.poster_url.clone(),
-                updated_at: now,
-                shikimori_id: w.shikimori_id,
-                anime_id: w.anime_id,
-                source: w.source.clone(),
-            })
-        })
+        current_watching
     };
 
     let nick = profile.nickname.trim();
-    for key in [
-        "email",
-        "hide_watching_status",
-        "current_watching",
-        "watching_list",
-    ] {
+    for key in ["email", "hide_watching_status", "watching_list"] {
         if !mask.contains(&key) {
             mask.push(key);
         }
+    }
+    if !matches!(effective_cw, CurrentWatchingUpdate::Keep) && !mask.contains(&"current_watching") {
+        mask.push("current_watching");
     }
     if include_is_premium && !mask.contains(&"is_premium") {
         mask.push("is_premium");
@@ -1878,26 +1872,30 @@ fn build_public_status_fields(
         json!({ "booleanValue": profile.hide_watching_status }),
     );
 
-    if let Some(cw) = current {
-        fields.insert(
-            "current_watching".into(),
-            json!({
-                "mapValue": {
-                    "fields": {
-                        "title": { "stringValue": cw.title },
-                        "episode": { "integerValue": cw.episode.to_string() },
-                        "episodes_total": { "integerValue": cw.episodes_total.to_string() },
-                        "poster_url": { "stringValue": cw.poster_url },
-                        "updated_at": { "integerValue": (if cw.updated_at > 0 { cw.updated_at } else { now }).to_string() },
-                        "shikimori_id": { "integerValue": cw.shikimori_id.to_string() },
-                        "anime_id": { "integerValue": cw.anime_id.to_string() },
-                        "source": { "stringValue": cw.source }
+    match effective_cw {
+        CurrentWatchingUpdate::Set(cw) => {
+            fields.insert(
+                "current_watching".into(),
+                json!({
+                    "mapValue": {
+                        "fields": {
+                            "title": { "stringValue": cw.title },
+                            "episode": { "integerValue": cw.episode.to_string() },
+                            "episodes_total": { "integerValue": cw.episodes_total.to_string() },
+                            "poster_url": { "stringValue": cw.poster_url },
+                            "updated_at": { "integerValue": (if cw.updated_at > 0 { cw.updated_at } else { now }).to_string() },
+                            "shikimori_id": { "integerValue": cw.shikimori_id.to_string() },
+                            "anime_id": { "integerValue": cw.anime_id.to_string() },
+                            "source": { "stringValue": cw.source }
+                        }
                     }
-                }
-            }),
-        );
-    } else {
-        fields.insert("current_watching".into(), json!({ "nullValue": null }));
+                }),
+            );
+        }
+        CurrentWatchingUpdate::Clear => {
+            fields.insert("current_watching".into(), json!({ "nullValue": null }));
+        }
+        CurrentWatchingUpdate::Keep => {}
     }
 
     let arr_vals: Vec<serde_json::Value> = watching_items
@@ -1930,7 +1928,7 @@ pub fn push_cloud_watched_and_status(
     profile: &ProfileData,
     entries: &[WatchedEntry],
     updated_at: u64,
-    explicit_current: Option<CurrentWatchingInfo>,
+    current_watching: CurrentWatchingUpdate,
     include_is_premium: bool,
 ) -> Result<(AuthSession, u64), String> {
     if !config.is_configured() {
@@ -1959,7 +1957,7 @@ pub fn push_cloud_watched_and_status(
         session,
         profile,
         entries,
-        explicit_current,
+        current_watching,
         now,
         include_last_seen,
         include_is_premium,
@@ -1997,13 +1995,16 @@ pub fn push_public_status(
     session: &AuthSession,
     profile: &ProfileData,
     entries: &[WatchedEntry],
-    explicit_current: Option<CurrentWatchingInfo>,
+    current_watching: CurrentWatchingUpdate,
     include_is_premium: bool,
 ) -> Result<AuthSession, String> {
     let now = now_unix();
     let claimed_last_seen_prev = try_claim_last_seen(now);
     let include_last_seen = claimed_last_seen_prev.is_some();
-    if explicit_current.is_none() && !include_last_seen {
+    if matches!(current_watching, CurrentWatchingUpdate::Keep)
+        && !profile.hide_watching_status
+        && !include_last_seen
+    {
         return Ok(session.clone());
     }
 
@@ -2013,7 +2014,7 @@ pub fn push_public_status(
         session,
         profile,
         entries,
-        explicit_current,
+        current_watching,
         now,
         include_last_seen,
         include_is_premium,

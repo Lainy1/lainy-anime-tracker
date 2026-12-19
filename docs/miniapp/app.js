@@ -13,9 +13,19 @@
     isAdmin: false,
     adminGrantDays: 0,
     adminGrantPermanent: true,
+    adminPromoDays: 30,
     subscribers: [],
+    promos: [],
+    trustedDevices: [],
     editingSub: null,
+    pendingConfirm: null,
   };
+
+  function getInitData() {
+    const live = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp.initData || "" : "";
+    if (live) state.initData = live;
+    return state.initData || "";
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -51,15 +61,16 @@
     if (!API_BASE) throw new Error("API_BASE_URL не настроен в config.js");
     const cleanRoute = String(route || "").replace(/^\/+/, "");
     const url = `${API_BASE}?route=${cleanRoute}`;
+    const initData = getInitData();
     const resp = await fetch(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Telegram-Init-Data": state.initData,
+        "X-Telegram-Init-Data": initData,
       },
       body: JSON.stringify({
         ...payload,
-        initData: state.initData,
+        initData,
       }),
     });
     const data = await resp.json().catch(() => ({}));
@@ -229,7 +240,11 @@
     $("tab-admin").setAttribute("aria-selected", !isUser ? "true" : "false");
     $("view-user").classList.toggle("hidden", !isUser);
     $("view-admin").classList.toggle("hidden", isUser);
-    if (!isUser) loadSubscribers();
+    if (!isUser) {
+      loadSubscribers();
+      loadPromos();
+      loadTrustedDevices();
+    }
   }
 
   async function loadSubscribers() {
@@ -292,22 +307,186 @@
     $("days-modal").showModal();
   }
 
+  function askConfirm(title, text, onConfirm) {
+    const dlg = $("confirm-modal");
+    if (!dlg || typeof dlg.showModal !== "function") {
+      onConfirm();
+      return;
+    }
+    $("confirm-modal-title").textContent = title;
+    $("confirm-modal-text").textContent = text;
+    state.pendingConfirm = onConfirm;
+    dlg.showModal();
+  }
+
   async function revokeSubscriber(sub) {
     const label = sub.email || sub.uid;
-    if (!window.confirm(`Отобрать подписку у ${label}?`)) return;
+    askConfirm("Отобрать подписку", `Отобрать подписку у ${label}?`, async () => {
+      try {
+        await apiCall("api/admin/revoke", { uid: sub.uid });
+        showToast(`Подписка отозвана у ${label}`, "success");
+        loadSubscribers();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  }
+
+  async function loadPromos() {
+    const listEl = $("admin-promos-list");
+    if (!listEl) return;
+    listEl.innerHTML = `<div class="muted-text">Загрузка промокодов...</div>`;
     try {
-      await apiCall("api/admin/revoke", { uid: sub.uid });
-      showToast(`Подписка отозвана у ${label}`, "success");
-      loadSubscribers();
+      const res = await apiCall("api/promo/list", {});
+      state.promos = Array.isArray(res.promos) ? res.promos : [];
+      $("admin-promos-count").textContent = String(state.promos.length);
+      renderPromos();
+    } catch (err) {
+      listEl.innerHTML = `<div class="muted-text">Ошибка: ${escapeHtml(err.message)}</div>`;
+      showToast(err.message, "error");
+    }
+  }
+
+  function renderPromos() {
+    const listEl = $("admin-promos-list");
+    if (!listEl) return;
+    if (!state.promos.length) {
+      listEl.innerHTML = `<div class="muted-text">Промокодов пока нет.</div>`;
+      return;
+    }
+
+    listEl.innerHTML = "";
+    for (const promo of state.promos) {
+      const limitLabel = promo.max_uses === 0 ? "∞" : String(promo.max_uses);
+      const badgeCls = promo.active ? "badge-premium" : "badge-muted";
+      const badgeText = promo.active ? "Активен" : "Использован";
+      const item = document.createElement("div");
+      item.className = "sub-item";
+      item.innerHTML = `
+        <div class="sub-item-head">
+          <span class="sub-item-email">${escapeHtml(promo.code)}</span>
+          <span class="badge ${badgeCls}">${badgeText}</span>
+        </div>
+        <div class="sub-item-meta">${escapeHtml(String(promo.days))} дн. • Активаций: ${escapeHtml(String(promo.used_count || 0))} / ${escapeHtml(limitLabel)}</div>
+        <div class="sub-item-actions">
+          <button type="button" class="btn btn-ghost btn-sm btn-copy-promo" aria-label="Скопировать промокод ${escapeHtml(promo.code)}">Копировать</button>
+          <button type="button" class="btn btn-danger btn-sm btn-delete-promo" aria-label="Удалить промокод ${escapeHtml(promo.code)}">Удалить</button>
+        </div>
+      `;
+
+      item.querySelector(".btn-copy-promo").addEventListener("click", async () => {
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            await navigator.clipboard.writeText(promo.code);
+            showToast(`Скопировано: ${promo.code}`, "success");
+          } else {
+            showToast(promo.code, "info");
+          }
+        } catch {
+          showToast(promo.code, "info");
+        }
+      });
+
+      item.querySelector(".btn-delete-promo").addEventListener("click", () => {
+        askConfirm("Удалить промокод", `Удалить промокод ${promo.code}?`, async () => {
+          await deletePromoByCode(promo.code);
+        });
+      });
+
+      listEl.appendChild(item);
+    }
+  }
+
+  async function deletePromoByCode(code) {
+    const clean = String(code || "").trim().toUpperCase();
+    if (!clean) {
+      showToast("Введите промокод для удаления", "error");
+      return;
+    }
+    try {
+      const res = await apiCall("api/promo/delete", { code: clean });
+      showToast(res.message || `Промокод ${clean} удалён`, "success");
+      const delInput = $("admin-promo-delete-input");
+      if (delInput && delInput.value.trim().toUpperCase() === clean) {
+        delInput.value = "";
+      }
+      await loadPromos();
     } catch (err) {
       showToast(err.message, "error");
+    }
+  }
+
+  async function loadTrustedDevices() {
+    const listEl = $("admin-devices-list");
+    if (!listEl) return;
+    listEl.innerHTML = `<div class="muted-text">Загрузка устройств...</div>`;
+    try {
+      const res = await apiCall("api/admin/trusted-devices", {});
+      state.trustedDevices = Array.isArray(res.devices) ? res.devices : [];
+      $("admin-devices-count").textContent = String(state.trustedDevices.length);
+      renderTrustedDevices();
+    } catch (err) {
+      listEl.innerHTML = `<div class="muted-text">Ошибка: ${escapeHtml(err.message)}</div>`;
+      showToast(err.message, "error");
+    }
+  }
+
+  function renderTrustedDevices() {
+    const listEl = $("admin-devices-list");
+    if (!listEl) return;
+    if (!state.trustedDevices.length) {
+      listEl.innerHTML = `<div class="muted-text">Доверенных устройств нет.</div>`;
+      return;
+    }
+
+    listEl.innerHTML = "";
+    for (const dev of state.trustedDevices) {
+      const item = document.createElement("div");
+      item.className = "sub-item";
+      const ipText = dev.last_ip || dev.ip || "—";
+      const untilText = dev.trusted_until ? formatDate(dev.trusted_until) : "—";
+      item.innerHTML = `
+        <div class="sub-item-head">
+          <span class="sub-item-email">${escapeHtml(dev.device_name || dev.device_id)}</span>
+          <span class="badge badge-special">2FA</span>
+        </div>
+        <div class="sub-item-meta">ID: ${escapeHtml(dev.device_id)} • IP: ${escapeHtml(ipText)} • до ${escapeHtml(untilText)}</div>
+        <div class="sub-item-actions">
+          <button type="button" class="btn btn-danger btn-sm btn-revoke-device" aria-label="Отозвать устройство ${escapeHtml(dev.device_name || dev.device_id)}">Отозвать доступ</button>
+        </div>
+      `;
+
+      item.querySelector(".btn-revoke-device").addEventListener("click", () => {
+        const label = dev.device_name || dev.device_id;
+        askConfirm(
+          "Отозвать устройство",
+          `Отозвать доверенное устройство «${label}»? Текущие 2FA-сессии этого устройства будут немедленно сброшены.`,
+          async () => {
+            try {
+              const res = await apiCall("api/admin/trusted-devices/revoke", {
+                device_id: dev.device_id,
+              });
+              showToast(res.message || "Устройство отозвано", "success");
+              await loadTrustedDevices();
+            } catch (err) {
+              showToast(err.message, "error");
+            }
+          }
+        );
+      });
+
+      listEl.appendChild(item);
     }
   }
 
   function bindEvents() {
     $("btn-refresh").addEventListener("click", () => {
       loadMe();
-      if (!$("view-admin").classList.contains("hidden")) loadSubscribers();
+      if (!$("view-admin").classList.contains("hidden")) {
+        loadSubscribers();
+        loadPromos();
+        loadTrustedDevices();
+      }
     });
 
     $("tab-user").addEventListener("click", () => switchTab("user"));
@@ -419,6 +598,84 @@
         showToast(err.message, "error");
       }
     });
+
+    // Confirmation dialog
+    if ($("btn-confirm-cancel")) {
+      $("btn-confirm-cancel").addEventListener("click", () => {
+        state.pendingConfirm = null;
+        $("confirm-modal").close();
+      });
+    }
+    if ($("confirm-modal-form")) {
+      $("confirm-modal-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const fn = state.pendingConfirm;
+        state.pendingConfirm = null;
+        $("confirm-modal").close();
+        if (typeof fn === "function") await fn();
+      });
+    }
+
+    // Promo codes admin events
+    document.querySelectorAll("#admin-promo-days-chips .chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        document.querySelectorAll("#admin-promo-days-chips .chip").forEach((c) => c.classList.remove("active"));
+        chip.classList.add("active");
+        state.adminPromoDays = Number(chip.dataset.days || 30);
+      });
+    });
+
+    if ($("admin-promo-create-form")) {
+      $("admin-promo-create-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const btn = $("btn-admin-promo-create");
+        const maxUsesRaw = $("admin-promo-max-uses").value.trim();
+        const maxUses = maxUsesRaw === "" ? 1 : Math.floor(Number(maxUsesRaw));
+        if (!Number.isFinite(maxUses) || maxUses < 0) {
+          showToast("Укажите корректный лимит активаций (0 = безлимит)", "error");
+          return;
+        }
+        btn.disabled = true;
+        try {
+          const res = await apiCall("api/promo/create", {
+            days: state.adminPromoDays,
+            max_uses: maxUses,
+          });
+          showToast(`Промокод создан: ${res.code}`, "success");
+          await loadPromos();
+        } catch (err) {
+          showToast(err.message, "error");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+
+    if ($("admin-promo-delete-form")) {
+      $("admin-promo-delete-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const code = ($("admin-promo-delete-input").value || "").trim().toUpperCase();
+        if (!code) {
+          showToast("Введите промокод для удаления", "error");
+          return;
+        }
+        const btn = $("btn-admin-promo-delete");
+        btn.disabled = true;
+        try {
+          await deletePromoByCode(code);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+
+    if ($("btn-admin-promos-reload")) {
+      $("btn-admin-promos-reload").addEventListener("click", loadPromos);
+    }
+
+    if ($("btn-admin-devices-reload")) {
+      $("btn-admin-devices-reload").addEventListener("click", loadTrustedDevices);
+    }
   }
 
   function init() {
