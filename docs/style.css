@@ -354,6 +354,29 @@ code {
   background: linear-gradient(160deg, #131B2E 0%, #121829 60%, #191632 100%);
 }
 
+.release-banner-wrap {
+  margin-bottom: 20px;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.38), 0 0 28px rgba(56, 189, 248, 0.14);
+  background: var(--bg-alt);
+}
+
+.release-banner-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+}
+
+.changelog-badge-img {
+  display: block;
+  height: 32px;
+  width: auto;
+}
+
 .changelog-head {
   display: flex;
   flex-wrap: wrap;

@@ -1,6 +1,22 @@
 const GITHUB_OWNER = "Lainy1";
 const GITHUB_REPO = "lainy-anime-tracker";
-const DEFAULT_VERSION = "v1.7.11";
+const DEFAULT_VERSION = "v2.1.0";
+
+function parseSemver(tag) {
+  const match = String(tag || "").trim().match(/^v?(\d+)\.(\d+)\.(\d+)/i);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function isVersionAtLeast(candidateTag, minTag) {
+  const a = parseSemver(candidateTag);
+  const b = parseSemver(minTag);
+  if (!a || !b) return true;
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return true;
+}
 
 function detectRepo() {
   const host = window.location.hostname || "";
@@ -41,9 +57,9 @@ async function loadLatestRelease() {
   if (mobileNavRepo) mobileNavRepo.href = repoUrl;
   if (footerRepo) footerRepo.href = repoUrl;
   if (footerIssues) footerIssues.href = `${repoUrl}/issues`;
-  if (btnWin) btnWin.href = fallbackReleaseUrl;
-  if (btnAndroid) btnAndroid.href = fallbackReleaseUrl;
-  if (versionBadge) versionBadge.textContent = `✦ Актуальная версия: ${DEFAULT_VERSION}`;
+  if (versionBadge && !versionBadge.textContent.trim()) {
+    versionBadge.textContent = `✦ Актуальная версия: ${DEFAULT_VERSION}`;
+  }
 
   if (!btnWin && !btnAndroid && !versionBadge) {
     return;
@@ -56,9 +72,17 @@ async function loadLatestRelease() {
     if (!resp.ok) return;
 
     const release = await resp.json();
-    if (release.tag_name && versionBadge) {
+    if (!release.tag_name || !isVersionAtLeast(release.tag_name, DEFAULT_VERSION)) {
+      return;
+    }
+
+    if (versionBadge) {
       versionBadge.textContent = `✦ Актуальная версия: ${release.tag_name}`;
     }
+
+    const releaseUrl = release.html_url || fallbackReleaseUrl;
+    if (btnWin) btnWin.href = releaseUrl;
+    if (btnAndroid) btnAndroid.href = releaseUrl;
 
     const assets = Array.isArray(release.assets) ? release.assets : [];
     const exeAsset = assets.find((a) => typeof a.name === "string" && a.name.toLowerCase().endsWith(".exe"));
@@ -76,7 +100,7 @@ async function loadLatestRelease() {
       if (sz && androidSize) androidSize.textContent = `Android 7.0+ • ${sz}`;
     }
   } catch (_) {
-    // Fallback URLs (/releases/latest) remain active
+    // Fallback URLs remain active
   }
 }
 

@@ -7,19 +7,23 @@
     <img src="https://img.shields.io/badge/Windows-Rust%20%2F%20eframe-38BDF8?style=for-the-badge&logo=windows" alt="Windows" />
     <img src="https://img.shields.io/badge/Android-Kotlin-A855F7?style=for-the-badge&logo=android" alt="Android" />
     <img src="https://img.shields.io/badge/Sync-Firebase%20Firestore-EC4899?style=for-the-badge&logo=firebase" alt="Firebase" />
-    <img src="https://img.shields.io/badge/Release-v2.0.5-38BDF8?style=for-the-badge" alt="Version v2.0.5" />
+    <img src="https://img.shields.io/badge/Release-v2.1.0-38BDF8?style=for-the-badge" alt="Version v2.1.0" />
   </p>
 
   <p>
-    <a href="https://lainy1.github.io/lainy-anime-tracker/"><strong>🌐 Скачать с сайта (GitHub Pages)</strong></a> •
-    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.0.5"><strong>📦 Релиз v2.0.5</strong></a> •
-    <a href="https://lainy1.github.io/lainy-anime-tracker/miniapp/"><strong>✨ Telegram Mini App (Premium)</strong></a>
+    <a href="https://lainytracker.ru/"><strong>🌐 Официальный сайт (lainytracker.ru)</strong></a> •
+    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.1.0"><strong>📦 Релиз v2.1.0</strong></a> •
+    <a href="https://lainytracker.ru/miniapp/"><strong>✨ Telegram Mini App (Premium)</strong></a>
+  </p>
+
+  <p>
+    <img src="docs/assets/og-banner-v2.1.0.png" alt="Lainy Anime Tracker v2.1.0 — lainytracker.ru" width="760" />
   </p>
 </div>
 
 ---
 
-## ✦ Возможности (v2.0.5)
+## ✦ Возможности (v2.1.0)
 
 - **Система друзей и статус «Что смотрит друг» (Windows и Android):** поиск друзей по нику или Email, заявки в друзья, индикатор активности, отображение текущего аниме и серии друга в реальном времени и просмотр вкладки «Смотрю» друга с быстрым добавлением в «В планах».
 
@@ -31,6 +35,16 @@
 - **Умное восстановление обложек и офлайн-кэш:** параллельная загрузка постеров с `https://shikimori.io`, проверка HTTP 200 / `image/*`, каскадный фолбэк (`original` → `preview`/`x96` → постер AniLiberty → градиентная заглушка) и автоочистка битого кэша `covers_cache/`.
 - **Импорт со Shikimori, хронология франшиз и JSON-бэкап:** импорт списка со `https://shikimori.io` по нику с резервным прокси Яндекс Облака (`?route=api/shikimori-proxy`), нечёткое сравнение названий, ручная привязка по ссылке, лента связанных релизов (приквелы, сиквелы, фильмы, OVA), сортировка, фильтры по жанрам, «Случайный тайтл» и экспорт/импорт `.json` / `.txt`.
 - **Автосинхронизация в реальном времени (ПК ↔ Android):** фоновый двусторонний обмен с Cloud Firestore каждые 5 минут и при локальных правках.
+
+---
+
+## 🆕 Что нового в v2.1.0
+
+- **Перенос на собственный домен [`https://lainytracker.ru`](https://lainytracker.ru):** приложение, официальный сайт и Telegram Mini App переведены на собственный домен `lainytracker.ru` (HTTPS, GitHub Pages, Firebase, Resend).
+- **Новый сброс пароля через Resend:** красивые фирменные HTML-письма от `noreply@lainytracker.ru` с автоматическим фолбэком на стандартную отправку через Firebase.
+- **Исправление сброса источника, озвучки и позиции плеера на ПК и Android:** при автопереходе и повторном открытии тайтла теперь действует единый приоритет ключей, сохраняются `source` / `dub` / `translation_id` при событиях `kodik_player_current_episode` и `auto_next`, добавлены расширенные диагностические логи `[LainyPlayer]`.
+- **Исправление бага с «миганием» версии на сайте:** устранён баг, из-за которого при открытии сайта на пару секунд отображалась старая версия, добавлены актуальные мета-теги, ассеты `v2.1.0` и cache-busting для статических ресурсов.
+- **Обновлены сборки Windows (`.exe`) и Android (`.apk`):** актуальная версия `v2.1.0`.
 
 ---
 

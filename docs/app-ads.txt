@@ -1,5 +1,5 @@
 # Authorized Digital Sellers (app-ads.txt) for Lainy Anime Tracker
-# Published at: https://lainy1.github.io/lainy-anime-tracker/app-ads.txt
+# Published at: https://lainytracker.ru/app-ads.txt
 #
 # Инструкция для Рекламной сети Яндекса (РСЯ), приложение ID: 20655289
 # 1. Откройте кабинет РСЯ -> Приложения -> приложение 20655289 -> раздел «app-ads.txt».
