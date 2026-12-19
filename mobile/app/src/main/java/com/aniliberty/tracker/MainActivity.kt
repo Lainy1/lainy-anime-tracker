@@ -223,6 +223,7 @@ class MainActivity : Activity() {
     private var restoredPlayerSource: String = Storage.PLAYER_SOURCE_ANILIBRIA
     private var restoredPreferredDub: String = ""
     private var restoredTranslationId: String = ""
+    private var playerSourceUserSetInSession: Boolean = false
     private var playerPageTokenLoaded: Long = -1L
     private var currentBrowserUrl: String? = null
     private var playerWebViewUserAgent: String = AnimeApi.KODIK_BROWSER_USER_AGENT
@@ -1988,9 +1989,16 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
-        fun onEpisodeChange(episode: Int, voice: String?, source: String?, translationId: String?) {
+        fun onEpisodeChange(
+            episode: Int,
+            voice: String?,
+            source: String?,
+            translationId: String?,
+            reason: String?
+        ) {
             val detailSnapshot = currentDetail
             val tokenSnapshot = currentDetailToken
+            val normReason = reason?.trim()?.takeIf { it.isNotEmpty() } ?: "manual"
             mainHandler.post {
                 val targetRel = if (tokenSnapshot == currentDetailToken && currentDetail != null) {
                     currentDetail
@@ -2003,7 +2011,9 @@ class MainActivity : Activity() {
                         dub = voice,
                         translationId = translationId,
                         saveDub = !voice.isNullOrBlank(),
-                        targetRelease = targetRel
+                        targetRelease = targetRel,
+                        reason = normReason,
+                        allowClearDub = false
                     )
                 }
                 if (episode > 0) {
@@ -2035,10 +2045,12 @@ class MainActivity : Activity() {
             browserUrl: String?,
             saveDub: Boolean,
             source: String?,
-            translationId: String?
+            translationId: String?,
+            reason: String?
         ) {
             val detailSnapshot = currentDetail
             val tokenSnapshot = currentDetailToken
+            val normReason = reason?.trim()?.takeIf { it.isNotEmpty() } ?: "manual"
             mainHandler.post {
                 if (!browserUrl.isNullOrBlank()) {
                     currentBrowserUrl = browserUrl
@@ -2054,7 +2066,9 @@ class MainActivity : Activity() {
                     dub = voice,
                     translationId = translationId,
                     saveDub = saveDub,
-                    targetRelease = targetRel
+                    targetRelease = targetRel,
+                    reason = normReason,
+                    allowClearDub = normReason == "manual"
                 )
                 val safeSec = sec.coerceAtLeast(0)
                 if (episode > 0 && safeSec > 0) {
@@ -2782,6 +2796,7 @@ class MainActivity : Activity() {
         restoredPlayerSource = Storage.PLAYER_SOURCE_ANILIBRIA
         restoredPreferredDub = ""
         restoredTranslationId = ""
+        playerSourceUserSetInSession = false
         lastPlayerEp = 0
         lastPlayerPosSec = 0
         lastPlayerDurSec = 0
@@ -2904,45 +2919,7 @@ class MainActivity : Activity() {
             detailDesc.text = if (needsMetaFetch) "Загрузка описания и постера..." else "Описание отсутствует."
         }
 
-        val watchedPrefDub = if (existingIdx >= 0) watched[existingIdx].preferredDub.trim() else ""
-        val srcKeys = collectPlayerSourceKeys(release)
-        val localSrc = Storage.loadBestLocalPlayerSource(this, srcKeys)
-        if (localSrc != null) {
-            restoredPlayerSource = localSrc.source
-            if (localSrc.source == Storage.PLAYER_SOURCE_KODIK) {
-                restoredTranslationId = localSrc.translationId
-                restoredPreferredDub = when {
-                    localSrc.preferredDub.isNotEmpty() && !Storage.isGenericKodikDubLabel(localSrc.preferredDub) ->
-                        localSrc.preferredDub
-                    watchedPrefDub.isNotEmpty() &&
-                        !Storage.isGenericKodikDubLabel(watchedPrefDub) &&
-                        !Storage.isAniLibriaDubLabel(watchedPrefDub) ->
-                        watchedPrefDub
-                    else -> ""
-                }
-            } else {
-                restoredTranslationId = ""
-                restoredPreferredDub = localSrc.preferredDub
-            }
-        } else if (watchedPrefDub.isNotEmpty() && !Storage.isGenericKodikDubLabel(watchedPrefDub)) {
-            if (Storage.isAniLibriaDubLabel(watchedPrefDub)) {
-                restoredPlayerSource = Storage.PLAYER_SOURCE_ANILIBRIA
-                restoredPreferredDub = watchedPrefDub
-                restoredTranslationId = ""
-            } else {
-                restoredPlayerSource = Storage.PLAYER_SOURCE_KODIK
-                restoredPreferredDub = watchedPrefDub
-                restoredTranslationId = ""
-            }
-        } else {
-            restoredPlayerSource = Storage.PLAYER_SOURCE_ANILIBRIA
-            restoredPreferredDub = ""
-            restoredTranslationId = ""
-        }
-        Log.i(
-            "LainyPlayer",
-            "[LainyPlayer] restored_source=$restoredPlayerSource preferred_dub=$restoredPreferredDub translation_id=$restoredTranslationId anime_id=${release.id} shikimori_id=${release.effectiveShikimoriId()} ep=${pendingResumeEpisode ?: 1} resume_sec=$pendingResumeSec"
-        )
+        restorePlayerSourceForRelease(release)
 
         // Pre-set loading state / cached Kodik catalog BEFORE the first updatePlayerUi() call
         // so the player shell never prematurely loads kodik.ydns.eu and wipes pendingSeekSec.
@@ -3333,16 +3310,17 @@ class MainActivity : Activity() {
                             nowUnix()
                         )
                     }
-                    val srcKeysAfterMeta = collectPlayerSourceKeys(updatedRelease)
-                    val savedSrcAfterMeta = Storage.loadBestLocalPlayerSource(this, srcKeysAfterMeta)
-                    if (savedSrcAfterMeta != null) {
+                    if (!playerSourceUserSetInSession) {
+                        restorePlayerSourceForRelease(updatedRelease)
+                    } else {
+                        val srcKeysAfterMeta = collectPlayerSourceKeys(updatedRelease)
                         Storage.saveLocalPlayerSource(
                             this,
                             srcKeysAfterMeta,
-                            savedSrcAfterMeta.source,
-                            savedSrcAfterMeta.preferredDub,
-                            savedSrcAfterMeta.translationId,
-                            savedSrcAfterMeta.updatedAt
+                            restoredPlayerSource,
+                            restoredPreferredDub,
+                            restoredTranslationId,
+                            nowUnix()
                         )
                     }
                     updateTrailerButton(updatedRelease)
@@ -3996,6 +3974,7 @@ class MainActivity : Activity() {
     ? String(state.preferredDub).trim()
     : '';
   let kodikActiveEmbedUrl = '';
+  let kodikFallbackRedirected = false;
   let kodikDiscoveredTranslations = [];
   let kodikReportedMaxEp = 0;
   let pendingKodikSeekSec = 0;
@@ -4612,7 +4591,7 @@ class MainActivity : Activity() {
     const pct = curDur > 0 ? ((curSec * 100) / curDur).toFixed(1) : '100.0';
     console.log('[LainyPlayer] auto_next source=' + (activeKind || 'unknown') + ' anime_id=' + effectiveAnimeId() + ' episode=' + fromEp + '->' + targetEp + ' sec=' + curSec + ' duration=' + curDur + ' percent=' + pct + '%');
     try { window.LainyPlayer?.onAutoNext(fromEp, targetEp, curSec, curDur, activeKind || 'unknown'); } catch (_) {}
-    switchEpisode(targetEp, { autoPlay: true });
+    switchEpisode(targetEp, { autoPlay: true, reason: 'auto_next' });
   }
 
   function startAutoNextCountdown(startFromSec) {
@@ -4761,6 +4740,18 @@ class MainActivity : Activity() {
     return s.replace(/\/+$/, '');
   }
 
+  function kodikMediaPathKey(rawUrl) {
+    const s = canonicalKodikBaseUrl(rawUrl).toLowerCase();
+    if (!s) return '';
+    const m = s.match(/\/(serial|video|seria)\/([^\/?#]+)\/([^\/?#]+)/);
+    return m ? ('/' + m[1] + '/' + m[2] + '/' + m[3]) : '';
+  }
+
+  function isKodikContainerUrl(rawUrl) {
+    const low = canonicalKodikBaseUrl(rawUrl).toLowerCase();
+    return low.indexOf('/serial/') !== -1 || low.indexOf('/video/') !== -1;
+  }
+
   function isDirectKodikMediaUrl(rawUrl) {
     const low = canonicalKodikBaseUrl(rawUrl).toLowerCase();
     return low.indexOf('/serial/') !== -1 || low.indexOf('/video/') !== -1 || low.indexOf('/seria/') !== -1;
@@ -4819,12 +4810,27 @@ class MainActivity : Activity() {
   function findMatchingKodikVoice(trId, trTitle, trEmbedUrl) {
     const cleanId = trId !== undefined && trId !== null ? String(trId).trim() : '';
     if (cleanId) {
-      const byId = voices.find(v => v.kind === 'kodik' && !v.isFallback && v.translationId && String(v.translationId) === cleanId);
+      const byId = voices.find(v => v.kind === 'kodik' && !v.isFallback && v.translationId && String(v.translationId).trim() === cleanId);
       if (byId) return byId;
     }
+    const targetPathKey = kodikMediaPathKey(trEmbedUrl);
     const baseTarget = canonicalKodikBaseUrl(trEmbedUrl);
-    if (baseTarget && isDirectKodikMediaUrl(baseTarget)) {
-      const byUrl = voices.find(v => v.kind === 'kodik' && !v.isFallback && canonicalKodikBaseUrl(v.embedUrl) === baseTarget);
+    if (targetPathKey || (baseTarget && isDirectKodikMediaUrl(baseTarget))) {
+      const byUrl = voices.find(v => {
+        if (v.kind !== 'kodik' || v.isFallback) return false;
+        if (targetPathKey && kodikMediaPathKey(v.embedUrl) === targetPathKey) return true;
+        if (baseTarget && canonicalKodikBaseUrl(v.embedUrl) === baseTarget) return true;
+        if (v.episodeUrls && typeof v.episodeUrls === 'object') {
+          const epVals = Object.values(v.episodeUrls);
+          for (let i = 0; i < epVals.length; i++) {
+            const epU = epVals[i];
+            if (!epU) continue;
+            if (targetPathKey && kodikMediaPathKey(epU) === targetPathKey) return true;
+            if (baseTarget && canonicalKodikBaseUrl(epU) === baseTarget) return true;
+          }
+        }
+        return false;
+      });
       if (byUrl) return byUrl;
     }
     const cleanTitle = String(trTitle || '').trim();
@@ -4846,12 +4852,17 @@ class MainActivity : Activity() {
     if (list.length === 0) return null;
     const cleanId = trId !== undefined && trId !== null ? String(trId).trim() : '';
     if (cleanId) {
-      const byId = list.find(t => t && t.id && String(t.id) === cleanId);
+      const byId = list.find(t => t && t.id && String(t.id).trim() === cleanId);
       if (byId) return byId;
     }
+    const targetPathKey = kodikMediaPathKey(trEmbedUrl);
     const baseTarget = canonicalKodikBaseUrl(trEmbedUrl);
-    if (baseTarget && isDirectKodikMediaUrl(baseTarget)) {
-      const byUrl = list.find(t => t && canonicalKodikBaseUrl(t.embedUrl) === baseTarget);
+    if (targetPathKey || (baseTarget && isDirectKodikMediaUrl(baseTarget))) {
+      const byUrl = list.find(t => {
+        if (!t || !t.embedUrl) return false;
+        if (targetPathKey && kodikMediaPathKey(t.embedUrl) === targetPathKey) return true;
+        return baseTarget && canonicalKodikBaseUrl(t.embedUrl) === baseTarget;
+      });
       if (byUrl) return byUrl;
     }
     const cleanTitle = String(trTitle || '').trim();
@@ -4865,33 +4876,52 @@ class MainActivity : Activity() {
 
   function resolveEffectiveKodikVoice(voiceObj) {
     let baseUrl = voiceObj ? (voiceObj.embedUrl || '') : '';
-    let trId = (voiceObj && !voiceObj.isFallback && voiceObj.translationId)
+    const activeTrId = kodikActiveTranslationId ? String(kodikActiveTranslationId).trim() : '';
+    const voiceTrId = (voiceObj && !voiceObj.isFallback && voiceObj.translationId)
       ? String(voiceObj.translationId).trim()
-      : (kodikActiveTranslationId ? String(kodikActiveTranslationId).trim() : '');
-    let trTitle = (voiceObj && !voiceObj.isFallback && !isGenericFallbackVoiceLabel(voiceObj.label))
-      ? voiceObj.label
-      : (!isGenericFallbackVoiceLabel(kodikActiveTranslationTitle) ? kodikActiveTranslationTitle : '');
+      : '';
+    const stateTrId = (getPreferredSource() === 'kodik' && state.preferredTranslationId)
+      ? String(state.preferredTranslationId).trim()
+      : '';
+    let trId = activeTrId || voiceTrId || stateTrId;
+
+    const activeTitle = !isGenericFallbackVoiceLabel(kodikActiveTranslationTitle)
+      ? String(kodikActiveTranslationTitle || '').trim()
+      : '';
+    const voiceTitle = (voiceObj && !voiceObj.isFallback && !isGenericFallbackVoiceLabel(voiceObj.label))
+      ? String(voiceObj.label || '').trim()
+      : '';
+    const stateTitle = (getPreferredSource() === 'kodik' && !isGenericFallbackVoiceLabel(state.preferredDub))
+      ? String(state.preferredDub || '').trim()
+      : '';
+    const trIdDiffersFromVoice = !!(activeTrId && voiceTrId && activeTrId !== voiceTrId);
+    const titleDiffersFromVoice = !!(activeTitle && voiceTitle && normalizeDubKey(activeTitle) && normalizeDubKey(activeTitle) !== normalizeDubKey(voiceTitle));
+    let trTitle = (voiceObj && !voiceObj.isFallback && !trIdDiffersFromVoice && !titleDiffersFromVoice)
+      ? (voiceTitle || activeTitle || stateTitle)
+      : (activeTitle || voiceTitle || stateTitle);
+
     let isMovie = !!(voiceObj && voiceObj.isMovie);
     let isFallback = !!(voiceObj && (voiceObj.isFallback || isGenericFallbackVoiceLabel(voiceObj.label)));
     let season = Math.max(1, Number(voiceObj && voiceObj.season) || Number(kodikActiveSeason) || 1);
 
+    const hasOverride = isFallback || trIdDiffersFromVoice || titleDiffersFromVoice;
     const matchedVoice = findMatchingKodikVoice(trId, trTitle, kodikActiveEmbedUrl);
-    if (matchedVoice && (isFallback || (trId && voiceObj && voiceObj.translationId && String(voiceObj.translationId) !== trId))) {
+    if (matchedVoice && (hasOverride || matchedVoice.id !== (voiceObj && voiceObj.id))) {
       baseUrl = matchedVoice.embedUrl || baseUrl;
       trId = matchedVoice.translationId || trId;
       trTitle = matchedVoice.label || trTitle;
       isMovie = !!matchedVoice.isMovie;
       isFallback = false;
       if (Number(matchedVoice.season) > 0) season = Number(matchedVoice.season);
-    } else if (isFallback || (trId && voiceObj && voiceObj.translationId && String(voiceObj.translationId) !== trId)) {
+    } else if (hasOverride) {
       const disc = findDiscoveredKodikTranslation(trId, trTitle, kodikActiveEmbedUrl);
-      if (disc && isDirectKodikMediaUrl(disc.embedUrl)) {
+      if (disc && isKodikContainerUrl(disc.embedUrl)) {
         baseUrl = disc.embedUrl;
         trId = disc.id || trId;
         trTitle = disc.title || trTitle;
         isMovie = !!disc.isMovie || baseUrl.toLowerCase().indexOf('/video/') !== -1;
         isFallback = false;
-      } else if (isDirectKodikMediaUrl(kodikActiveEmbedUrl)) {
+      } else if (isKodikContainerUrl(kodikActiveEmbedUrl)) {
         baseUrl = kodikActiveEmbedUrl;
         isMovie = baseUrl.toLowerCase().indexOf('/video/') !== -1;
         isFallback = false;
@@ -4900,39 +4930,91 @@ class MainActivity : Activity() {
     return { baseUrl, translationId: trId || null, translationTitle: trTitle, isMovie, isFallback, season };
   }
 
-  function extractKodikTranslationFromPayload(val) {
-    if (!val || typeof val !== 'object') return null;
-    const trObj = (val.translation && typeof val.translation === 'object') ? val.translation : null;
-    const rawId = val.translation_id ?? val.translationId ?? (trObj ? (trObj.id ?? trObj.translation_id) : null);
-    const trId = (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') ? String(rawId).trim() : '';
+  function extractKodikTranslationFromPayload(val, fullMsg) {
+    const primary = (val && typeof val === 'object') ? val : null;
+    const secondary = (fullMsg && typeof fullMsg === 'object' && fullMsg !== primary) ? fullMsg : null;
+    if (!primary && !secondary) return null;
+    const pTr = (primary && primary.translation && typeof primary.translation === 'object') ? primary.translation : null;
+    const sTr = (secondary && secondary.translation && typeof secondary.translation === 'object') ? secondary.translation : null;
+    const trObj = pTr || sTr;
+    const rawId = (primary ? (primary.translation_id ?? primary.translationId) : null)
+      ?? (trObj ? (trObj.id ?? trObj.translation_id) : null)
+      ?? (secondary ? (secondary.translation_id ?? secondary.translationId) : null);
+    let trId = (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') ? String(rawId).trim() : '';
     const rawTitle = (trObj && (trObj.title || trObj.name))
-      || val.translation_title
-      || val.translationTitle
-      || (typeof val.translation === 'string' ? val.translation : '')
+      || (primary && (primary.translation_title || primary.translationTitle || (typeof primary.translation === 'string' ? primary.translation : '')))
+      || (secondary && (secondary.translation_title || secondary.translationTitle || (typeof secondary.translation === 'string' ? secondary.translation : '')))
       || '';
     const trTitle = String(rawTitle || '').trim();
     let trEmbedUrl = '';
-    const rawLink = val.link || val.url || val.embed_url || val.embedUrl || (trObj && (trObj.link || trObj.url)) || '';
-    if (rawLink && isDirectKodikMediaUrl(String(rawLink))) {
-      trEmbedUrl = canonicalKodikBaseUrl(String(rawLink));
-    } else if (val.media_id && val.media_hash) {
-      const mtype = String(val.media_type || 'serial').trim() || 'serial';
-      trEmbedUrl = 'https://kodikplayer.com/' + mtype + '/' + String(val.media_id).trim() + '/' + String(val.media_hash).trim() + '/720p';
+    const rawLink = (primary && (primary.link || primary.url || primary.embed_url || primary.embedUrl))
+      || (trObj && (trObj.link || trObj.url))
+      || (secondary && (secondary.link || secondary.url || secondary.embed_url || secondary.embedUrl))
+      || '';
+    if (rawLink) {
+      const linkStr = String(rawLink).trim();
+      if (!trId) {
+        const qMatch = linkStr.match(/[?&]translation_id=([^&#]+)/i);
+        if (qMatch && qMatch[1]) {
+          try { trId = decodeURIComponent(qMatch[1]).trim(); } catch (_) { trId = qMatch[1].trim(); }
+        }
+      }
+      if (isDirectKodikMediaUrl(linkStr)) {
+        trEmbedUrl = canonicalKodikBaseUrl(linkStr);
+      }
+    }
+    if (!trEmbedUrl) {
+      const mid = (primary && primary.media_id) || (secondary && secondary.media_id);
+      const mhash = (primary && primary.media_hash) || (secondary && secondary.media_hash);
+      if (mid && mhash) {
+        const mtype = String((primary && primary.media_type) || (secondary && secondary.media_type) || 'serial').trim() || 'serial';
+        trEmbedUrl = 'https://kodikplayer.com/' + mtype + '/' + String(mid).trim() + '/' + String(mhash).trim() + '/720p';
+      }
     }
     if (!trId && !trTitle && !trEmbedUrl) return null;
     return { trId, trTitle, trEmbedUrl };
   }
 
-  function syncKodikTranslationSelection(trId, trTitle, trEmbedUrl, discoveredList) {
+  function syncKodikTranslationSelection(trId, trTitle, trEmbedUrl, discoveredList, opts) {
+    const options = opts || {};
+    const fromUserChange = !!options.fromUserChange;
+    const forceSave = !!options.forceSave;
     if (Array.isArray(discoveredList) && discoveredList.length > 0) {
       kodikDiscoveredTranslations = discoveredList.filter(t => t && (t.id || t.embedUrl || t.title));
     }
     if (activeKind !== 'kodik') return;
     const cleanId = trId !== undefined && trId !== null ? String(trId).trim() : '';
     const cleanTitle = String(trTitle || '').trim();
-    const cleanUrl = isDirectKodikMediaUrl(trEmbedUrl) ? canonicalKodikBaseUrl(trEmbedUrl) : '';
-    let changed = false;
+    const rawDirectUrl = isDirectKodikMediaUrl(trEmbedUrl) ? canonicalKodikBaseUrl(trEmbedUrl) : '';
+    const containerUrl = isKodikContainerUrl(rawDirectUrl) ? rawDirectUrl : '';
 
+    const prevPrefSource = getPreferredSource();
+    const prevPrefDub = String(state.preferredDub || '').trim();
+    const prevPrefTrId = String(state.preferredTranslationId || '').trim();
+
+    const activeV = getActiveVoice();
+    const isInitialFallbackReport = !fromUserChange && !userSelectedVoice && activeV && activeV.isFallback && (Date.now() - kodikLoadedAtMs < 5000);
+    if (isInitialFallbackReport && prevPrefSource === 'kodik' && (prevPrefTrId || (prevPrefDub && !isGenericFallbackVoiceLabel(prevPrefDub)))) {
+      const idMatchesSaved = !!(cleanId && prevPrefTrId && cleanId === prevPrefTrId);
+      const titleMatchesSaved = !!(cleanTitle && prevPrefDub && normalizeDubKey(cleanTitle) === normalizeDubKey(prevPrefDub));
+      if (!idMatchesSaved && !titleMatchesSaved) {
+        const wantedDisc = findDiscoveredKodikTranslation(prevPrefTrId, prevPrefDub, '');
+        if (wantedDisc && isKodikContainerUrl(wantedDisc.embedUrl) && !kodikFallbackRedirected) {
+          kodikFallbackRedirected = true;
+          if (wantedDisc.id) kodikActiveTranslationId = String(wantedDisc.id).trim();
+          if (wantedDisc.title && !isGenericFallbackVoiceLabel(wantedDisc.title)) kodikActiveTranslationTitle = wantedDisc.title;
+          kodikActiveEmbedUrl = canonicalKodikBaseUrl(wantedDisc.embedUrl);
+          console.log('[LainyPlayer] kodik_fallback_redirect_saved trId=' + (kodikActiveTranslationId || '') + ' dub=' + (kodikActiveTranslationTitle || '') + ' url=' + kodikActiveEmbedUrl);
+          playKodik(activeV, true, {
+            resumeTimeSec: pendingKodikSeekSec > 0 ? pendingKodikSeekSec : undefined,
+            autoPlay: pendingKodikAutoPlay
+          });
+        }
+        return;
+      }
+    }
+
+    let changed = false;
     if (cleanId && kodikActiveTranslationId !== cleanId) {
       kodikActiveTranslationId = cleanId;
       changed = true;
@@ -4941,60 +5023,95 @@ class MainActivity : Activity() {
       kodikActiveTranslationTitle = cleanTitle;
       changed = true;
     }
-    if (cleanUrl && kodikActiveEmbedUrl !== cleanUrl) {
-      kodikActiveEmbedUrl = cleanUrl;
+    if (containerUrl && kodikActiveEmbedUrl !== containerUrl) {
+      kodikActiveEmbedUrl = containerUrl;
       changed = true;
     }
 
-    const matchedVoice = findMatchingKodikVoice(kodikActiveTranslationId, kodikActiveTranslationTitle, kodikActiveEmbedUrl);
+    const matchedVoice = findMatchingKodikVoice(cleanId, cleanTitle, rawDirectUrl)
+      || findMatchingKodikVoice(
+        cleanId || kodikActiveTranslationId,
+        cleanTitle || kodikActiveTranslationTitle,
+        rawDirectUrl || kodikActiveEmbedUrl
+      );
     if (matchedVoice) {
-      if (matchedVoice.translationId) kodikActiveTranslationId = matchedVoice.translationId;
-      if (!isGenericFallbackVoiceLabel(matchedVoice.label)) kodikActiveTranslationTitle = matchedVoice.label;
-      if (isDirectKodikMediaUrl(matchedVoice.embedUrl)) kodikActiveEmbedUrl = canonicalKodikBaseUrl(matchedVoice.embedUrl);
+      if (matchedVoice.translationId && kodikActiveTranslationId !== matchedVoice.translationId) {
+        kodikActiveTranslationId = matchedVoice.translationId;
+        changed = true;
+      }
+      if (!isGenericFallbackVoiceLabel(matchedVoice.label) && kodikActiveTranslationTitle !== matchedVoice.label) {
+        kodikActiveTranslationTitle = matchedVoice.label;
+        changed = true;
+      }
+      if (isKodikContainerUrl(matchedVoice.embedUrl)) {
+        const mvUrl = canonicalKodikBaseUrl(matchedVoice.embedUrl);
+        if (kodikActiveEmbedUrl !== mvUrl) {
+          kodikActiveEmbedUrl = mvUrl;
+          changed = true;
+        }
+      }
       if (activeVoiceId !== matchedVoice.id) {
         activeVoiceId = matchedVoice.id;
-        userSelectedVoice = true;
-        state.preferredDub = matchedVoice.label;
         renderVoiceSelect();
         renderEpisodeSelect();
         changed = true;
       }
-    } else if (kodikActiveTranslationId || kodikActiveTranslationTitle) {
-      const disc = findDiscoveredKodikTranslation(kodikActiveTranslationId, kodikActiveTranslationTitle, kodikActiveEmbedUrl);
+    } else if (kodikActiveTranslationId || kodikActiveTranslationTitle || rawDirectUrl) {
+      const disc = findDiscoveredKodikTranslation(cleanId, cleanTitle, rawDirectUrl)
+        || findDiscoveredKodikTranslation(
+          cleanId || kodikActiveTranslationId,
+          cleanTitle || kodikActiveTranslationTitle,
+          rawDirectUrl || kodikActiveEmbedUrl
+        );
       if (disc) {
-        if (disc.id) kodikActiveTranslationId = String(disc.id).trim();
-        if (disc.title && !isGenericFallbackVoiceLabel(disc.title)) kodikActiveTranslationTitle = disc.title;
-        if (isDirectKodikMediaUrl(disc.embedUrl)) kodikActiveEmbedUrl = canonicalKodikBaseUrl(disc.embedUrl);
+        if (disc.id && kodikActiveTranslationId !== String(disc.id).trim()) {
+          kodikActiveTranslationId = String(disc.id).trim();
+          changed = true;
+        }
+        if (disc.title && !isGenericFallbackVoiceLabel(disc.title) && kodikActiveTranslationTitle !== disc.title) {
+          kodikActiveTranslationTitle = disc.title;
+          changed = true;
+        }
+        if (isKodikContainerUrl(disc.embedUrl)) {
+          const dUrl = canonicalKodikBaseUrl(disc.embedUrl);
+          if (kodikActiveEmbedUrl !== dUrl) {
+            kodikActiveEmbedUrl = dUrl;
+            changed = true;
+          }
+        }
       }
     }
 
-    if (changed) {
-      const dubToSave = (matchedVoice && !matchedVoice.isFallback)
-        ? matchedVoice.label
-        : (!isGenericFallbackVoiceLabel(kodikActiveTranslationTitle) ? kodikActiveTranslationTitle : '');
-      const trIdToSave = kodikActiveTranslationId ? String(kodikActiveTranslationId).trim() : '';
-      const dubChanged = !!(dubToSave && state.preferredDub !== dubToSave);
-      const trIdChanged = !!(trIdToSave && String(state.preferredTranslationId || '').trim() !== trIdToSave);
-      if (dubChanged || trIdChanged) {
-        state.preferredSource = 'kodik';
-        if (dubToSave) state.preferredDub = dubToSave;
-        if (trIdToSave) state.preferredTranslationId = trIdToSave;
-        userSelectedVoice = true;
-        const liveSnap = captureLiveNonZeroProgress();
-        const voiceSec = liveSnap && liveSnap.sec > 0 ? liveSnap.sec : 0;
-        try {
-          window.LainyPlayer?.onVoiceChange(
-            currentEpisode,
-            voiceSec,
-            dubToSave || '',
-            kodikActiveEmbedUrl || activeKodikSrc || '',
-            !!dubToSave,
-            'kodik',
-            trIdToSave
-          );
-        } catch (_) {}
-      }
-      console.log('[LainyPlayer] kodik_translation_sync id=' + (kodikActiveTranslationId || '') + ' title=' + (kodikActiveTranslationTitle || '') + ' url=' + (kodikActiveEmbedUrl || '') + ' activeVoiceId=' + (activeVoiceId || ''));
+    const dubToSave = (matchedVoice && !matchedVoice.isFallback)
+      ? matchedVoice.label
+      : (!isGenericFallbackVoiceLabel(kodikActiveTranslationTitle) ? kodikActiveTranslationTitle : '');
+    const trIdToSave = kodikActiveTranslationId ? String(kodikActiveTranslationId).trim() : '';
+    const sourceChanged = prevPrefSource !== 'kodik';
+    const dubChanged = !!(dubToSave && prevPrefDub !== dubToSave);
+    const trIdChanged = !!(trIdToSave && prevPrefTrId !== trIdToSave);
+
+    if ((changed || forceSave) && (sourceChanged || dubChanged || trIdChanged)) {
+      state.preferredSource = 'kodik';
+      if (dubToSave) state.preferredDub = dubToSave;
+      if (trIdToSave) state.preferredTranslationId = trIdToSave;
+      if (fromUserChange || dubChanged || trIdChanged) userSelectedVoice = true;
+      const liveSnap = captureLiveNonZeroProgress();
+      const voiceSec = liveSnap && liveSnap.sec > 0 ? liveSnap.sec : 0;
+      try {
+        window.LainyPlayer?.onVoiceChange(
+          currentEpisode,
+          voiceSec,
+          dubToSave || '',
+          kodikActiveEmbedUrl || activeKodikSrc || '',
+          !!dubToSave,
+          'kodik',
+          trIdToSave,
+          'kodik_msg'
+        );
+      } catch (_) {}
+    }
+    if (changed || forceSave) {
+      console.log('[LainyPlayer] kodik_translation_sync id=' + (kodikActiveTranslationId || '') + ' title=' + (kodikActiveTranslationTitle || '') + ' url=' + (kodikActiveEmbedUrl || '') + ' activeVoiceId=' + (activeVoiceId || '') + ' fromUser=' + fromUserChange);
     }
   }
 
@@ -5369,13 +5486,14 @@ class MainActivity : Activity() {
     if (!v) return;
     activeVoiceId = v.id;
     activeKind = v.kind;
+    if (options.userAction) kodikFallbackRedirected = false;
     if (v.kind === 'kodik') {
       if (Number(v.season) > 0) kodikActiveSeason = Number(v.season);
       if (!v.isFallback && !isGenericFallbackVoiceLabel(v.label)) {
         if (v.translationId) kodikActiveTranslationId = String(v.translationId).trim();
         else if (options.userAction) kodikActiveTranslationId = null;
         kodikActiveTranslationTitle = v.label;
-        kodikActiveEmbedUrl = isDirectKodikMediaUrl(v.embedUrl) ? canonicalKodikBaseUrl(v.embedUrl) : '';
+        kodikActiveEmbedUrl = isKodikContainerUrl(v.embedUrl) ? canonicalKodikBaseUrl(v.embedUrl) : '';
       } else if (options.userAction) {
         kodikActiveTranslationId = null;
         kodikActiveTranslationTitle = '';
@@ -5407,7 +5525,8 @@ class MainActivity : Activity() {
           bUrl,
           saveDub,
           playerSource,
-          trId
+          trId,
+          'manual'
         );
       } catch (_) {}
     }
@@ -5516,7 +5635,20 @@ class MainActivity : Activity() {
   window.__lainyUpdateSources = function(nextState) {
     if (!nextState || nextState.token !== state.token) return;
     const prevVoice = getActiveVoice();
+    const prevPrefSource = state.preferredSource;
+    const prevPrefDub = state.preferredDub;
+    const prevPrefTrId = state.preferredTranslationId;
     state = nextState;
+    if (userSelectedVoice) {
+      state.preferredSource = prevPrefSource;
+      state.preferredDub = prevPrefDub;
+      state.preferredTranslationId = prevPrefTrId;
+    } else if (getPreferredSource() === 'kodik') {
+      const nextTrId = String(state.preferredTranslationId || '').trim();
+      const nextDub = String(state.preferredDub || '').trim();
+      if (nextTrId && !kodikActiveTranslationId) kodikActiveTranslationId = nextTrId;
+      if (nextDub && !isGenericFallbackVoiceLabel(nextDub) && !kodikActiveTranslationTitle) kodikActiveTranslationTitle = nextDub;
+    }
     if (Array.isArray(state.watchedEpisodes)) {
       state.watchedEpisodes.forEach(ep => autoMarkedWatchedSet.add(Number(ep)));
     }
@@ -5542,9 +5674,19 @@ class MainActivity : Activity() {
       }
     }
     renderEpisodeSelect();
+    const prefSourceNow = getPreferredSource();
     const prefNow = !userSelectedVoice ? findVoiceByPreferredDub(state.preferredDub) : null;
     const activeStillExists = !!(activeVoiceId && voices.some(v => v.id === activeVoiceId));
-    if (!activeStillExists || (!hasPlaybackActivity && prefNow && activeVoiceId !== prefNow.id)) {
+    const sourceMismatch = !userSelectedVoice && (
+      (prefSourceNow === 'kodik' && activeKind === 'al')
+      || (prefSourceNow === 'anilibria' && activeKind === 'kodik')
+    );
+    if (sourceMismatch && prefSourceNow === 'kodik' && state.loadingKodik) {
+      stopHlsVideo();
+      activeVoiceId = null;
+      activeKind = null;
+    }
+    if (!activeStillExists || sourceMismatch || (!hasPlaybackActivity && prefNow && activeVoiceId !== prefNow.id)) {
       evaluateSelection();
     } else {
       renderVoiceSelect();
@@ -5569,7 +5711,7 @@ class MainActivity : Activity() {
           if (!v.isFallback) {
             kodikActiveTranslationId = v.translationId ? String(v.translationId).trim() : null;
             kodikActiveTranslationTitle = v.label;
-            kodikActiveEmbedUrl = isDirectKodikMediaUrl(v.embedUrl) ? canonicalKodikBaseUrl(v.embedUrl) : '';
+            kodikActiveEmbedUrl = isKodikContainerUrl(v.embedUrl) ? canonicalKodikBaseUrl(v.embedUrl) : '';
             state.preferredDub = v.label;
             state.preferredTranslationId = kodikActiveTranslationId || '';
           } else {
@@ -5608,18 +5750,44 @@ class MainActivity : Activity() {
     }
     let v = getActiveVoice();
     if (v && v.kind === 'kodik') {
-      const matched = findMatchingKodikVoice(kodikActiveTranslationId, kodikActiveTranslationTitle, kodikActiveEmbedUrl);
-      if (matched && (v.isFallback || matched.id === v.id)) {
+      const matched = findMatchingKodikVoice(
+        kodikActiveTranslationId || (v.isFallback ? state.preferredTranslationId : v.translationId),
+        kodikActiveTranslationTitle || (v.isFallback ? state.preferredDub : v.label),
+        kodikActiveEmbedUrl
+      );
+      if (matched) {
         v = matched;
         activeVoiceId = matched.id;
+        if (matched.translationId) kodikActiveTranslationId = String(matched.translationId).trim();
+        if (!isGenericFallbackVoiceLabel(matched.label)) kodikActiveTranslationTitle = matched.label;
+        if (isKodikContainerUrl(matched.embedUrl)) kodikActiveEmbedUrl = canonicalKodikBaseUrl(matched.embedUrl);
       }
     }
-    const effectiveVoiceLabel = v
-      ? (!v.isFallback ? v.label : (!isGenericFallbackVoiceLabel(kodikActiveTranslationTitle) ? kodikActiveTranslationTitle : ''))
+    const effKodik = (v && v.kind === 'kodik') ? resolveEffectiveKodikVoice(v) : null;
+    const epPlayerSource = v ? (v.kind === 'kodik' ? 'kodik' : 'anilibria') : getPreferredSource();
+    const epTrId = (v && v.kind === 'kodik')
+      ? String((effKodik && effKodik.translationId) || kodikActiveTranslationId || (v.translationId || '') || (getPreferredSource() === 'kodik' ? (state.preferredTranslationId || '') : '')).trim()
       : '';
+    const effectiveVoiceLabel = (v && v.kind === 'kodik')
+      ? (
+          (effKodik && !isGenericFallbackVoiceLabel(effKodik.translationTitle) ? effKodik.translationTitle : '')
+          || (!v.isFallback && !isGenericFallbackVoiceLabel(v.label) ? v.label : '')
+          || (!isGenericFallbackVoiceLabel(kodikActiveTranslationTitle) ? kodikActiveTranslationTitle : '')
+          || (getPreferredSource() === 'kodik' && !isGenericFallbackVoiceLabel(state.preferredDub) ? String(state.preferredDub).trim() : '')
+          || ''
+        )
+      : (v ? v.label : '');
     if (v) {
       userSelectedVoice = true;
+      state.preferredSource = epPlayerSource;
       if (effectiveVoiceLabel) state.preferredDub = effectiveVoiceLabel;
+      if (epPlayerSource === 'kodik') {
+        if (epTrId) {
+          kodikActiveTranslationId = epTrId;
+          state.preferredTranslationId = epTrId;
+        }
+        if (effectiveVoiceLabel) kodikActiveTranslationTitle = effectiveVoiceLabel;
+      }
     }
     currentEpisode = clamped;
     pendingSeekSec = 0;
@@ -5641,12 +5809,9 @@ class MainActivity : Activity() {
     updateTimecodeBadge(0, 0);
     renderVoiceSelect();
     renderEpisodeSelect();
-    const epPlayerSource = v ? (v.kind === 'kodik' ? 'kodik' : 'anilibria') : '';
-    const epTrId = v && v.kind === 'kodik'
-      ? (kodikActiveTranslationId || (v.translationId ? String(v.translationId).trim() : ''))
-      : '';
-    console.log('[LainyPlayer] switchEpisode ep=' + currentEpisode + ' voice=' + (effectiveVoiceLabel || (v ? v.label : '')) + ' trId=' + epTrId);
-    try { window.LainyPlayer?.onEpisodeChange(currentEpisode, effectiveVoiceLabel, epPlayerSource, epTrId); } catch (_) {}
+    const epReason = options.reason === 'auto_next' ? 'auto_next' : 'manual';
+    console.log('[LainyPlayer] switchEpisode ep=' + currentEpisode + ' source=' + epPlayerSource + ' voice=' + (effectiveVoiceLabel || (v ? v.label : '')) + ' trId=' + epTrId + ' reason=' + epReason);
+    try { window.LainyPlayer?.onEpisodeChange(currentEpisode, effectiveVoiceLabel, epPlayerSource, epTrId, epReason); } catch (_) {}
     if (v) {
       if (v.kind === 'al') playAniLiberty(0, options.autoPlay !== false);
       else playKodik(v, true, { autoPlay: options.autoPlay !== false, resumeTimeSec: 0 });
@@ -6061,7 +6226,7 @@ class MainActivity : Activity() {
     if (!e || e.data === undefined || e.data === null) return;
     if (e.data && typeof e.data === 'object' && e.data.__lainyKodikState) {
       const ks = e.data.__lainyKodikState;
-      syncKodikTranslationSelection(ks.translationId, ks.translationTitle, ks.embedUrl || ks.baseUrl, ks.translations);
+      syncKodikTranslationSelection(ks.translationId, ks.translationTitle, ks.embedUrl || ks.baseUrl, ks.translations, { fromUserChange: !!ks.fromUserChange });
       return;
     }
     const rawType = typeof e.data;
@@ -6091,10 +6256,14 @@ class MainActivity : Activity() {
     if (key.indexOf('kodik_player_') === 0 || key.indexOf('anilibria_') === 0) {
       hideStatus();
     }
-    if (key.indexOf('kodik_player_') === 0) {
-      const trInfo = extractKodikTranslationFromPayload(val && typeof val === 'object' ? val : msg);
+    const isExplicitTrEvent = (key === 'kodik_player_translation_changed' || key === 'kodik_player_change_translation' || key === 'kodik_player_translation');
+    if (key.indexOf('kodik_player_') === 0 && !isExplicitTrEvent && key !== 'kodik_player_current_episode') {
+      const trInfo = extractKodikTranslationFromPayload(val && typeof val === 'object' ? val : msg, msg);
       if (trInfo) {
-        syncKodikTranslationSelection(trInfo.trId, trInfo.trTitle, trInfo.trEmbedUrl, null);
+        syncKodikTranslationSelection(trInfo.trId, trInfo.trTitle, trInfo.trEmbedUrl, null, {
+          forceSave: false,
+          fromUserChange: false
+        });
       }
     }
 
@@ -6105,9 +6274,9 @@ class MainActivity : Activity() {
     }
 
     if (key === 'kodik_player_translation_changed' || key === 'kodik_player_change_translation' || key === 'kodik_player_translation') {
-      const trInfo = extractKodikTranslationFromPayload(val && typeof val === 'object' ? val : msg);
+      const trInfo = extractKodikTranslationFromPayload(val && typeof val === 'object' ? val : msg, msg);
       if (trInfo) {
-        syncKodikTranslationSelection(trInfo.trId, trInfo.trTitle, trInfo.trEmbedUrl, null);
+        syncKodikTranslationSelection(trInfo.trId, trInfo.trTitle, trInfo.trEmbedUrl, null, { forceSave: true, fromUserChange: true });
       }
     } else if (key === 'kodik_player_advert_started' || key === 'kodik_player_ad_started') {
       kodikAdPlaying = true;
@@ -6141,6 +6310,17 @@ class MainActivity : Activity() {
       sendProgressToBridge(snap.ep, snap.sec, snap.dur, true, 'kodik_pause');
     } else if (key === 'kodik_player_current_episode' || key === 'anilibria_player_current_episode') {
       const obj = (val && typeof val === 'object') ? val : null;
+      if (key === 'kodik_player_current_episode') {
+        const epTrInfo = extractKodikTranslationFromPayload(obj || msg, msg);
+        if (epTrInfo) {
+          const activeVNow = getActiveVoice();
+          const isEarlyFallback = !!(activeVNow && activeVNow.isFallback && !userSelectedVoice && !hasPlaybackActivity && (Date.now() - kodikLoadedAtMs < 5000));
+          syncKodikTranslationSelection(epTrInfo.trId, epTrInfo.trTitle, epTrInfo.trEmbedUrl, null, {
+            forceSave: true,
+            fromUserChange: !isEarlyFallback
+          });
+        }
+      }
       const countHint = obj ? Number(obj.episodes_count || obj.episodesCount || obj.total || 0) : 0;
       if (Number.isFinite(countHint) && countHint > kodikReportedMaxEp) {
         kodikReportedMaxEp = countHint;
@@ -6695,10 +6875,10 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun savePreferredDub(dub: String) {
-        val release = currentDetail ?: return
+    private fun savePreferredDub(dub: String, targetRelease: AnimeRelease? = currentDetail) {
+        val release = targetRelease ?: currentDetail ?: return
         val cleanDub = dub.trim()
-        if (cleanDub.isEmpty() || cleanDub.equals("Kodik (Все озвучки)", ignoreCase = true)) return
+        if (cleanDub.isEmpty() || Storage.isGenericKodikDubLabel(cleanDub)) return
         var idx = findWatchedIndex(release)
         if (idx < 0) {
             watched.add(release.toWatchedEntry(STATUS_WATCHING))
@@ -6711,23 +6891,92 @@ class MainActivity : Activity() {
     }
 
     private fun collectPlayerSourceKeys(release: AnimeRelease): List<String> {
-        val keys = ArrayList<String>(6)
+        val keys = ArrayList<String>(8)
         for (k in Storage.playerSourceKeys(
             release.id,
             release.source,
             release.effectiveShikimoriId(),
             release.displayTitle()
         )) {
-            if (k !in keys) keys.add(k)
+            keys.add(k)
+        }
+        val relEng = release.englishTitle?.trim().orEmpty()
+        if (relEng.isNotEmpty()) {
+            val normEng = Storage.normalizeTitleKey(relEng)
+            if (normEng.isNotEmpty()) {
+                keys.add("t:$normEng")
+            }
         }
         val idx = findWatchedIndex(release)
         if (idx >= 0) {
             val w = watched[idx]
             for (k in Storage.playerSourceKeys(w.id, w.source, w.shikimoriId, w.title)) {
-                if (k !in keys) keys.add(k)
+                keys.add(k)
+            }
+            val wEng = w.englishTitle?.trim().orEmpty()
+            if (wEng.isNotEmpty()) {
+                val normWEng = Storage.normalizeTitleKey(wEng)
+                if (normWEng.isNotEmpty()) {
+                    keys.add("t:$normWEng")
+                }
             }
         }
-        return keys
+        return Storage.prioritizePlayerSourceKeys(keys)
+    }
+
+    private fun restorePlayerSourceForRelease(release: AnimeRelease) {
+        val idx = findWatchedIndex(release)
+        val watchedPrefDub = if (idx >= 0) watched[idx].preferredDub.trim() else ""
+        val srcKeys = collectPlayerSourceKeys(release)
+        val localMatch = Storage.loadBestLocalPlayerSourceWithKey(this, srcKeys)
+        var matchedKey = "none"
+        if (localMatch != null) {
+            val localSrc = localMatch.entry
+            matchedKey = localMatch.matchedKey
+            restoredPlayerSource = localSrc.source
+            if (localSrc.source == Storage.PLAYER_SOURCE_KODIK) {
+                restoredTranslationId = localSrc.translationId
+                restoredPreferredDub = when {
+                    localSrc.preferredDub.isNotEmpty() && !Storage.isGenericKodikDubLabel(localSrc.preferredDub) ->
+                        localSrc.preferredDub
+                    watchedPrefDub.isNotEmpty() &&
+                        !Storage.isGenericKodikDubLabel(watchedPrefDub) &&
+                        !Storage.isAniLibriaDubLabel(watchedPrefDub) ->
+                        watchedPrefDub
+                    else -> ""
+                }
+            } else {
+                restoredTranslationId = ""
+                restoredPreferredDub = localSrc.preferredDub
+            }
+            Storage.saveLocalPlayerSource(
+                context = this,
+                keys = srcKeys,
+                playerSource = restoredPlayerSource,
+                preferredDub = restoredPreferredDub,
+                translationId = restoredTranslationId,
+                updatedAt = localSrc.updatedAt
+            )
+        } else if (watchedPrefDub.isNotEmpty() && !Storage.isGenericKodikDubLabel(watchedPrefDub)) {
+            matchedKey = "watched.preferred_dub"
+            if (Storage.isAniLibriaDubLabel(watchedPrefDub)) {
+                restoredPlayerSource = Storage.PLAYER_SOURCE_ANILIBRIA
+                restoredPreferredDub = watchedPrefDub
+                restoredTranslationId = ""
+            } else {
+                restoredPlayerSource = Storage.PLAYER_SOURCE_KODIK
+                restoredPreferredDub = watchedPrefDub
+                restoredTranslationId = ""
+            }
+        } else {
+            restoredPlayerSource = Storage.PLAYER_SOURCE_ANILIBRIA
+            restoredPreferredDub = ""
+            restoredTranslationId = ""
+        }
+        Log.i(
+            "LainyPlayer",
+            "[LainyPlayer] restored_source=$restoredPlayerSource preferred_dub=$restoredPreferredDub trId=$restoredTranslationId lookup_keys=[${srcKeys.joinToString(",")}] matched_key=$matchedKey"
+        )
     }
 
     private fun savePlayerSourcePreference(
@@ -6735,37 +6984,68 @@ class MainActivity : Activity() {
         dub: String?,
         translationId: String?,
         saveDub: Boolean,
-        targetRelease: AnimeRelease? = currentDetail
+        targetRelease: AnimeRelease? = currentDetail,
+        reason: String = "manual",
+        allowClearDub: Boolean = false
     ) {
         val release = targetRelease ?: currentDetail ?: return
+        val normReason = reason.trim().ifEmpty { "manual" }
         val rawDub = dub?.trim().orEmpty()
         val normSrc = Storage.normalizePlayerSource(playerSource) ?: when {
             Storage.isAniLibriaDubLabel(rawDub) -> Storage.PLAYER_SOURCE_ANILIBRIA
             rawDub.isNotEmpty() -> Storage.PLAYER_SOURCE_KODIK
             else -> return
         }
-        val cleanDub = if (normSrc == Storage.PLAYER_SOURCE_KODIK) {
+        var cleanDub = if (normSrc == Storage.PLAYER_SOURCE_KODIK) {
             if (Storage.isGenericKodikDubLabel(rawDub)) "" else rawDub
         } else {
             rawDub.ifEmpty { "AniLiberty (1080p HLS)" }
         }
-        val cleanTrId = if (normSrc == Storage.PLAYER_SOURCE_KODIK) {
+        var cleanTrId = if (normSrc == Storage.PLAYER_SOURCE_KODIK) {
             translationId?.trim().orEmpty()
         } else {
             ""
         }
 
-        if (currentDetail == null || currentDetail === release ||
+        val isCurrentDetail = currentDetail == null || currentDetail === release ||
             (currentDetail?.id == release.id && currentDetail?.source == release.source) ||
             (currentDetail?.effectiveShikimoriId() != null &&
                 currentDetail?.effectiveShikimoriId() == release.effectiveShikimoriId())
-        ) {
+
+        val keys = collectPlayerSourceKeys(release)
+
+        // Never wipe a previously saved Kodik dub/translation_id on auto_next or partial messages
+        if (normSrc == Storage.PLAYER_SOURCE_KODIK && !allowClearDub) {
+            if (isCurrentDetail && restoredPlayerSource == Storage.PLAYER_SOURCE_KODIK) {
+                if (cleanDub.isEmpty() && restoredPreferredDub.isNotEmpty() && !Storage.isGenericKodikDubLabel(restoredPreferredDub)) {
+                    cleanDub = restoredPreferredDub
+                }
+                if (cleanTrId.isEmpty() && restoredTranslationId.isNotEmpty()) {
+                    cleanTrId = restoredTranslationId
+                }
+            }
+            if (cleanDub.isEmpty() || cleanTrId.isEmpty()) {
+                val existingSaved = Storage.loadBestLocalPlayerSource(this, keys)
+                if (existingSaved != null && existingSaved.source == Storage.PLAYER_SOURCE_KODIK) {
+                    if (cleanDub.isEmpty() && existingSaved.preferredDub.isNotEmpty() && !Storage.isGenericKodikDubLabel(existingSaved.preferredDub)) {
+                        cleanDub = existingSaved.preferredDub
+                    }
+                    if (cleanTrId.isEmpty() && existingSaved.translationId.isNotEmpty()) {
+                        cleanTrId = existingSaved.translationId
+                    }
+                }
+            }
+        }
+
+        if (isCurrentDetail) {
             restoredPlayerSource = normSrc
             restoredPreferredDub = cleanDub
             restoredTranslationId = cleanTrId
+            if (normReason == "manual" || normReason == "kodik_msg") {
+                playerSourceUserSetInSession = true
+            }
         }
 
-        val keys = collectPlayerSourceKeys(release)
         Storage.saveLocalPlayerSource(
             context = this,
             keys = keys,
@@ -6776,18 +7056,22 @@ class MainActivity : Activity() {
         )
 
         if (saveDub && cleanDub.isNotEmpty()) {
-            savePreferredDub(cleanDub)
+            savePreferredDub(cleanDub, release)
         } else if (normSrc == Storage.PLAYER_SOURCE_KODIK) {
-            val idx = findWatchedIndex(release)
-            if (idx >= 0 && Storage.isAniLibriaDubLabel(watched[idx].preferredDub)) {
-                watched[idx] = watched[idx].copy(preferredDub = "")
-                persistAndSync()
+            if (cleanDub.isNotEmpty()) {
+                savePreferredDub(cleanDub, release)
+            } else {
+                val idx = findWatchedIndex(release)
+                if (idx >= 0 && Storage.isAniLibriaDubLabel(watched[idx].preferredDub)) {
+                    watched[idx] = watched[idx].copy(preferredDub = "")
+                    persistAndSync()
+                }
             }
         }
 
         Log.i(
             "LainyPlayer",
-            "[LainyPlayer] save_player_source source=$normSrc preferred_dub=$cleanDub translation_id=$cleanTrId anime_id=${release.id} shikimori_id=${release.effectiveShikimoriId()}"
+            "[LainyPlayer] save_source keys=[${keys.joinToString(",")}] source=$normSrc dub=$cleanDub trId=$cleanTrId reason=$normReason"
         )
     }
 
@@ -6999,6 +7283,7 @@ class MainActivity : Activity() {
         lastPlayerPosSec = 0
         lastPlayerDurSec = 0
         playerSessionHadChange = false
+        playerSourceUserSetInSession = false
         val postCloseToken = ++currentDetailToken
         isPlayerPlaying = false
         if (customVideoView != null) {
