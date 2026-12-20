@@ -119,6 +119,8 @@ data class WatchedEntry(
     val rating: Int = 0,
     val note: String = "",
     val preferredDub: String = "",
+    val playerSource: String = "",
+    val translationId: String = "",
     val totalEpisodes: Int = 0,
     val knownReleasedEpisodes: Int = 0,
     val hasNewEpisode: Boolean = false,
@@ -179,6 +181,12 @@ data class WatchedEntry(
         if (preferredDub.isNotEmpty()) {
             put("preferred_dub", preferredDub)
         }
+        if (playerSource.isNotEmpty()) {
+            put("player_source", playerSource)
+        }
+        if (translationId.isNotEmpty()) {
+            put("translation_id", translationId)
+        }
         put("total_episodes", effectiveTotalEpisodes())
         put("known_released_episodes", knownReleasedEpisodes)
         put("has_new_episode", hasNewEpisode)
@@ -235,6 +243,8 @@ data class WatchedEntry(
                 rating = rawRating,
                 note = obj.optStringOrNull("note") ?: "",
                 preferredDub = obj.optStringOrNull("preferred_dub") ?: "",
+                playerSource = obj.optStringOrNull("player_source") ?: "",
+                translationId = obj.optStringOrNull("translation_id") ?: "",
                 totalEpisodes = resolvedTotalEp,
                 knownReleasedEpisodes = obj.optInt("known_released_episodes", 0).coerceAtLeast(0),
                 hasNewEpisode = obj.optBoolean("has_new_episode", false),

@@ -705,6 +705,139 @@ pub fn load_best_local_player_source(keys: &[String]) -> Option<LocalPlayerSourc
     load_best_local_player_source_with_key(keys).map(|m| m.entry)
 }
 
+pub fn sync_local_player_sources_from_entries(entries: &[WatchedEntry]) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut map = load_local_player_sources_map();
+    let mut changed = false;
+    for e in entries {
+        let explicit_src = normalize_player_source(&e.player_source);
+        let raw_dub = e.preferred_dub.trim();
+        let raw_tr_id = e.translation_id.trim();
+        let norm_src = match explicit_src {
+            Some(s) => s,
+            None if !raw_tr_id.is_empty() => PLAYER_SOURCE_KODIK,
+            None if !raw_dub.is_empty() && !is_generic_kodik_dub_label(raw_dub) => {
+                if is_anilibria_dub_label(raw_dub) {
+                    PLAYER_SOURCE_ANILIBRIA
+                } else {
+                    PLAYER_SOURCE_KODIK
+                }
+            }
+            None => continue,
+        };
+        let clean_dub = if norm_src == PLAYER_SOURCE_KODIK {
+            if is_generic_kodik_dub_label(raw_dub) {
+                String::new()
+            } else {
+                raw_dub.to_string()
+            }
+        } else {
+            raw_dub.to_string()
+        };
+        let clean_tr_id = if norm_src == PLAYER_SOURCE_KODIK {
+            raw_tr_id.to_string()
+        } else {
+            String::new()
+        };
+        if explicit_src.is_none() && clean_dub.is_empty() && clean_tr_id.is_empty() {
+            continue;
+        }
+        let mut raw_keys = player_source_keys(e.id, e.source, e.shikimori_id, &e.title);
+        if let Some(eng) = e.english_title.as_deref() {
+            let norm_eng = normalize_title_key(eng);
+            if !norm_eng.is_empty() {
+                raw_keys.push(format!("t:{norm_eng}"));
+            }
+        }
+        let ordered_keys = prioritize_player_source_keys(&raw_keys);
+        if ordered_keys.is_empty() {
+            continue;
+        }
+        let entry_ts = e.effective_updated_at();
+        for key in ordered_keys {
+            let next = match map.get(&key) {
+                None => Some(LocalPlayerSource {
+                    source: norm_src.to_string(),
+                    preferred_dub: clean_dub.clone(),
+                    translation_id: clean_tr_id.clone(),
+                    updated_at: entry_ts,
+                }),
+                Some(prev) => {
+                    let prev_ts = normalize_timestamp_secs(prev.updated_at);
+                    if entry_ts > prev_ts {
+                        let same_src_and_dub = prev.source == norm_src
+                            && (clean_dub.is_empty()
+                                || prev.preferred_dub.trim().eq_ignore_ascii_case(&clean_dub));
+                        let merged_dub = if !clean_dub.is_empty() {
+                            clean_dub.clone()
+                        } else if prev.source == norm_src && clean_tr_id.is_empty() {
+                            prev.preferred_dub.clone()
+                        } else {
+                            String::new()
+                        };
+                        let merged_tr = if norm_src == PLAYER_SOURCE_KODIK {
+                            if !clean_tr_id.is_empty() {
+                                clean_tr_id.clone()
+                            } else if same_src_and_dub {
+                                prev.translation_id.clone()
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let cand = LocalPlayerSource {
+                            source: norm_src.to_string(),
+                            preferred_dub: merged_dub,
+                            translation_id: merged_tr,
+                            updated_at: entry_ts,
+                        };
+                        if &cand != prev { Some(cand) } else { None }
+                    } else if entry_ts == prev_ts && prev.source == norm_src {
+                        let merged_dub = if !clean_dub.is_empty() {
+                            clean_dub.clone()
+                        } else {
+                            prev.preferred_dub.clone()
+                        };
+                        let merged_tr = if norm_src == PLAYER_SOURCE_KODIK {
+                            if !clean_tr_id.is_empty() {
+                                clean_tr_id.clone()
+                            } else {
+                                prev.translation_id.clone()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        if merged_dub != prev.preferred_dub || merged_tr != prev.translation_id {
+                            Some(LocalPlayerSource {
+                                source: norm_src.to_string(),
+                                preferred_dub: merged_dub,
+                                translation_id: merged_tr,
+                                updated_at: entry_ts,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(entry_val) = next {
+                map.insert(key, entry_val);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        if let Ok(json) = serde_json::to_string(&map) {
+            let _ = fs::write(player_sources_path(), json.as_bytes());
+        }
+    }
+}
+
 /// Returns `%APPDATA%\Lainy Anime Tracker` (creating it if needed) so no technical files clutter the Desktop.
 /// On first run, if the new directory does not exist yet and `%APPDATA%\aniliberty` exists,
 /// migrates `auth_session.json` and local cache files into the new directory.
@@ -1198,8 +1331,23 @@ fn fill_missing_metadata(target: &mut WatchedEntry, other: &WatchedEntry) {
     if target.note.trim().is_empty() && !other.note.trim().is_empty() {
         target.note = other.note.clone();
     }
+    if target.player_source.trim().is_empty() && !other.player_source.trim().is_empty() {
+        target.player_source = other.player_source.clone();
+    }
     if target.preferred_dub.trim().is_empty() && !other.preferred_dub.trim().is_empty() {
         target.preferred_dub = other.preferred_dub.clone();
+    }
+    if normalize_player_source(&target.player_source) == Some(PLAYER_SOURCE_ANILIBRIA) {
+        target.translation_id.clear();
+    } else if target.translation_id.trim().is_empty() && !other.translation_id.trim().is_empty() {
+        let same_dub = target.preferred_dub.trim().is_empty()
+            || target
+                .preferred_dub
+                .trim()
+                .eq_ignore_ascii_case(other.preferred_dub.trim());
+        if same_dub {
+            target.translation_id = other.translation_id.clone();
+        }
     }
     target.total_episodes = target.total_episodes.max(other.total_episodes);
     target.known_released_episodes = target
@@ -1247,8 +1395,21 @@ fn merge_watched_entry(target: &mut WatchedEntry, dup: WatchedEntry) {
         if !dup.note.trim().is_empty() {
             target.note = dup.note.clone();
         }
+        let prev_dub = target.preferred_dub.clone();
+        if !dup.player_source.trim().is_empty() {
+            target.player_source = dup.player_source.clone();
+        }
         if !dup.preferred_dub.trim().is_empty() {
             target.preferred_dub = dup.preferred_dub.clone();
+        }
+        if normalize_player_source(&dup.player_source) == Some(PLAYER_SOURCE_ANILIBRIA) {
+            target.translation_id.clear();
+        } else if !dup.translation_id.trim().is_empty() {
+            target.translation_id = dup.translation_id.clone();
+        } else if !dup.preferred_dub.trim().is_empty()
+            && !dup.preferred_dub.trim().eq_ignore_ascii_case(prev_dub.trim())
+        {
+            target.translation_id.clear();
         }
         target.last_watched_at = target.last_watched_at.max(dup.last_watched_at);
         target.updated_at = dup_ts;
@@ -1407,6 +1568,8 @@ fn entries_core_equal(a: &WatchedEntry, b: &WatchedEntry) -> bool {
         && a.rating == b.rating
         && a.note == b.note
         && a.preferred_dub == b.preferred_dub
+        && a.player_source == b.player_source
+        && a.translation_id == b.translation_id
         && a.watched_episodes == b.watched_episodes
         && a.effective_updated_at() == b.effective_updated_at()
 }
@@ -2870,5 +3033,45 @@ mod tests {
         assert_eq!(res3.entries[0].current_episode, 5);
         assert_eq!(res3.entries[0].effective_position_sec(), 300);
         assert!(res3.cloud_needs_push);
+    }
+
+    #[test]
+    fn syncs_kodik_anilibria_dub_and_translation_id() {
+        let local = vec![WatchedEntry {
+            id: 52991,
+            shikimori_id: Some(52991),
+            title: "Фрирен".to_string(),
+            status: STATUS_WATCHING.to_string(),
+            current_episode: 3,
+            timestamp_sec: 120,
+            last_position_sec: 120,
+            last_watched_at: 1000,
+            updated_at: 1000,
+            player_source: "kodik".to_string(),
+            preferred_dub: "AniDUB".to_string(),
+            translation_id: "609".to_string(),
+            ..Default::default()
+        }];
+        let cloud = vec![WatchedEntry {
+            id: 52991,
+            shikimori_id: Some(52991),
+            title: "Фрирен".to_string(),
+            status: STATUS_WATCHING.to_string(),
+            current_episode: 3,
+            timestamp_sec: 611,
+            last_position_sec: 611,
+            last_watched_at: 2000,
+            updated_at: 2000,
+            player_source: "kodik".to_string(),
+            preferred_dub: "AniLibria".to_string(),
+            translation_id: "610".to_string(),
+            ..Default::default()
+        }];
+        let merged = super::merge_watched_for_sync("test_dub", &local, 1000, false, &cloud, 2000);
+        assert!(merged.local_changed);
+        assert_eq!(merged.entries[0].player_source, "kodik");
+        assert_eq!(merged.entries[0].preferred_dub, "AniLibria");
+        assert_eq!(merged.entries[0].translation_id, "610");
+        assert_eq!(merged.entries[0].effective_position_sec(), 611);
     }
 }

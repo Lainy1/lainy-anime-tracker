@@ -444,6 +444,10 @@ pub struct WatchedEntry {
     pub note: String,
     #[serde(default, deserialize_with = "deserialize_string_default", skip_serializing_if = "String::is_empty")]
     pub preferred_dub: String,
+    #[serde(default, deserialize_with = "deserialize_string_default", skip_serializing_if = "String::is_empty")]
+    pub player_source: String,
+    #[serde(default, deserialize_with = "deserialize_string_default", skip_serializing_if = "String::is_empty")]
+    pub translation_id: String,
     #[serde(default)]
     pub total_episodes: u32,
     #[serde(default)]
@@ -480,6 +484,8 @@ impl Default for WatchedEntry {
             rating: None,
             note: String::new(),
             preferred_dub: String::new(),
+            player_source: String::new(),
+            translation_id: String::new(),
             total_episodes: 0,
             known_released_episodes: 0,
             has_new_episode: false,

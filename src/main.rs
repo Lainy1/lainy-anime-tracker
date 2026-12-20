@@ -2236,6 +2236,7 @@ impl AniLibertyApp {
                         self.watched = merge.entries;
                         let _ = storage::save_watched(&self.watched);
                         storage::sync_local_playback_timecodes_from_entries(&self.watched);
+                                        storage::sync_local_player_sources_from_entries(&self.watched);
                         self.sync_note_buffer_from_watched();
                     }
                     self.local_updated_at = merge.merged_updated_at;
@@ -2282,6 +2283,7 @@ impl AniLibertyApp {
                         self.watched = merge.entries;
                         let _ = storage::save_watched(&self.watched);
                         storage::sync_local_playback_timecodes_from_entries(&self.watched);
+                                        storage::sync_local_player_sources_from_entries(&self.watched);
                         self.sync_note_buffer_from_watched();
                     }
                     self.local_updated_at = merge.merged_updated_at;
@@ -2331,6 +2333,7 @@ impl AniLibertyApp {
                             self.watched = merged_entries;
                             let _ = storage::save_watched(&self.watched);
                             storage::sync_local_playback_timecodes_from_entries(&self.watched);
+                                        storage::sync_local_player_sources_from_entries(&self.watched);
                             self.sync_note_buffer_from_watched();
                         }
                         self.local_updated_at = self.local_updated_at.max(pushed_at);
@@ -2352,6 +2355,7 @@ impl AniLibertyApp {
                             self.watched = rec.entries;
                             let _ = storage::save_watched(&self.watched);
                             storage::sync_local_playback_timecodes_from_entries(&self.watched);
+                                        storage::sync_local_player_sources_from_entries(&self.watched);
                             self.sync_note_buffer_from_watched();
                         }
                     }
@@ -2779,6 +2783,9 @@ impl AniLibertyApp {
         };
         if self.watched[idx].preferred_dub != clean_dub {
             self.watched[idx].preferred_dub = clean_dub;
+            self.watched[idx].updated_at = self.watched[idx]
+                .effective_updated_at()
+                .max(firebase::now_unix());
             self.mark_dirty_and_save(ctx);
         }
     }
@@ -2815,30 +2822,92 @@ impl AniLibertyApp {
     }
 
     fn restore_player_source_for_release(&mut self, release: &AnimeRelease) {
-        let watched_pref_dub = self
+        let (watched_src_raw, watched_pref_dub, watched_tr_id, watched_ts) = self
             .find_watched_index(release)
-            .map(|i| self.watched[i].preferred_dub.trim().to_string())
+            .map(|i| {
+                let w = &self.watched[i];
+                (
+                    w.player_source.trim().to_string(),
+                    w.preferred_dub.trim().to_string(),
+                    w.translation_id.trim().to_string(),
+                    w.effective_updated_at(),
+                )
+            })
             .unwrap_or_default();
+        let watched_norm_src = storage::normalize_player_source(&watched_src_raw);
+        let watched_has_pref = watched_norm_src.is_some()
+            || !watched_tr_id.is_empty()
+            || (!watched_pref_dub.is_empty() && !storage::is_generic_kodik_dub_label(&watched_pref_dub));
         let src_keys = self.collect_player_source_keys(release);
         let local_match = storage::load_best_local_player_source_with_key(&src_keys);
+        let local_ts = local_match
+            .as_ref()
+            .map(|m| crate::models::normalize_timestamp_secs(m.entry.updated_at))
+            .unwrap_or(0);
+        let prefer_watched_over_local = watched_has_pref
+            && (local_match.is_none() || (watched_ts > 0 && watched_ts > local_ts));
         let matched_key: String;
-        if let Some(found) = local_match {
+        if prefer_watched_over_local {
+            matched_key = "watched.synced".to_string();
+            let resolved_src = watched_norm_src.unwrap_or_else(|| {
+                if !watched_tr_id.is_empty() {
+                    storage::PLAYER_SOURCE_KODIK
+                } else if storage::is_anilibria_dub_label(&watched_pref_dub) {
+                    storage::PLAYER_SOURCE_ANILIBRIA
+                } else {
+                    storage::PLAYER_SOURCE_KODIK
+                }
+            });
+            self.restored_player_source = resolved_src.to_string();
+            if resolved_src == storage::PLAYER_SOURCE_KODIK {
+                self.restored_preferred_dub = if storage::is_generic_kodik_dub_label(&watched_pref_dub) {
+                    String::new()
+                } else {
+                    watched_pref_dub.clone()
+                };
+                self.restored_translation_id = watched_tr_id.clone();
+            } else {
+                self.restored_preferred_dub = watched_pref_dub.clone();
+                self.restored_translation_id.clear();
+            }
+            if !src_keys.is_empty() {
+                storage::save_local_player_source(
+                    &src_keys,
+                    &self.restored_player_source,
+                    &self.restored_preferred_dub,
+                    &self.restored_translation_id,
+                    watched_ts,
+                );
+            }
+        } else if let Some(found) = local_match {
             let saved = found.entry;
             matched_key = found.matched_key;
             self.restored_player_source = saved.source.clone();
             if saved.source == storage::PLAYER_SOURCE_KODIK {
-                self.restored_translation_id = saved.translation_id.clone();
+                let watched_allows_kodik_dub = !watched_pref_dub.is_empty()
+                    && !storage::is_generic_kodik_dub_label(&watched_pref_dub)
+                    && (watched_norm_src == Some(storage::PLAYER_SOURCE_KODIK)
+                        || (watched_norm_src.is_none() && !storage::is_anilibria_dub_label(&watched_pref_dub)));
                 self.restored_preferred_dub =
                     if !saved.preferred_dub.is_empty() && !storage::is_generic_kodik_dub_label(&saved.preferred_dub) {
                         saved.preferred_dub.clone()
-                    } else if !watched_pref_dub.is_empty()
-                        && !storage::is_generic_kodik_dub_label(&watched_pref_dub)
-                        && !storage::is_anilibria_dub_label(&watched_pref_dub)
-                    {
+                    } else if watched_allows_kodik_dub {
                         watched_pref_dub.clone()
                     } else {
                         String::new()
                     };
+                self.restored_translation_id = if !saved.translation_id.is_empty() {
+                    saved.translation_id.clone()
+                } else if !watched_tr_id.is_empty()
+                    && watched_norm_src != Some(storage::PLAYER_SOURCE_ANILIBRIA)
+                    && (self.restored_preferred_dub.is_empty()
+                        || watched_pref_dub.is_empty()
+                        || self.restored_preferred_dub.eq_ignore_ascii_case(&watched_pref_dub))
+                {
+                    watched_tr_id.clone()
+                } else {
+                    String::new()
+                };
             } else {
                 self.restored_translation_id.clear();
                 self.restored_preferred_dub = saved.preferred_dub.clone();
@@ -2851,17 +2920,6 @@ impl AniLibertyApp {
                     &self.restored_translation_id,
                     saved.updated_at,
                 );
-            }
-        } else if !watched_pref_dub.is_empty() && !storage::is_generic_kodik_dub_label(&watched_pref_dub) {
-            matched_key = "watched.preferred_dub".to_string();
-            if storage::is_anilibria_dub_label(&watched_pref_dub) {
-                self.restored_player_source = storage::PLAYER_SOURCE_ANILIBRIA.to_string();
-                self.restored_preferred_dub = watched_pref_dub.clone();
-                self.restored_translation_id.clear();
-            } else {
-                self.restored_player_source = storage::PLAYER_SOURCE_KODIK.to_string();
-                self.restored_preferred_dub = watched_pref_dub.clone();
-                self.restored_translation_id.clear();
             }
         } else {
             matched_key = "default".to_string();
@@ -2987,24 +3045,60 @@ impl AniLibertyApp {
             self.player_source_user_set_in_session = true;
         }
 
+        let now_ts = firebase::now_unix();
         storage::save_local_player_source(
             &keys,
             norm_src,
             &clean_dub,
             &clean_tr_id,
-            firebase::now_unix(),
+            now_ts,
         );
 
-        if save_dub && !clean_dub.is_empty() {
-            self.set_entry_preferred_dub(ctx, clean_dub.clone());
-        } else if norm_src == storage::PLAYER_SOURCE_KODIK {
-            if !clean_dub.is_empty() {
-                self.set_entry_preferred_dub(ctx, clean_dub.clone());
-            } else if let Some(idx) = self.find_watched_index(&release) {
-                if storage::is_anilibria_dub_label(&self.watched[idx].preferred_dub) {
-                    self.watched[idx].preferred_dub.clear();
-                    self.mark_dirty_and_save(ctx);
+        let should_upsert_watched = (save_dub && !clean_dub.is_empty())
+            || (norm_src == storage::PLAYER_SOURCE_KODIK
+                && (!clean_dub.is_empty() || !clean_tr_id.is_empty()));
+        let watched_idx = if let Some(idx) = self.find_watched_index(&release) {
+            Some(idx)
+        } else if should_upsert_watched {
+            self.watched
+                .push(WatchedEntry::from_release_with_status(&release, STATUS_WATCHING));
+            Some(self.watched.len() - 1)
+        } else {
+            None
+        };
+        if let Some(idx) = watched_idx {
+            let prev_src = self.watched[idx].player_source.clone();
+            let mut changed = false;
+            if self.watched[idx].player_source != norm_src {
+                self.watched[idx].player_source = norm_src.to_string();
+                changed = true;
+            }
+            if !clean_dub.is_empty() && !storage::is_generic_kodik_dub_label(&clean_dub) {
+                if self.watched[idx].preferred_dub != clean_dub {
+                    self.watched[idx].preferred_dub = clean_dub.clone();
+                    changed = true;
                 }
+            } else if norm_src == storage::PLAYER_SOURCE_KODIK
+                && storage::is_anilibria_dub_label(&self.watched[idx].preferred_dub)
+                && prev_src != storage::PLAYER_SOURCE_KODIK
+            {
+                self.watched[idx].preferred_dub.clear();
+                changed = true;
+            }
+            let target_tr_id = if norm_src == storage::PLAYER_SOURCE_KODIK {
+                clean_tr_id.as_str()
+            } else {
+                ""
+            };
+            if self.watched[idx].translation_id != target_tr_id
+                && (norm_src != storage::PLAYER_SOURCE_KODIK || !target_tr_id.is_empty() || allow_clear_dub)
+            {
+                self.watched[idx].translation_id = target_tr_id.to_string();
+                changed = true;
+            }
+            if changed {
+                self.watched[idx].updated_at = self.watched[idx].effective_updated_at().max(now_ts);
+                self.mark_dirty_and_save(ctx);
             }
         }
 
@@ -4296,6 +4390,7 @@ impl AniLibertyApp {
             self.watched = merge.entries;
             let _ = storage::save_watched(&self.watched);
             storage::sync_local_playback_timecodes_from_entries(&self.watched);
+                                        storage::sync_local_player_sources_from_entries(&self.watched);
             self.sync_note_buffer_from_watched();
         }
         self.local_updated_at = merge.merged_updated_at;
@@ -11226,6 +11321,7 @@ impl eframe::App for AniLibertyApp {
                         self.watched = merge.entries;
                         let _ = storage::save_watched(&self.watched);
                         storage::sync_local_playback_timecodes_from_entries(&self.watched);
+                                        storage::sync_local_player_sources_from_entries(&self.watched);
                         let ts = merge.merged_updated_at.max(firebase::now_unix());
                         if let Ok((fresh_sess, pushed_ts)) = firebase::push_cloud_watched_and_status(
                             &self.firebase_cfg,
@@ -11594,14 +11690,16 @@ impl AniLibertyApp {
             Screen::Detail(r) => r.id,
             Screen::Home => 0,
         };
-        let (sh_id, is_meta_loading, preferred_dub, watched_eps, release_total_eps, entry_total_eps) =
+        let (sh_id, is_meta_loading, preferred_dub, watched_player_source, watched_tr_id, watched_eps, release_total_eps, entry_total_eps) =
             match &self.screen {
                 Screen::Detail(r) => {
-                    let (dub, weps, w_total) = self
+                    let (dub, w_src, w_tr, weps, w_total) = self
                         .find_watched_index(r)
                         .map(|i| {
                             (
                                 self.watched[i].preferred_dub.clone(),
+                                self.watched[i].player_source.clone(),
+                                self.watched[i].translation_id.clone(),
                                 self.watched[i].watched_episodes.clone(),
                                 self.watched[i].effective_total_episodes(),
                             )
@@ -11611,12 +11709,14 @@ impl AniLibertyApp {
                         r.effective_shikimori_id(),
                         self.loading_details.contains(&detail_cache_key(r)),
                         dub,
+                        w_src,
+                        w_tr,
                         weps,
                         r.episodes_total.unwrap_or(0),
                         w_total,
                     )
                 }
-                Screen::Home => (None, false, String::new(), Vec::new(), 0, 0),
+                Screen::Home => (None, false, String::new(), String::new(), String::new(), Vec::new(), 0, 0),
             };
 
         let al_eps: Vec<serde_json::Value> = self
@@ -11710,13 +11810,22 @@ impl AniLibertyApp {
             .max(self.al_episodes.len() as u32)
             .max(kodik_max_eps);
 
+        let watched_is_kodik =
+            storage::normalize_player_source(&watched_player_source) == Some(storage::PLAYER_SOURCE_KODIK);
         let effective_preferred_dub = if !self.restored_preferred_dub.is_empty() {
             self.restored_preferred_dub.clone()
         } else if self.restored_player_source == storage::PLAYER_SOURCE_KODIK
-            && !storage::is_anilibria_dub_label(&preferred_dub)
             && !storage::is_generic_kodik_dub_label(&preferred_dub)
+            && (watched_is_kodik || !storage::is_anilibria_dub_label(&preferred_dub))
         {
             preferred_dub
+        } else {
+            String::new()
+        };
+        let effective_preferred_tr_id = if !self.restored_translation_id.is_empty() {
+            self.restored_translation_id.clone()
+        } else if self.restored_player_source == storage::PLAYER_SOURCE_KODIK && !watched_tr_id.is_empty() {
+            watched_tr_id
         } else {
             String::new()
         };
@@ -11731,7 +11840,7 @@ impl AniLibertyApp {
             "initialTimeSec": self.pending_resume_sec,
             "preferredSource": self.restored_player_source,
             "preferredDub": effective_preferred_dub,
-            "preferredTranslationId": self.restored_translation_id,
+            "preferredTranslationId": effective_preferred_tr_id,
             "loadingAl": self.al_episodes_loading,
             "loadingKodik": loading_kodik,
             "kodikError": kodik_error,

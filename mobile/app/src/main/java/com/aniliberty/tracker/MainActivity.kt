@@ -3492,10 +3492,13 @@ class MainActivity : Activity() {
 
     private fun buildUnifiedPlayerStateJson(): String {
         val shId = currentDetail?.effectiveShikimoriId()
-        val preferredDub = currentDetail?.let { rel ->
+        val watchedEntry = currentDetail?.let { rel ->
             val idx = findWatchedIndex(rel)
-            if (idx >= 0) watched[idx].preferredDub else ""
-        } ?: ""
+            if (idx >= 0) watched[idx] else null
+        }
+        val preferredDub = watchedEntry?.preferredDub ?: ""
+        val watchedPlayerSource = watchedEntry?.playerSource ?: ""
+        val watchedTranslationId = watchedEntry?.translationId?.trim().orEmpty()
         val alArr = JSONArray()
         for ((idx, ep) in alEpisodes.withIndex()) {
             val ord = ep.ordinal?.let { Math.round(it).toInt().coerceAtLeast(1) } ?: (idx + 1)
@@ -3583,11 +3586,17 @@ class MainActivity : Activity() {
             }
         }
 
+        val watchedIsKodik = Storage.normalizePlayerSource(watchedPlayerSource) == Storage.PLAYER_SOURCE_KODIK
         val effectivePreferredDub = when {
             restoredPreferredDub.isNotEmpty() -> restoredPreferredDub
             restoredPlayerSource == Storage.PLAYER_SOURCE_KODIK &&
-                !Storage.isAniLibriaDubLabel(preferredDub) &&
-                !Storage.isGenericKodikDubLabel(preferredDub) -> preferredDub
+                !Storage.isGenericKodikDubLabel(preferredDub) &&
+                (watchedIsKodik || !Storage.isAniLibriaDubLabel(preferredDub)) -> preferredDub
+            else -> ""
+        }
+        val effectivePreferredTrId = when {
+            restoredTranslationId.isNotEmpty() -> restoredTranslationId
+            restoredPlayerSource == Storage.PLAYER_SOURCE_KODIK && watchedTranslationId.isNotEmpty() -> watchedTranslationId
             else -> ""
         }
 
@@ -3606,7 +3615,7 @@ class MainActivity : Activity() {
             put("episodesTotal", knownTotalEps)
             put("preferredSource", restoredPlayerSource)
             put("preferredDub", effectivePreferredDub)
-            put("preferredTranslationId", restoredTranslationId)
+            put("preferredTranslationId", effectivePreferredTrId)
             put("loadingAl", alEpisodesLoading)
             put("loadingKodik", isLoadingKodik)
             put("kodikError", effectiveKodikErr ?: JSONObject.NULL)
@@ -6885,7 +6894,10 @@ class MainActivity : Activity() {
             idx = watched.size - 1
         }
         if (watched[idx].preferredDub != cleanDub) {
-            watched[idx] = watched[idx].copy(preferredDub = cleanDub)
+            watched[idx] = watched[idx].copy(
+                preferredDub = cleanDub,
+                updatedAt = maxOf(watched[idx].effectiveUpdatedAt(), nowUnix())
+            )
             persistAndSync()
         }
     }
@@ -6926,23 +6938,68 @@ class MainActivity : Activity() {
 
     private fun restorePlayerSourceForRelease(release: AnimeRelease) {
         val idx = findWatchedIndex(release)
-        val watchedPrefDub = if (idx >= 0) watched[idx].preferredDub.trim() else ""
+        val watchedEntry = if (idx >= 0) watched[idx] else null
+        val watchedSrcRaw = watchedEntry?.playerSource?.trim().orEmpty()
+        val watchedNormSrc = Storage.normalizePlayerSource(watchedSrcRaw)
+        val watchedPrefDub = watchedEntry?.preferredDub?.trim().orEmpty()
+        val watchedTrId = watchedEntry?.translationId?.trim().orEmpty()
+        val watchedTs = watchedEntry?.effectiveUpdatedAt() ?: 0L
+        val watchedHasPref = watchedNormSrc != null ||
+            watchedTrId.isNotEmpty() ||
+            (watchedPrefDub.isNotEmpty() && !Storage.isGenericKodikDubLabel(watchedPrefDub))
         val srcKeys = collectPlayerSourceKeys(release)
         val localMatch = Storage.loadBestLocalPlayerSourceWithKey(this, srcKeys)
+        val localTs = localMatch?.entry?.updatedAt?.let { normalizeTimestampSecs(it) } ?: 0L
+        val preferWatchedOverLocal = watchedHasPref &&
+            (localMatch == null || (watchedTs > 0L && watchedTs > localTs))
         var matchedKey = "none"
-        if (localMatch != null) {
+        if (preferWatchedOverLocal) {
+            matchedKey = "watched.synced"
+            val resolvedSrc = watchedNormSrc ?: when {
+                watchedTrId.isNotEmpty() -> Storage.PLAYER_SOURCE_KODIK
+                Storage.isAniLibriaDubLabel(watchedPrefDub) -> Storage.PLAYER_SOURCE_ANILIBRIA
+                else -> Storage.PLAYER_SOURCE_KODIK
+            }
+            restoredPlayerSource = resolvedSrc
+            if (resolvedSrc == Storage.PLAYER_SOURCE_KODIK) {
+                restoredPreferredDub = if (Storage.isGenericKodikDubLabel(watchedPrefDub)) "" else watchedPrefDub
+                restoredTranslationId = watchedTrId
+            } else {
+                restoredPreferredDub = watchedPrefDub
+                restoredTranslationId = ""
+            }
+            if (srcKeys.isNotEmpty()) {
+                Storage.saveLocalPlayerSource(
+                    context = this,
+                    keys = srcKeys,
+                    playerSource = restoredPlayerSource,
+                    preferredDub = restoredPreferredDub,
+                    translationId = restoredTranslationId,
+                    updatedAt = watchedTs
+                )
+            }
+        } else if (localMatch != null) {
             val localSrc = localMatch.entry
             matchedKey = localMatch.matchedKey
             restoredPlayerSource = localSrc.source
             if (localSrc.source == Storage.PLAYER_SOURCE_KODIK) {
-                restoredTranslationId = localSrc.translationId
+                val watchedAllowsKodikDub = watchedPrefDub.isNotEmpty() &&
+                    !Storage.isGenericKodikDubLabel(watchedPrefDub) &&
+                    (watchedNormSrc == Storage.PLAYER_SOURCE_KODIK ||
+                        (watchedNormSrc == null && !Storage.isAniLibriaDubLabel(watchedPrefDub)))
                 restoredPreferredDub = when {
                     localSrc.preferredDub.isNotEmpty() && !Storage.isGenericKodikDubLabel(localSrc.preferredDub) ->
                         localSrc.preferredDub
-                    watchedPrefDub.isNotEmpty() &&
-                        !Storage.isGenericKodikDubLabel(watchedPrefDub) &&
-                        !Storage.isAniLibriaDubLabel(watchedPrefDub) ->
-                        watchedPrefDub
+                    watchedAllowsKodikDub -> watchedPrefDub
+                    else -> ""
+                }
+                restoredTranslationId = when {
+                    localSrc.translationId.isNotEmpty() -> localSrc.translationId
+                    watchedTrId.isNotEmpty() &&
+                        watchedNormSrc != Storage.PLAYER_SOURCE_ANILIBRIA &&
+                        (restoredPreferredDub.isEmpty() ||
+                            watchedPrefDub.isEmpty() ||
+                            restoredPreferredDub.equals(watchedPrefDub, ignoreCase = true)) -> watchedTrId
                     else -> ""
                 }
             } else {
@@ -6957,17 +7014,6 @@ class MainActivity : Activity() {
                 translationId = restoredTranslationId,
                 updatedAt = localSrc.updatedAt
             )
-        } else if (watchedPrefDub.isNotEmpty() && !Storage.isGenericKodikDubLabel(watchedPrefDub)) {
-            matchedKey = "watched.preferred_dub"
-            if (Storage.isAniLibriaDubLabel(watchedPrefDub)) {
-                restoredPlayerSource = Storage.PLAYER_SOURCE_ANILIBRIA
-                restoredPreferredDub = watchedPrefDub
-                restoredTranslationId = ""
-            } else {
-                restoredPlayerSource = Storage.PLAYER_SOURCE_KODIK
-                restoredPreferredDub = watchedPrefDub
-                restoredTranslationId = ""
-            }
         } else {
             restoredPlayerSource = Storage.PLAYER_SOURCE_ANILIBRIA
             restoredPreferredDub = ""
@@ -7046,26 +7092,53 @@ class MainActivity : Activity() {
             }
         }
 
+        val nowTs = nowUnix()
         Storage.saveLocalPlayerSource(
             context = this,
             keys = keys,
             playerSource = normSrc,
             preferredDub = cleanDub,
             translationId = cleanTrId,
-            updatedAt = nowUnix()
+            updatedAt = nowTs
         )
 
-        if (saveDub && cleanDub.isNotEmpty()) {
-            savePreferredDub(cleanDub, release)
-        } else if (normSrc == Storage.PLAYER_SOURCE_KODIK) {
-            if (cleanDub.isNotEmpty()) {
-                savePreferredDub(cleanDub, release)
-            } else {
-                val idx = findWatchedIndex(release)
-                if (idx >= 0 && Storage.isAniLibriaDubLabel(watched[idx].preferredDub)) {
-                    watched[idx] = watched[idx].copy(preferredDub = "")
-                    persistAndSync()
-                }
+        val shouldUpsertWatched = (saveDub && cleanDub.isNotEmpty()) ||
+            (normSrc == Storage.PLAYER_SOURCE_KODIK && (cleanDub.isNotEmpty() || cleanTrId.isNotEmpty()))
+        var wIdx = findWatchedIndex(release)
+        if (wIdx < 0 && shouldUpsertWatched) {
+            watched.add(release.toWatchedEntry(STATUS_WATCHING))
+            wIdx = watched.size - 1
+        }
+        if (wIdx >= 0) {
+            val cur = watched[wIdx]
+            var nextSrc = cur.playerSource
+            var nextDub = cur.preferredDub
+            var nextTrId = cur.translationId
+            if (nextSrc != normSrc) {
+                nextSrc = normSrc
+            }
+            if (cleanDub.isNotEmpty() && !Storage.isGenericKodikDubLabel(cleanDub)) {
+                nextDub = cleanDub
+            } else if (normSrc == Storage.PLAYER_SOURCE_KODIK &&
+                Storage.isAniLibriaDubLabel(cur.preferredDub) &&
+                cur.playerSource != Storage.PLAYER_SOURCE_KODIK
+            ) {
+                nextDub = ""
+            }
+            val targetTrId = if (normSrc == Storage.PLAYER_SOURCE_KODIK) cleanTrId else ""
+            if (nextTrId != targetTrId &&
+                (normSrc != Storage.PLAYER_SOURCE_KODIK || targetTrId.isNotEmpty() || allowClearDub)
+            ) {
+                nextTrId = targetTrId
+            }
+            if (nextSrc != cur.playerSource || nextDub != cur.preferredDub || nextTrId != cur.translationId) {
+                watched[wIdx] = cur.copy(
+                    playerSource = nextSrc,
+                    preferredDub = nextDub,
+                    translationId = nextTrId,
+                    updatedAt = maxOf(cur.effectiveUpdatedAt(), nowTs)
+                )
+                persistAndSync()
             }
         }
 
@@ -8514,6 +8587,7 @@ class MainActivity : Activity() {
                                         watched = merge.entries
                                         Storage.saveWatched(this, watched)
                                         Storage.syncLocalPlaybackTimecodesFromEntries(this, watched)
+                                        Storage.syncLocalPlayerSourcesFromEntries(this, watched)
                                         refreshWatchedUi()
                                     }
                                     localUpdatedAt = maxOf(localUpdatedAt, pushedAt)
@@ -8534,6 +8608,7 @@ class MainActivity : Activity() {
                                         watched = rec.entries
                                         Storage.saveWatched(this, watched)
                                         Storage.syncLocalPlaybackTimecodesFromEntries(this, watched)
+                                        Storage.syncLocalPlayerSourcesFromEntries(this, watched)
                                         refreshWatchedUi()
                                     }
                                 }
@@ -8646,6 +8721,7 @@ class MainActivity : Activity() {
                                             watched = merge.entries
                                             Storage.saveWatched(this, watched)
                                             Storage.syncLocalPlaybackTimecodesFromEntries(this, watched)
+                                        Storage.syncLocalPlayerSourcesFromEntries(this, watched)
                                             refreshWatchedUi()
                                         }
                                         localUpdatedAt = maxOf(localUpdatedAt, pushedAt)
@@ -8666,6 +8742,7 @@ class MainActivity : Activity() {
                                             watched = rec.entries
                                             Storage.saveWatched(this, watched)
                                             Storage.syncLocalPlaybackTimecodesFromEntries(this, watched)
+                                        Storage.syncLocalPlayerSourcesFromEntries(this, watched)
                                             refreshWatchedUi()
                                         }
                                     }
@@ -8713,6 +8790,7 @@ class MainActivity : Activity() {
                                 watched = applied.entries
                                 Storage.saveWatched(this, watched)
                                 Storage.syncLocalPlaybackTimecodesFromEntries(this, watched)
+                                        Storage.syncLocalPlayerSourcesFromEntries(this, watched)
                                 refreshWatchedUi()
                             }
                             localUpdatedAt = applied.mergedUpdatedAt
@@ -9173,6 +9251,7 @@ class MainActivity : Activity() {
                                             watched = merge.entries
                                             Storage.saveWatched(this, watched)
                                             Storage.syncLocalPlaybackTimecodesFromEntries(this, watched)
+                                        Storage.syncLocalPlayerSourcesFromEntries(this, watched)
                                             refreshWatchedUi()
                                         }
                                         localUpdatedAt = merge.mergedUpdatedAt

@@ -574,6 +574,111 @@ object Storage {
         keys: List<String>
     ): LocalPlayerSource? = loadBestLocalPlayerSourceWithKey(context, keys)?.entry
 
+    fun syncLocalPlayerSourcesFromEntries(context: Context, entries: List<WatchedEntry>) {
+        if (entries.isEmpty()) return
+        try {
+            val prefs = context.getSharedPreferences(PLAYER_SOURCE_PREFS, Context.MODE_PRIVATE)
+            val editor = prefs.edit()
+            var changed = false
+            for (e in entries) {
+                val explicitSrc = normalizePlayerSource(e.playerSource)
+                val rawDub = e.preferredDub.trim()
+                val rawTrId = e.translationId.trim()
+                val normSrc = when {
+                    explicitSrc != null -> explicitSrc
+                    rawTrId.isNotEmpty() -> PLAYER_SOURCE_KODIK
+                    rawDub.isNotEmpty() && !isGenericKodikDubLabel(rawDub) ->
+                        if (isAniLibriaDubLabel(rawDub)) PLAYER_SOURCE_ANILIBRIA else PLAYER_SOURCE_KODIK
+                    else -> continue
+                }
+                val cleanDub = if (normSrc == PLAYER_SOURCE_KODIK) {
+                    if (isGenericKodikDubLabel(rawDub)) "" else rawDub
+                } else {
+                    rawDub
+                }
+                val cleanTrId = if (normSrc == PLAYER_SOURCE_KODIK) rawTrId else ""
+                if (explicitSrc == null && cleanDub.isEmpty() && cleanTrId.isEmpty()) continue
+
+                val rawKeys = ArrayList<String>(4)
+                rawKeys.addAll(playerSourceKeys(e.id, e.source, e.shikimoriId, e.title))
+                val eng = e.englishTitle?.trim().orEmpty()
+                if (eng.isNotEmpty()) {
+                    val normEng = normalizeTitleKey(eng)
+                    if (normEng.isNotEmpty()) rawKeys.add("t:$normEng")
+                }
+                val orderedKeys = prioritizePlayerSourceKeys(rawKeys)
+                if (orderedKeys.isEmpty()) continue
+                val entryTs = e.effectiveUpdatedAt()
+
+                for (key in orderedKeys) {
+                    val rawExisting = prefs.getString(key, null)
+                    val prev = if (rawExisting != null) {
+                        try {
+                            val obj = JSONObject(rawExisting)
+                            val pSrc = normalizePlayerSource(obj.optString("source", ""))
+                            if (pSrc != null) {
+                                LocalPlayerSource(
+                                    source = pSrc,
+                                    preferredDub = obj.optString("preferred_dub", "").trim(),
+                                    translationId = obj.optString("translation_id", "").trim(),
+                                    updatedAt = normalizeTimestampSecs(obj.optLong("updated_at", 0L).coerceAtLeast(0L))
+                                )
+                            } else null
+                        } catch (_: Throwable) {
+                            null
+                        }
+                    } else null
+
+                    val next = when {
+                        prev == null -> LocalPlayerSource(normSrc, cleanDub, cleanTrId, entryTs)
+                        entryTs > prev.updatedAt -> {
+                            val sameSrcAndDub = prev.source == normSrc &&
+                                (cleanDub.isEmpty() || prev.preferredDub.trim().equals(cleanDub, ignoreCase = true))
+                            val mergedDub = when {
+                                cleanDub.isNotEmpty() -> cleanDub
+                                prev.source == normSrc && cleanTrId.isEmpty() -> prev.preferredDub
+                                else -> ""
+                            }
+                            val mergedTr = if (normSrc == PLAYER_SOURCE_KODIK) {
+                                when {
+                                    cleanTrId.isNotEmpty() -> cleanTrId
+                                    sameSrcAndDub -> prev.translationId
+                                    else -> ""
+                                }
+                            } else ""
+                            val cand = LocalPlayerSource(normSrc, mergedDub, mergedTr, entryTs)
+                            if (cand != prev) cand else null
+                        }
+                        entryTs == prev.updatedAt && prev.source == normSrc -> {
+                            val mergedDub = cleanDub.ifEmpty { prev.preferredDub }
+                            val mergedTr = if (normSrc == PLAYER_SOURCE_KODIK) {
+                                cleanTrId.ifEmpty { prev.translationId }
+                            } else ""
+                            if (mergedDub != prev.preferredDub || mergedTr != prev.translationId) {
+                                LocalPlayerSource(normSrc, mergedDub, mergedTr, entryTs)
+                            } else null
+                        }
+                        else -> null
+                    }
+                    if (next != null) {
+                        val payload = JSONObject().apply {
+                            put("source", next.source)
+                            put("preferred_dub", next.preferredDub)
+                            put("translation_id", next.translationId)
+                            put("updated_at", next.updatedAt)
+                        }.toString()
+                        editor.putString(key, payload)
+                        changed = true
+                    }
+                }
+            }
+            if (changed) {
+                editor.apply()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     fun loadWatched(context: Context): MutableList<WatchedEntry> {
         return try {
             val file = cacheFile(context)
@@ -633,7 +738,19 @@ object Storage {
         val nextDur = if (base.durationSec > 0) base.durationSec else other.durationSec
         val nextRating = if (base.rating in 1..10) base.rating else other.rating
         val nextNote = base.note.takeIf { it.isNotBlank() } ?: other.note
+        val nextPlayerSource = base.playerSource.takeIf { it.isNotBlank() } ?: other.playerSource
         val nextDub = base.preferredDub.takeIf { it.isNotBlank() } ?: other.preferredDub
+        val nextTrId = if (normalizePlayerSource(nextPlayerSource) == PLAYER_SOURCE_ANILIBRIA) {
+            ""
+        } else if (base.translationId.isNotBlank()) {
+            base.translationId
+        } else if (other.translationId.isNotBlank() &&
+            (base.preferredDub.isBlank() || base.preferredDub.trim().equals(other.preferredDub.trim(), ignoreCase = true))
+        ) {
+            other.translationId
+        } else {
+            ""
+        }
         val mergedWatched = (base.watchedEpisodes + other.watchedEpisodes).filter { it > 0 }.distinct().sorted()
         return base.copy(
             id = nextId,
@@ -652,6 +769,8 @@ object Storage {
             rating = nextRating,
             note = nextNote,
             preferredDub = nextDub,
+            playerSource = nextPlayerSource,
+            translationId = nextTrId,
             totalEpisodes = maxOf(base.totalEpisodes, other.totalEpisodes),
             knownReleasedEpisodes = maxOf(base.knownReleasedEpisodes, other.knownReleasedEpisodes),
             hasNewEpisode = base.hasNewEpisode || other.hasNewEpisode,
@@ -800,6 +919,8 @@ object Storage {
             a.rating == b.rating &&
             a.note == b.note &&
             a.preferredDub == b.preferredDub &&
+            a.playerSource == b.playerSource &&
+            a.translationId == b.translationId &&
             a.watchedEpisodes == b.watchedEpisodes &&
             a.effectiveUpdatedAt() == b.effectiveUpdatedAt()
     }
