@@ -20,11 +20,24 @@ store_assets/
 
 # Secrets & local bot backend
 server/yandex-cloud-telegram-bot/
+public/assets/aistudio/
 .env
 .env.*
 !.env.example
+google-services.json
 serviceAccountKey.json
+*serviceAccount*.json
+*service-account*.json
 *-firebase-adminsdk-*.json
+*.pem
+*.p12
+*.key
+
+# Logs & backups
+*.log
+*.bak
+*.old
+*.sql
 
 # IDE & Editor caches (root & mobile)
 .idea/
