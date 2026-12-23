@@ -34,8 +34,7 @@
 - `docs/privacy.html` — страница политики конфиденциальности с единой адаптивной шапкой.
 - `docs/style.css` — стили сайта и медиа-запросы мобильной шапки (`<= 768px`).
 - `docs/script.js` — логика загрузки релизов GitHub и управления мобильным выпадающим меню.
-- `docs/assets/og-banner-v2.1.0.png` — неоновый баннер и Open Graph превью релиза v2.1.0 (`lainytracker.ru`).
-- `docs/assets/release-badge-v2.1.0.svg` — векторный неоновый бейдж релиза v2.1.0 для сайта.
+- `docs/assets/og-banner-v2.1.0.png` — неоновый баннер для Open Graph превью (`og:image` / `twitter:image` на `lainytracker.ru`).
 - `docs/miniapp/` — Telegram Mini App для подписок Premium и админ-панели (управление подписками, промокодами и доверенными устройствами 2FA через Cloud Functions).
 
 ## Серверная часть (Yandex Cloud Functions)
