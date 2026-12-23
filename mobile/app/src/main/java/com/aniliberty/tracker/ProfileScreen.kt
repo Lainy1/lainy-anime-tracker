@@ -95,7 +95,9 @@ object ProfileStore {
                 watchStreakDays = safeInt("watch_streak_days", 0).coerceAtLeast(0),
                 lastWatchDate = safeStr("last_watch_date", ""),
                 accentTheme = validTheme,
-                avatarFrame = validFrame
+                avatarFrame = validFrame,
+                friendCode = safeStr("friend_code", "").trim(),
+                language = safeStr("language", "").trim()
             )
         } catch (_: Throwable) {
             try { clear(ctx) } catch (_: Throwable) {}
@@ -119,6 +121,8 @@ object ProfileStore {
             .putString("last_watch_date", pr.lastWatchDate)
             .putString("accent_theme", pr.accentTheme)
             .putString("avatar_frame", pr.avatarFrame)
+            .putString("friend_code", pr.friendCode)
+            .putString("language", pr.language)
             .apply()
     }
 
@@ -351,7 +355,9 @@ class ProfileScreen(
     private val getAdmin2FAToken: () -> String?,
     private val clearAdmin2FAToken: () -> Unit,
     private val requestAdmin2FA: (onVerified: (String) -> Unit, onCancelled: () -> Unit) -> Unit,
-    private val onProfileSyncFinished: ((UserProfile, Boolean) -> Unit)? = null
+    private val onProfileSyncFinished: ((UserProfile, Boolean) -> Unit)? = null,
+    private val onSnowChanged: (Boolean) -> Unit = {},
+    private val onLanguageChanged: () -> Unit = {}
 ) {
     companion object {
         const val MINIAPP_URL = "https://lainy1.github.io/lainy-anime-tracker/miniapp/"
@@ -361,10 +367,10 @@ class ProfileScreen(
     private data class Plan(val key: String, val title: String, val price: String, val oldPrice: String?, val badge: String?, val days: Int)
 
     private val plans = listOf(
-        Plan("1m", "1 мес", "150 ₽", null, null, 30),
-        Plan("3m", "3 мес", "450 ₽", null, null, 90),
-        Plan("6m", "6 мес", "900 ₽", null, null, 180),
-        Plan("12m", "1 год", "1 620 ₽", "1 800 ₽", "−10%", 365)
+        Plan("1m", I18n.tr("1 мес", "1 mo"), "150 ₽", null, null, 30),
+        Plan("3m", I18n.tr("3 мес", "3 mo"), "450 ₽", null, null, 90),
+        Plan("6m", I18n.tr("6 мес", "6 mo"), "900 ₽", null, null, 180),
+        Plan("12m", I18n.tr("1 год", "1 yr"), "1 620 ₽", "1 800 ₽", "−10%", 365)
     )
 
     private val handler = Handler(Looper.getMainLooper())
@@ -379,6 +385,8 @@ class ProfileScreen(
     private lateinit var cosmeticsLockText: TextView
     private lateinit var nickEdit: EditText
     private lateinit var emailText: TextView
+    private lateinit var friendCodeText: TextView
+    private lateinit var friendCodeCopyBtn: TextView
     private lateinit var tierText: TextView
     private lateinit var expiryText: TextView
     private lateinit var payStatus: TextView
@@ -386,6 +394,8 @@ class ProfileScreen(
     private lateinit var checkBtn: TextView
     private lateinit var planRow: LinearLayout
     private lateinit var hideWatchingSwitch: Switch
+    private lateinit var snowSwitch: Switch
+    private var updatingSnowSwitch = false
     private lateinit var notifyEpisodesSwitch: Switch
     private lateinit var tgIdEdit: EditText
     private lateinit var promoCodeEdit: EditText
@@ -410,6 +420,9 @@ class ProfileScreen(
     private val planCardBgs = ArrayList<GradientDrawable>()
     private val planCardViews = ArrayList<LinearLayout>()
     private var polling = false
+    private val refreshInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
+    private var profileSyncedFromCloud = false
     private var pollDeadline = 0L
     private var pollBaseExpiry = 0L
     private var pollBaseTier = "free"
@@ -428,7 +441,7 @@ class ProfileScreen(
 
     private fun gradient(r: Int) = GradientDrawable(
         GradientDrawable.Orientation.LEFT_RIGHT,
-        intArrayOf(Color.parseColor("#22D3EE"), Color.parseColor("#9B51E0"))
+        intArrayOf(Color.parseColor("#0E7490"), Color.parseColor("#6D28D9"))
     ).apply { cornerRadius = dp(r).toFloat() }
 
     private fun clipRounded(view: View, radiusDp: Int) {
@@ -451,7 +464,7 @@ class ProfileScreen(
 
     private fun toast(msg: String) {
         if (!isActivityAlive()) return
-        Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+        Toast.makeText(activity, I18n.t(msg), Toast.LENGTH_SHORT).show()
     }
 
     init {
@@ -459,6 +472,9 @@ class ProfileScreen(
             setBackgroundColor(Color.parseColor("#0B0E17"))
             isFillViewport = true
             visibility = View.GONE
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                isForceDarkAllowed = false
+            }
         }
         content.orientation = LinearLayout.VERTICAL
         content.setPadding(dp(14), dp(12), dp(14), dp(28))
@@ -467,7 +483,7 @@ class ProfileScreen(
     }
 
     private fun text(t: String, size: Float, color: String, bold: Boolean = false) = TextView(activity).apply {
-        text = t
+        text = I18n.t(t)
         textSize = size
         setTextColor(Color.parseColor(color))
         if (bold) setTypeface(null, Typeface.BOLD)
@@ -545,7 +561,7 @@ class ProfileScreen(
         )
 
         nickEdit = EditText(activity).apply {
-            hint = "Ваш никнейм"
+            hint = I18n.t("Ваш никнейм")
             setHintTextColor(Color.parseColor("#7886A0"))
             setTextColor(Color.parseColor("#F0F6FF"))
             textSize = 14f
@@ -570,11 +586,111 @@ class ProfileScreen(
             setOnClickListener { pickAvatar() }
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) })
 
+        val fcRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        friendCodeText = text("Код друга: —", 12f, "#22D3EE", true)
+        friendCodeCopyBtn = text("📋 Копировать", 11f, "#DCE6FA").apply {
+            background = rounded(Color.parseColor("#0F1422"), 999, Color.parseColor("#22D3EE"))
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            visibility = View.GONE
+            setOnClickListener {
+                val code = getProfile().friendCode.trim()
+                if (FirebaseClient.isValidFriendCode(code)) {
+                    val cm = activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("Friend Code", code))
+                    toast("Код друга скопирован")
+                }
+            }
+        }
+        fcRow.addView(friendCodeText)
+        fcRow.addView(
+            friendCodeCopyBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8)
+            }
+        )
+        rightCol.addView(fcRow, lp(6))
+
         userCard.addView(rightCol)
         content.addView(userCard, lp(12))
 
-        // Privacy setting card: hide "Watching now" status (stealth mode)
+        // Settings card: Language switcher (RU / EN) + Falling snow toggle
+        val settingsCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#141A2B"), 14, Color.parseColor("#263252"))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        settingsCard.addView(text("⚙ Настройки", 14f, "#F0F6FF", true))
+        val langRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        langRow.addView(
+            text("🌐 Язык / Language", 13f, "#DCE6FA").apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        val curLang = I18n.lang()
+        for ((code, lbl) in listOf("ru" to "🇷🇺 RU", "en" to "🇬🇧 EN")) {
+            val active = curLang == code
+            langRow.addView(text(lbl, 12f, if (active) "#0B0F19" else "#DCE6FA", true).apply {
+                background = rounded(
+                    Color.parseColor(if (active) "#22D3EE" else "#0F1422"),
+                    999,
+                    Color.parseColor(if (active) "#22D3EE" else "#303E5C")
+                )
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(6) }
+                setOnClickListener {
+                    if (I18n.lang() != code) {
+                        I18n.setLang(activity, code)
+                        I18n.setReopenTarget(activity, "profile")
+                        getSession()?.let { s ->
+                            pool.execute {
+                                FirebaseClient.pushProfileFields(s, mapOf("language" to code))
+                            }
+                        }
+                        onLanguageChanged()
+                    }
+                }
+            })
+        }
+        settingsCard.addView(langRow, lp(8))
+
+        val snowRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        snowRow.addView(
+            text("❄ Падающий снег", 13f, "#DCE6FA").apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        snowSwitch = Switch(activity).apply {
+            isChecked = I18n.isSnowEnabled()
+            setOnCheckedChangeListener { _, isChecked ->
+                if (!updatingSnowSwitch) {
+                    I18n.setSnowEnabled(activity, isChecked)
+                    onSnowChanged(isChecked)
+                }
+            }
+        }
+        snowRow.addView(snowSwitch)
+        settingsCard.addView(snowRow, lp(8))
+        settingsCard.addView(
+            text("Показывать анимацию снега поверх интерфейса.", 11.5f, "#94A3B8"),
+            lp(3)
+        )
+        content.addView(settingsCard, lp(12))
+
+        // Privacy setting card ("Watching now" status) temporarily hidden.
         val privacyCard = LinearLayout(activity).apply {
+            visibility = View.GONE
             orientation = LinearLayout.VERTICAL
             background = rounded(Color.parseColor("#141A2B"), 14, Color.parseColor("#263252"))
             setPadding(dp(14), dp(12), dp(14), dp(12))
@@ -637,7 +753,7 @@ class ProfileScreen(
             gravity = Gravity.CENTER_VERTICAL
         }
         tgIdEdit = EditText(activity).apply {
-            hint = "Telegram ID (например, 7881379983)"
+            hint = if (I18n.isEn()) "Telegram ID (e.g. 7881379983)" else "Telegram ID (например, 7881379983)"
             setHintTextColor(Color.parseColor("#7886A0"))
             setTextColor(Color.parseColor("#F0F6FF"))
             textSize = 13f
@@ -737,7 +853,7 @@ class ProfileScreen(
                 setPadding(dp(12), dp(7), dp(12), dp(7))
                 setOnClickListener {
                     Storage.clearShikimoriOAuth(activity)
-                    shikiNoticeText.text = "Аккаунт Shikimori отвязан"
+                    shikiNoticeText.text = I18n.t("Аккаунт Shikimori отвязан")
                     shikiNoticeText.setTextColor(Color.parseColor("#94A3B8"))
                     shikiNoticeText.visibility = View.VISIBLE
                     refreshShikimoriViews()
@@ -770,7 +886,7 @@ class ProfileScreen(
             setPadding(dp(10), dp(7), dp(10), dp(7))
         }
         shikiCodeEdit = EditText(activity).apply {
-            hint = "Код авторизации OAuth"
+            hint = I18n.t("Код авторизации OAuth")
             setHintTextColor(Color.parseColor("#7886A0"))
             setTextColor(Color.parseColor("#F0F6FF"))
             textSize = 13f
@@ -781,20 +897,22 @@ class ProfileScreen(
         shikiConnectFormBox.addView(shikiClientIdEdit, lp(8))
         shikiConnectFormBox.addView(shikiClientSecretEdit, lp(6))
         shikiConnectFormBox.addView(
-            text("1. Открыть авторизацию Shikimori", 13f, "#0B0E17", true).apply {
+            text(I18n.tr("1. Открыть авторизацию Shikimori", "1. Open Shikimori authorization"), 13f, "#FFFFFF", true).apply {
                 gravity = Gravity.CENTER
-                background = rounded(Color.parseColor("#38BDF8"), 10)
-                setPadding(dp(12), dp(9), dp(12), dp(9))
+                minHeight = dp(40)
+                background = rounded(Color.parseColor("#0E7490"), 10, Color.parseColor("#38BDF8"), 1)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
                 setOnClickListener { openShikimoriAuthBrowser() }
             },
             lp(8)
         )
         shikiConnectFormBox.addView(shikiCodeEdit, lp(8))
         shikiConnectFormBox.addView(
-            text("2. Подключить аккаунт Shikimori", 13f, "#FFFFFF", true).apply {
+            text(I18n.tr("2. Подключить аккаунт Shikimori", "2. Connect Shikimori account"), 13f, "#FFFFFF", true).apply {
                 gravity = Gravity.CENTER
-                background = rounded(Color.parseColor("#8A3CD7"), 10)
-                setPadding(dp(12), dp(9), dp(12), dp(9))
+                minHeight = dp(40)
+                background = rounded(Color.parseColor("#6D28D9"), 10, Color.parseColor("#A855F7"), 1)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
                 setOnClickListener { connectShikimoriOAuth() }
             },
             lp(6)
@@ -863,7 +981,7 @@ class ProfileScreen(
         content.addView(planRow, lp(8))
         renderPlans()
 
-        payBtn = text("✨ Оформить / Продлить в Telegram", 14.5f, "#0B0E17", true).apply {
+        payBtn = text(I18n.tr("✨ Оформить / Продлить в Telegram", "✨ Subscribe / Renew in Telegram"), 14.5f, "#FFFFFF", true).apply {
             gravity = Gravity.CENTER
             background = gradient(999)
             setPadding(dp(14), dp(13), dp(14), dp(13))
@@ -1056,7 +1174,7 @@ class ProfileScreen(
         val isPrem = pr.isActive(nowMs)
         val pal = accentPaletteFor(pr.effectiveAccentTheme(nowMs))
         avatarFrameBox.setFrameStyle(pr.effectiveAvatarFrame(nowMs), isPrem, pal.primary)
-        streakBadgeText.text = "🔥 Ударный режим: ${pr.watchStreakDays} дн."
+        streakBadgeText.text = I18n.t("🔥 Ударный режим: ${pr.watchStreakDays} дн.")
         renderCosmeticsPickers(pr, isPrem)
         if (!nickEdit.hasFocus()) nickEdit.setText(pr.nickname)
         if (::hideWatchingSwitch.isInitialized) {
@@ -1064,18 +1182,39 @@ class ProfileScreen(
             hideWatchingSwitch.isChecked = pr.hideWatchingStatus
             updatingHideSwitch = false
         }
-        emailText.text = if (s != null) "Почта: ${s.email}" else "Вы не вошли в аккаунт — войдите, чтобы сохранять профиль в облаке"
-        tierText.text = "Тариф: ${pr.tierLabel(nowMs)}"
+        if (::snowSwitch.isInitialized) {
+            updatingSnowSwitch = true
+            snowSwitch.isChecked = I18n.isSnowEnabled()
+            updatingSnowSwitch = false
+        }
+        I18n.applyToViewTree(content)
+        emailText.text = if (s != null) I18n.t("Почта: ${s.email}") else I18n.t("Вы не вошли в аккаунт — войдите, чтобы сохранять профиль в облаке")
+        if (::friendCodeText.isInitialized) {
+            val fc = pr.friendCode.trim()
+            if (FirebaseClient.isValidFriendCode(fc)) {
+                friendCodeText.text = I18n.t("Код друга: $fc")
+                friendCodeCopyBtn.visibility = View.VISIBLE
+            } else {
+                friendCodeText.text = if (s != null) I18n.t("Код друга: генерируется...") else I18n.t("Код друга: войдите в аккаунт")
+                friendCodeCopyBtn.visibility = View.GONE
+            }
+        }
+        tierText.text = I18n.t("Тариф: ${pr.tierLabel(nowMs)}")
         val expMs = pr.expiresAtMs()
         expiryText.text = when {
-            !isPrem -> "Подписка не активна. Premium отключает рекламу перед сериями."
-            pr.permanent -> "Действует: навсегда"
-            expMs <= 0L -> "Подписка активна • реклама отключена"
-            else -> "Действует до ${fmtDate(expMs)} • осталось дней: ${pr.daysLeft(nowMs)}"
+            !isPrem -> I18n.t("Подписка не активна. Premium отключает рекламу перед сериями.")
+            pr.permanent -> I18n.t("Действует: навсегда")
+            expMs <= 0L -> I18n.t("Подписка активна • реклама отключена")
+            else -> if (I18n.isEn()) {
+                "Active until ${fmtDate(expMs)} • days left: ${pr.daysLeft(nowMs)}"
+            } else {
+                "Действует до ${fmtDate(expMs)} • осталось дней: ${pr.daysLeft(nowMs)}"
+            }
         }
         val isAdmin = s?.email?.trim()?.lowercase() == ADMIN_EMAIL
         if (isAdmin && adminBox == null) {
             adminBox = buildAdminPanel().also { adminContainer.addView(it, lp(20)) }
+            I18n.applyToViewTree(adminBox)
         } else if (!isAdmin && adminBox != null) {
             adminContainer.removeView(adminBox)
             adminBox = null
@@ -1098,10 +1237,10 @@ class ProfileScreen(
         val activeFrame = pr.effectiveAvatarFrame()
 
         val themes = listOf(
-            Triple("default", "Стандартный", "#38BDF8"),
-            Triple("cyberpunk_pink", "Киберпанк", "#FF2E93"),
-            Triple("emerald", "Изумрудный", "#10B981"),
-            Triple("gold", "Золотой", "#F59E0B")
+            Triple("default", I18n.tr("Стандартный", "Default"), "#38BDF8"),
+            Triple("cyberpunk_pink", I18n.tr("Киберпанк", "Cyberpunk"), "#FF2E93"),
+            Triple("emerald", I18n.tr("Изумрудный", "Emerald"), "#10B981"),
+            Triple("gold", I18n.tr("Золотой", "Gold"), "#F59E0B")
         )
         cosmeticsThemesRow.removeAllViews()
         for ((id, label, hex) in themes) {
@@ -1133,11 +1272,11 @@ class ProfileScreen(
         }
 
         val frames = listOf(
-            Triple("none", "Без рамки", "#94A3B8"),
-            Triple("neon_cyber", "Киберпанк", "#FF2E93"),
-            Triple("emerald_pulse", "Изумруд", "#10B981"),
-            Triple("solar_gold", "Золото", "#FBBF24"),
-            Triple("aurora", "Аврора", "#A855F7")
+            Triple("none", I18n.tr("Без рамки", "No frame"), "#94A3B8"),
+            Triple("neon_cyber", I18n.tr("Киберпанк", "Cyberpunk"), "#FF2E93"),
+            Triple("emerald_pulse", I18n.tr("Изумруд", "Emerald"), "#10B981"),
+            Triple("solar_gold", I18n.tr("Золото", "Gold"), "#FBBF24"),
+            Triple("aurora", I18n.tr("Аврора", "Aurora"), "#A855F7")
         )
         cosmeticsFramesRow.removeAllViews()
         for ((id, label, hex) in frames) {
@@ -1304,7 +1443,7 @@ class ProfileScreen(
         val code = shikiCodeEdit.text?.toString()?.trim().orEmpty()
         val ruri = Storage.loadShikimoriOAuth(activity).effectiveRedirectUri()
         shikiOAuthBusy = true
-        shikiNoticeText.text = "Подключение Shikimori..."
+        shikiNoticeText.text = I18n.tr("Подключение Shikimori...", "Connecting Shikimori...")
         shikiNoticeText.setTextColor(Color.parseColor("#94A3B8"))
         shikiNoticeText.visibility = View.VISIBLE
         pool.execute {
@@ -1314,7 +1453,7 @@ class ProfileScreen(
                 postUiSafe {
                     shikiOAuthBusy = false
                     shikiCodeEdit.setText("")
-                    shikiNoticeText.text = "Shikimori подключён: ${tokens.nickname}"
+                    shikiNoticeText.text = if (I18n.isEn()) "Shikimori connected: ${tokens.nickname}" else "Shikimori подключён: ${tokens.nickname}"
                     shikiNoticeText.setTextColor(Color.parseColor("#4ADE80"))
                     shikiNoticeText.visibility = View.VISIBLE
                     refreshShikimoriViews()
@@ -1336,7 +1475,7 @@ class ProfileScreen(
         val tokens = Storage.loadShikimoriOAuth(activity)
         if (!tokens.isConnected()) return
         shikiOAuthBusy = true
-        shikiNoticeText.text = "Обновление токена..."
+        shikiNoticeText.text = I18n.tr("Обновление токена...", "Refreshing token...")
         shikiNoticeText.setTextColor(Color.parseColor("#94A3B8"))
         shikiNoticeText.visibility = View.VISIBLE
         pool.execute {
@@ -1345,7 +1484,7 @@ class ProfileScreen(
                 Storage.saveShikimoriOAuth(activity, refreshed)
                 postUiSafe {
                     shikiOAuthBusy = false
-                    shikiNoticeText.text = "Токен Shikimori обновлён"
+                    shikiNoticeText.text = I18n.tr("Токен Shikimori обновлён", "Shikimori token refreshed")
                     shikiNoticeText.setTextColor(Color.parseColor("#4ADE80"))
                     shikiNoticeText.visibility = View.VISIBLE
                     refreshShikimoriViews()
@@ -1416,10 +1555,13 @@ class ProfileScreen(
                 if (s != null) {
                     pool.execute {
                         val res = FirebaseClient.pushProfileFields(s, mapOf("avatar" to b64, "email" to s.email.lowercase()))
+                        val finalRes = if (res is ApiResult.Ok && profileSyncedFromCloud && FirebaseClient.isValidFriendCode(np.friendCode)) {
+                            FirebaseClient.syncFriendCodeProfile(res.value, np)
+                        } else res
                         postUiSafe {
-                            when (res) {
-                                is ApiResult.Ok -> { setSession(res.value); toast("Аватар сохранён") }
-                                is ApiResult.Err -> toast("Аватар сохранён локально (${res.message})")
+                            when (finalRes) {
+                                is ApiResult.Ok -> { setSession(finalRes.value); toast("Аватар сохранён") }
+                                is ApiResult.Err -> toast("Аватар сохранён локально (${finalRes.message})")
                             }
                         }
                     }
@@ -1435,11 +1577,11 @@ class ProfileScreen(
             toast(if (hide) "Режим невидимки включён локально" else "Режим невидимки выключен локально")
             return
         }
-        hideWatchingSwitch.isEnabled = false
+        if (::hideWatchingSwitch.isInitialized) hideWatchingSwitch.isEnabled = false
         pool.execute {
             val res = FirebaseClient.pushHideWatchingStatus(s, hide)
             postUiSafe {
-                hideWatchingSwitch.isEnabled = true
+                if (::hideWatchingSwitch.isInitialized) hideWatchingSwitch.isEnabled = true
                 when (res) {
                     is ApiResult.Ok -> {
                         setSession(res.value)
@@ -1461,10 +1603,14 @@ class ProfileScreen(
         if (s == null) { toast("Никнейм сохранён локально"); refreshViews(); return }
         pool.execute {
             val res = FirebaseClient.pushProfileFields(s, mapOf("nickname" to nick, "email" to s.email.lowercase()))
+            val updatedProf = getProfile().copy(nickname = nick)
+            val finalRes = if (res is ApiResult.Ok && profileSyncedFromCloud && FirebaseClient.isValidFriendCode(updatedProf.friendCode)) {
+                FirebaseClient.syncFriendCodeProfile(res.value, updatedProf)
+            } else res
             postUiSafe {
-                when (res) {
-                    is ApiResult.Ok -> { setSession(res.value); toast("Никнейм сохранён") }
-                    is ApiResult.Err -> toast("Сохранено локально (${res.message})")
+                when (finalRes) {
+                    is ApiResult.Ok -> { setSession(finalRes.value); toast("Никнейм сохранён") }
+                    is ApiResult.Err -> toast("Сохранено локально (${finalRes.message})")
                 }
             }
         }
@@ -1485,7 +1631,7 @@ class ProfileScreen(
         try {
             activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
             payStatus.setTextColor(Color.parseColor("#94A3B8"))
-            payStatus.text = "Открыта страница оплаты Mini App. Статус обновится автоматически."
+            payStatus.text = I18n.tr("Открыта страница оплаты Mini App. Статус обновится автоматически.", "Mini App payment page opened. Status will update automatically.")
             pollBaseExpiry = if (before.isActive()) before.expiresAtMs() else 0L
             pollBaseTier = before.effectiveTier()
             startPolling()
@@ -1530,43 +1676,69 @@ class ProfileScreen(
             onProfileSyncFinished?.invoke(getProfile(), true)
             return
         }
-        pool.execute {
-            val res = FirebaseClient.fetchProfile(s)
-            postUiSafe {
-                when (res) {
-                    is ApiResult.Ok -> {
-                        setSession(res.value.first)
-                        val remote = res.value.second
-                        // keep local avatar/nickname if remote is empty
+        val acquiredLock = refreshInFlight.compareAndSet(false, true)
+        if (!acquiredLock && !manual) return
+        try {
+            pool.execute {
+                try {
+                    val res = FirebaseClient.fetchProfile(s)
+                    val enriched = if (res is ApiResult.Ok) {
+                        var active = res.value.first
+                        var remote = res.value.second
                         val local = getProfile()
-                        val merged = remote.copy(
+                        remote = remote.copy(
                             nickname = remote.nickname.ifBlank { local.nickname },
                             avatarB64 = remote.avatarB64.ifBlank { local.avatarB64 }
                         )
-                        onProfileChanged(merged)
-                        onProfileSyncFinished?.invoke(merged, true)
-                        refreshViews()
-                        val paid = merged.isActive() && (
-                            merged.permanent || merged.isPremium || merged.expiresAtMs() > pollBaseExpiry + 60_000L || merged.effectiveTier() != pollBaseTier
-                            )
-                        if (polling && paid) {
-                            stopPolling()
-                            payStatus.setTextColor(Color.parseColor("#78E1A5"))
-                            payStatus.text = "Оплата получена! Подписка активна."
-                        } else if (manual) {
-                            payStatus.setTextColor(Color.parseColor("#9AA5B8"))
-                            payStatus.text = if (merged.isActive()) "Профиль обновлён." else "Оплата пока не найдена."
+                        if (!FirebaseClient.isValidFriendCode(remote.friendCode)) {
+                            val fcRes = FirebaseClient.ensureFriendCode(active, remote)
+                            if (fcRes is ApiResult.Ok) {
+                                active = fcRes.value.first
+                                remote = remote.copy(friendCode = fcRes.value.second)
+                            }
+                        }
+                        ApiResult.Ok(active to remote)
+                    } else {
+                        res
+                    }
+                    postUiSafe {
+                        if (getSession()?.userId != s.userId) return@postUiSafe
+                        when (enriched) {
+                            is ApiResult.Ok -> {
+                                profileSyncedFromCloud = true
+                                setSession(enriched.value.first)
+                                val merged = enriched.value.second
+                                onProfileChanged(merged)
+                                onProfileSyncFinished?.invoke(merged, true)
+                                refreshViews()
+                                val paid = merged.isActive() && (
+                                    merged.permanent || merged.isPremium || merged.expiresAtMs() > pollBaseExpiry + 60_000L || merged.effectiveTier() != pollBaseTier
+                                    )
+                                if (polling && paid) {
+                                    stopPolling()
+                                    payStatus.setTextColor(Color.parseColor("#78E1A5"))
+                                    payStatus.text = I18n.t("Оплата получена! Подписка активна.")
+                                } else if (manual) {
+                                    payStatus.setTextColor(Color.parseColor("#9AA5B8"))
+                                    payStatus.text = if (merged.isActive()) I18n.t("Профиль обновлён.") else I18n.t("Оплата пока не найдена.")
+                                }
+                            }
+                            is ApiResult.Err -> {
+                                onProfileSyncFinished?.invoke(getProfile(), false)
+                                if (manual) {
+                                    payStatus.setTextColor(Color.parseColor("#E17878"))
+                                    payStatus.text = enriched.message
+                                }
+                            }
                         }
                     }
-                    is ApiResult.Err -> {
-                        onProfileSyncFinished?.invoke(getProfile(), false)
-                        if (manual) {
-                            payStatus.setTextColor(Color.parseColor("#E17878"))
-                            payStatus.text = res.message
-                        }
-                    }
+                } finally {
+                    if (acquiredLock) refreshInFlight.set(false)
                 }
             }
+        } catch (t: Throwable) {
+            if (acquiredLock) refreshInFlight.set(false)
+            throw t
         }
     }
 
@@ -1580,7 +1752,7 @@ class ProfileScreen(
         }
         box.addView(text("👑 Админ-панель: Выдача подписки", 15f, "#F0F6FF", true))
         val emailEdit = EditText(activity).apply {
-            hint = "Email пользователя"
+            hint = I18n.tr("Email пользователя", "User email")
             setHintTextColor(Color.parseColor("#7886A0"))
             setTextColor(Color.parseColor("#F0F6FF"))
             textSize = 14f
@@ -1591,7 +1763,11 @@ class ProfileScreen(
         }
         box.addView(emailEdit, lp(10))
 
-        val labels = listOf("30 дн.", "90 дн.", "180 дн.", "365 дн.", "Навсегда")
+        val labels = if (I18n.isEn()) {
+            listOf("30 d.", "90 d.", "180 d.", "365 d.", "Forever")
+        } else {
+            listOf("30 дн.", "90 дн.", "180 дн.", "365 дн.", "Навсегда")
+        }
         val days = listOf(30, 90, 180, 365, 0)
         adminChips = ArrayList()
         val chipsRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
@@ -1622,17 +1798,17 @@ class ProfileScreen(
         fun run(grant: Boolean) {
             val s = getSession() ?: return
             if (!FirebaseClient.isAdminEmail(s.email)) {
-                status.setTextColor(Color.parseColor("#E17878")); status.text = "Доступ запрещён"; return
+                status.setTextColor(Color.parseColor("#E17878")); status.text = I18n.tr("Доступ запрещён", "Access denied"); return
             }
             val target = emailEdit.text.toString().trim().lowercase()
             if (target.isEmpty() || !target.contains("@")) {
-                status.setTextColor(Color.parseColor("#E17878")); status.text = "Введите корректный email"; return
+                status.setTextColor(Color.parseColor("#E17878")); status.text = I18n.tr("Введите корректный email", "Enter a valid email"); return
             }
             val d = days[adminDaysIdx]
 
             fun executeWithToken(token: String) {
                 status.setTextColor(Color.parseColor("#9AA5B8"))
-                status.text = "Выполняется..."
+                status.text = I18n.tr("Выполняется...", "Processing...")
                 pool.execute {
                     val result = FirebaseClient.adminGrantViaCloud(
                         session2FAToken = token,
@@ -1655,7 +1831,7 @@ class ProfileScreen(
                                     { freshToken -> executeWithToken(freshToken) },
                                     {
                                         status.setTextColor(Color.parseColor("#E17878"))
-                                        status.text = "Подтверждение 2FA отменено."
+                                        status.text = I18n.tr("Подтверждение 2FA отменено.", "2FA verification cancelled.")
                                     }
                                 )
                             }
@@ -1671,12 +1847,12 @@ class ProfileScreen(
             val currentToken = getAdmin2FAToken()
             if (currentToken.isNullOrBlank()) {
                 status.setTextColor(Color.parseColor("#9AA5B8"))
-                status.text = "Требуется 2FA-подтверждение. Отправляем код в Telegram..."
+                status.text = I18n.tr("Требуется 2FA-подтверждение. Отправляем код на Email / в Telegram...", "2FA verification required. Sending code...")
                 requestAdmin2FA(
                     { freshToken -> executeWithToken(freshToken) },
                     {
                         status.setTextColor(Color.parseColor("#E17878"))
-                        status.text = "Подтверждение 2FA отменено."
+                        status.text = I18n.tr("Подтверждение 2FA отменено.", "2FA verification cancelled.")
                     }
                 )
             } else {
@@ -1684,7 +1860,7 @@ class ProfileScreen(
             }
         }
 
-        val grantBtn = text("Выдать тариф «Специальный»", 13.5f, "#0B0F19", true).apply {
+        val grantBtn = text(I18n.tr("Выдать тариф «Специальный»", "Grant \"Special\" plan"), 13.5f, "#FFFFFF", true).apply {
             gravity = Gravity.CENTER
             background = gradient(10)
             setPadding(dp(12), dp(11), dp(12), dp(11))
@@ -1701,9 +1877,9 @@ class ProfileScreen(
         box.addView(status, lp(8))
 
         // Admin promo code generator (with max_uses limit) & deletion
-        box.addView(text("🎟 Генератор промокодов", 13.5f, "#E8B4FF", true), lp(14))
+        box.addView(text(I18n.tr("🎟 Генератор промокодов", "🎟 Promo Code Generator"), 13.5f, "#E8B4FF", true), lp(14))
         val promoMaxUsesEdit = EditText(activity).apply {
-            hint = "Лимит активаций (1 = одноразовый, 0 = ∞)"
+            hint = I18n.tr("Лимит активаций (1 = одноразовый, 0 = ∞)", "Max uses (1 = single-use, 0 = ∞)")
             setText("1")
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             setTextColor(Color.parseColor("#E6EEFC"))
@@ -1723,33 +1899,44 @@ class ProfileScreen(
             val maxUses = if (maxUsesRaw.isEmpty()) 1 else maxUsesRaw.toIntOrNull()
             if (maxUses == null || maxUses < 0 || maxUses > 100_000) {
                 status.setTextColor(Color.parseColor("#E17878"))
-                status.text = "Укажите корректный лимит активаций (0 = безлимит, 1 = одноразовый)."
+                status.text = I18n.tr(
+                    "Укажите корректный лимит активаций (0 = безлимит, 1 = одноразовый).",
+                    "Enter a valid activation limit (0 = unlimited, 1 = single-use)."
+                )
                 return
             }
             fun execPromo(token: String) {
                 status.setTextColor(Color.parseColor("#9AA5B8"))
                 val limLabel = if (maxUses == 0) "∞" else maxUses.toString()
-                status.text = "Генерация промокода ($promoDays дн., лимит: $limLabel)..."
+                status.text = if (I18n.isEn()) {
+                    "Generating promo code ($promoDays d., limit: $limLabel)..."
+                } else {
+                    "Генерация промокода ($promoDays дн., лимит: $limLabel)..."
+                }
                 pool.execute {
                     val res = FirebaseClient.createPromoCodeViaCloud(token, promoDays, maxUses)
                     postUiSafe {
                         when (res) {
                             is AdminGrantResult.Ok -> {
                                 status.setTextColor(Color.parseColor("#78E1A5"))
-                                status.text = "Промокод на $promoDays дн. (лимит: $limLabel) создан (нажмите, чтобы скопировать):"
+                                status.text = if (I18n.isEn()) {
+                                    "Promo code for $promoDays d. (limit: $limLabel) created (tap to copy):"
+                                } else {
+                                    "Промокод на $promoDays дн. (лимит: $limLabel) создан (нажмите, чтобы скопировать):"
+                                }
                                 promoGenOut.text = res.message
                                 promoGenOut.visibility = View.VISIBLE
                                 promoGenOut.setOnClickListener {
                                     val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
                                     cm?.setPrimaryClip(android.content.ClipData.newPlainText("PromoCode", res.message))
-                                    toast("Промокод скопирован: ${res.message}")
+                                    toast(if (I18n.isEn()) "Promo code copied: ${res.message}" else "Промокод скопирован: ${res.message}")
                                 }
                             }
                             is AdminGrantResult.TokenExpired -> {
                                 clearAdmin2FAToken()
                                 requestAdmin2FA({ fresh -> execPromo(fresh) }, {
                                     status.setTextColor(Color.parseColor("#E17878"))
-                                    status.text = "Подтверждение 2FA отменено."
+                                    status.text = I18n.tr("Подтверждение 2FA отменено.", "2FA verification cancelled.")
                                 })
                             }
                             is AdminGrantResult.Err -> {
@@ -1764,7 +1951,7 @@ class ProfileScreen(
             if (tok.isNullOrBlank()) {
                 requestAdmin2FA({ fresh -> execPromo(fresh) }, {
                     status.setTextColor(Color.parseColor("#E17878"))
-                    status.text = "Подтверждение 2FA отменено."
+                    status.text = I18n.tr("Подтверждение 2FA отменено.", "2FA verification cancelled.")
                 })
             } else {
                 execPromo(tok)
@@ -1772,7 +1959,7 @@ class ProfileScreen(
         }
         for (d in listOf(7, 30, 90)) {
             promoRow.addView(
-                text("+ $d дн.", 12f, "#DCE6FA", true).apply {
+                text(if (I18n.isEn()) "+ $d d." else "+ $d дн.", 12f, "#DCE6FA", true).apply {
                     gravity = Gravity.CENTER
                     background = rounded(Color.parseColor("#241A40"), 8, Color.parseColor("#A855F7"))
                     setPadding(dp(10), dp(8), dp(10), dp(8))
@@ -1791,7 +1978,7 @@ class ProfileScreen(
             gravity = Gravity.CENTER_VERTICAL
         }
         val promoDelEdit = EditText(activity).apply {
-            hint = "Удалить код (LAINY-XXXX-XXXX)"
+            hint = I18n.tr("Удалить код (LAINY-XXXX-XXXX)", "Delete code (LAINY-XXXX-XXXX)")
             setTextColor(Color.parseColor("#E6EEFC"))
             setHintTextColor(Color.parseColor("#6E7B91"))
             textSize = 13f
@@ -1811,7 +1998,7 @@ class ProfileScreen(
                 }
                 if (!FirebaseClient.isAdminEmail(sess.email)) {
                     status.setTextColor(Color.parseColor("#E17878"))
-                    status.text = "Доступ запрещён."
+                    status.text = I18n.tr("Доступ запрещён.", "Access denied.")
                     return@setOnClickListener
                 }
                 val codeToDel = promoDelEdit.text?.toString()?.trim()?.uppercase().orEmpty()

@@ -28,7 +28,7 @@ service cloud.firestore {
           'current_watching', 'watching_list', 'hide_watching_status',
           'notify_new_episodes', 'telegram_id',
           'watch_streak_days', 'last_watch_date',
-          'accent_theme', 'avatar_frame', 'trusted_devices'
+          'accent_theme', 'avatar_frame', 'trusted_devices', 'friend_code'
         ]);
     }
 
@@ -54,12 +54,27 @@ service cloud.firestore {
       ]);
     }
 
+    // Проверяет, что текущий пользователь — участник чата и дружба принята.
+    function isAcceptedChatMember(chatId) {
+      let parts = chatId.split('_');
+      return signedIn()
+        && parts.size() == 2
+        && (parts[0] == request.auth.uid || parts[1] == request.auth.uid)
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid)/friends/$(parts[0] == request.auth.uid ? parts[1] : parts[0]))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)/friends/$(parts[0] == request.auth.uid ? parts[1] : parts[0])).data.status == 'accepted';
+    }
+
     // =========================================================================
     // КОЛЛЕКЦИЯ ПОЛЬЗОВАТЕЛЕЙ (/users/{uid})
     // =========================================================================
     match /users/{uid} {
-      // Поиск друзей по nickname_lower / email и чтение публичного статуса просмотра.
-      allow get, list: if signedIn();
+      // Публичный перебор /users закрыт; поиск друзей идёт только по точному friend_code.
+      allow list: if isAdmin();
+      allow get: if signedIn() && (
+        request.auth.uid == uid
+        || isAdmin()
+        || exists(/databases/$(database)/documents/users/$(request.auth.uid)/friends/$(uid))
+      );
 
       allow create: if signedIn()
         && request.auth.uid == uid
@@ -92,6 +107,90 @@ service cloud.firestore {
     // Админ может читать и удалять промокоды напрямую из Android без Telegram initData.
     match /promo_codes/{code} {
       allow get, list, delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // ПУБЛИЧНЫЕ КОДЫ ДРУЗЕЙ (/friend_codes/{code})
+    // =========================================================================
+    // Только точный lookup по 8-значному коду; перечисление (list) полностью запрещено.
+    match /friend_codes/{code} {
+      allow get: if signedIn() && code.matches('^[0-9]{8}$');
+      allow list: if false;
+
+      allow create: if signedIn()
+        && code.matches('^[0-9]{8}$')
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.friend_code == code
+        && request.resource.data.keys().hasOnly([
+          'uid', 'friend_code', 'nickname', 'avatar', 'avatar_url',
+          'is_premium', 'avatar_frame', 'updated_at'
+        ]);
+
+      allow update: if signedIn()
+        && resource.data.uid == request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.friend_code == code
+        && request.resource.data.keys().hasOnly([
+          'uid', 'friend_code', 'nickname', 'avatar', 'avatar_url',
+          'is_premium', 'avatar_frame', 'updated_at'
+        ]);
+
+      allow delete: if signedIn()
+        && (resource.data.uid == request.auth.uid || isAdmin());
+    }
+
+    // =========================================================================
+    // ЛИЧНЫЕ ЧАТЫ ДРУЗЕЙ (/chats/{chatId})
+    // =========================================================================
+    match /chats/{chatId} {
+      allow get: if isAcceptedChatMember(chatId);
+      allow list: if false;
+      allow create, update: if isAcceptedChatMember(chatId)
+        && request.resource.data.keys().hasOnly([
+          'participants', 'last_message', 'last_sender_uid',
+          'last_message_at', 'updated_at'
+        ]);
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get, list: if isAcceptedChatMember(chatId);
+        allow create: if isAcceptedChatMember(chatId)
+          && request.resource.data.sender_uid == request.auth.uid
+          && request.resource.data.text is string
+          && request.resource.data.text.size() >= 1
+          && request.resource.data.text.size() <= 1000
+          && request.resource.data.keys().hasOnly([
+            'sender_uid', 'sender_name', 'text', 'created_at'
+          ]);
+        allow update: if false;
+        allow delete: if isAcceptedChatMember(chatId)
+          && resource.data.sender_uid == request.auth.uid;
+      }
+    }
+
+    // =========================================================================
+    // КОММЕНТАРИИ К СЕЗОНУ/РЕЛИЗУ (/release_comments/{releaseKey}/comments/{commentId})
+    // =========================================================================
+    match /release_comments/{releaseKey} {
+      allow read, write: if false;
+
+      match /comments/{commentId} {
+        allow get, list: if releaseKey.matches('^(shiki|al)_[0-9]+$');
+        allow create: if signedIn()
+          && releaseKey.matches('^(shiki|al)_[0-9]+$')
+          && request.resource.data.release_key == releaseKey
+          && request.resource.data.author_uid == request.auth.uid
+          && request.resource.data.text is string
+          && request.resource.data.text.size() >= 1
+          && request.resource.data.text.size() <= 1000
+          && request.resource.data.keys().hasOnly([
+            'release_key', 'author_uid', 'author_name', 'author_avatar',
+            'author_premium', 'text', 'created_at'
+          ]);
+        allow update: if false;
+        allow delete: if signedIn()
+          && (resource.data.author_uid == request.auth.uid || isAdmin());
+      }
     }
 
     // =========================================================================

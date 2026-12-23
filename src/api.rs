@@ -1119,11 +1119,20 @@ pub fn fetch_shikimori_details(id: u64) -> Result<FetchedMetadata, String> {
                 .map(str::to_string)
         });
     let english_title = detail
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .english
+        .iter()
+        .flatten()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            detail
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
 
     Ok(FetchedMetadata {
         shikimori_id: Some(id),
@@ -3361,6 +3370,50 @@ pub fn local_today_weekday() -> usize {
         .unwrap_or(0);
     let (wd, _, _) = format_local_calendar_slot(now_utc, local_utc_offset_secs());
     wd
+}
+
+pub fn fetch_shikimori_english_titles_batch(ids: &[u64]) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    for chunk in ids.chunks(40) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let ids_str = chunk
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let path = format!("/api/animes?ids={ids_str}&limit=50");
+        if let Ok((body, _)) = get_shikimori_json(&path) {
+            if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&body) {
+                for item in items {
+                    let Some(id) = item.get("id").and_then(|v| v.as_u64()).filter(|&i| i > 0) else {
+                        continue;
+                    };
+                    let en = item
+                        .get("english")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .map(str::trim)
+                                .find(|s| !s.is_empty())
+                        })
+                        .or_else(|| {
+                            item.get("name")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        });
+                    if let Some(title) = en {
+                        out.push((id, title.to_string()));
+                    }
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    out
 }
 
 pub fn fetch_shikimori_calendar() -> Result<Vec<CalendarAnimeItem>, String> {

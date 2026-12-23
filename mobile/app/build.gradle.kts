@@ -20,8 +20,8 @@ android {
         applicationId = "com.lainy.animetracker"
         minSdk = 24
         targetSdk = 36
-        versionCode = 26
-        versionName = "2.1.1"
+        versionCode = 28
+        versionName = "2.2.0"
     }
 
     buildFeatures {
@@ -40,13 +40,17 @@ android {
                 keyAlias = alias
                 keyPassword = kPass
             }
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+            enableV4Signing = false
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
-            isShrinkResources = true
+            isShrinkResources = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -68,6 +72,11 @@ android {
     lint {
         checkReleaseBuilds = false
         abortOnError = false
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
     }
 }
 

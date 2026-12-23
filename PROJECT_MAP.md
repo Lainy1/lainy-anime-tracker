@@ -8,6 +8,8 @@
 - `src/firebase.rs` — клиент Firebase Auth / Firestore REST API, синхронизация `watched_json` и throttling обновления `last_seen` (не чаще раза в 5 минут).
 - `src/firebase_config.rs` — конфигурация подключения к проекту Firebase.
 - `src/api.rs` — запросы метаданных, описаний и каталога из AniLiberty / Shikimori API.
+- `src/i18n.rs` — локализация ПК-клиента (RU/EN), словарь переводов и переключение языка интерфейса.
+- `src/winter.rs` — зимние эффекты ПК-клиента: интерактивная лопающаяся гирлянда и неблокирующий оверлей падающего снега.
 
 ## Android-приложение (`mobile/`)
 - `mobile/app/build.gradle.kts` — зависимости Android-модуля, версии SDK и параметры сборки `.apk`.
@@ -23,6 +25,8 @@
 - `mobile/app/src/main/java/com/aniliberty/tracker/FriendsScreen.kt` — экран друзей и просмотра их активности.
 - `mobile/app/src/main/java/com/aniliberty/tracker/ProfileScreen.kt` — экран профиля пользователя и синхронизации.
 - `mobile/app/src/main/java/com/aniliberty/tracker/ImageLoader.kt` — асинхронная загрузка и кэширование постеров.
+- `mobile/app/src/main/java/com/aniliberty/tracker/I18n.kt` — локализация Android-приложения (RU/EN), хранение настроек языка и снега (`aniliberty_ui_prefs`) и обход дерева View.
+- `mobile/app/src/main/java/com/aniliberty/tracker/WinterEffectsView.kt` — зимние эффекты Android: интерактивная гирлянда `GarlandView` и неблокирующий падающий снег `SnowOverlayView`.
 
 ## Веб-сайт и документация (менять только при релизе)
 - `README.md` — публичное описание проекта и ссылки на скачивание актуальных версий на GitHub.

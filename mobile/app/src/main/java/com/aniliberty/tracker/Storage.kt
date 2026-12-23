@@ -253,7 +253,7 @@ object Storage {
             } else {
                 0
             }
-            val safeTs = if (updatedAt > 0L) updatedAt else nowUnix()
+            val safeTs = if (updatedAt > 0L) normalizeTimestampSecs(updatedAt) else nowUnix()
             val editor = context.getSharedPreferences(PLAYBACK_TIMECODE_PREFS, Context.MODE_PRIVATE)
                 .edit()
                 .putString(key, "$episode|$safeSec|$safeDur|$safeTs")
@@ -305,8 +305,8 @@ object Storage {
             val tc = loadLocalPlaybackTimecode(context, k) ?: continue
             val cur = best
             if (cur == null ||
-                tc.updatedAt > cur.updatedAt ||
-                (tc.updatedAt == cur.updatedAt && tc.sec > cur.sec)
+                normalizeTimestampSecs(tc.updatedAt) > normalizeTimestampSecs(cur.updatedAt) ||
+                (normalizeTimestampSecs(tc.updatedAt) == normalizeTimestampSecs(cur.updatedAt) && tc.sec > cur.sec)
             ) {
                 best = tc
             }
@@ -506,7 +506,7 @@ object Storage {
         } else {
             ""
         }
-        val safeTs = if (updatedAt > 0L) updatedAt else nowUnix()
+        val safeTs = if (updatedAt > 0L) normalizeTimestampSecs(updatedAt) else nowUnix()
         try {
             val payload = JSONObject().apply {
                 put("source", normSrc)
@@ -552,7 +552,8 @@ object Storage {
                 } else {
                     val cur = curMatch.entry
                     when {
-                        cand.updatedAt != cur.updatedAt -> cand.updatedAt > cur.updatedAt
+                        normalizeTimestampSecs(cand.updatedAt) != normalizeTimestampSecs(cur.updatedAt) ->
+                            normalizeTimestampSecs(cand.updatedAt) > normalizeTimestampSecs(cur.updatedAt)
                         cand.source == cur.source ->
                             (cand.translationId.isNotEmpty() && cur.translationId.isEmpty()) ||
                                 (cand.preferredDub.isNotEmpty() && cur.preferredDub.isEmpty())
@@ -658,6 +659,9 @@ object Storage {
                                 LocalPlayerSource(normSrc, mergedDub, mergedTr, entryTs)
                             } else null
                         }
+                        entryTs == prev.updatedAt && prev.source != normSrc && explicitSrc != null -> {
+                            LocalPlayerSource(normSrc, cleanDub, cleanTrId, entryTs)
+                        }
                         else -> null
                     }
                     if (next != null) {
@@ -679,6 +683,37 @@ object Storage {
         }
     }
 
+    fun applyLocalPlayerSources(context: Context, entries: MutableList<WatchedEntry>) {
+        if (entries.isEmpty()) return
+        for (i in entries.indices) {
+            val e = entries[i]
+            val rawKeys = ArrayList(playerSourceKeys(e.id, e.source, e.shikimoriId, e.title))
+            val normEng = e.englishTitle?.let { normalizeTitleKey(it) }.orEmpty()
+            if (normEng.isNotEmpty()) rawKeys.add("t:$normEng")
+            val found = loadBestLocalPlayerSource(context, rawKeys) ?: continue
+            val local = found.copy(updatedAt = normalizeTimestampSecs(found.updatedAt))
+            val entryTs = e.effectiveUpdatedAt()
+            val entryHasRealDub = e.preferredDub.trim().isNotEmpty() && !isGenericKodikDubLabel(e.preferredDub)
+            val localHasRealDub = local.preferredDub.isNotEmpty() && !isGenericKodikDubLabel(local.preferredDub)
+            val shouldApply = local.updatedAt > entryTs ||
+                (local.updatedAt == entryTs && local.source == PLAYER_SOURCE_KODIK &&
+                    ((!entryHasRealDub && localHasRealDub) ||
+                        (e.translationId.trim().isEmpty() && local.translationId.isNotEmpty())))
+            if (shouldApply) {
+                entries[i] = e.copy(
+                    playerSource = local.source,
+                    preferredDub = if (localHasRealDub || local.source == PLAYER_SOURCE_ANILIBRIA) local.preferredDub else e.preferredDub,
+                    translationId = if (local.source == PLAYER_SOURCE_KODIK) {
+                        local.translationId.ifEmpty { e.translationId }
+                    } else {
+                        ""
+                    },
+                    updatedAt = maxOf(entryTs, local.updatedAt)
+                )
+            }
+        }
+    }
+
     fun loadWatched(context: Context): MutableList<WatchedEntry> {
         return try {
             val file = cacheFile(context)
@@ -686,6 +721,7 @@ object Storage {
             val raw = file.readText(Charsets.UTF_8)
             val list = sanitizeAndDedupWatched(WatchedEntry.listFromJsonString(raw))
             applyLocalPlaybackTimecodes(context, list)
+            applyLocalPlayerSources(context, list)
             list
         } catch (_: Throwable) {
             clearWatchedCache(context)
@@ -1328,10 +1364,64 @@ object Storage {
         return sdf.format(Date())
     }
 
+    data class ShikimoriExportResult(
+        val json: String,
+        val exported: Int,
+        val skipped: Int
+    )
+
     fun buildExportJson(entries: List<WatchedEntry>): String {
         val arr = JSONArray()
         for (e in entries) arr.put(e.toJson())
         return arr.toString(2)
+    }
+
+    fun buildExportShikimoriJson(entries: List<WatchedEntry>): ShikimoriExportResult {
+        val arr = JSONArray()
+        var skipped = 0
+        for (e in entries) {
+            val targetId = e.shikimoriId?.takeIf { it > 0L }
+                ?: if (e.source == AnimeSource.Shikimori && e.id > 0L) e.id else null
+            if (targetId == null) {
+                skipped++
+                continue
+            }
+            val normStatus = normalizeStatus(e.status)
+            val shikiStatus = when (normStatus) {
+                STATUS_WATCHING -> "watching"
+                STATUS_PLANNED -> "planned"
+                STATUS_DROPPED -> "dropped"
+                else -> "completed"
+            }
+            val watchedCount = e.watchedEpisodes.size
+            val episodes = if (shikiStatus == "completed") {
+                maxOf(e.effectiveTotalEpisodes(), watchedCount, e.currentEpisode)
+            } else {
+                maxOf(watchedCount, e.currentEpisode)
+            }
+            val score = if (e.rating in 1..10) e.rating else 0
+            val noteTrimmed = e.note.trim()
+            val obj = JSONObject().apply {
+                put("target_title", e.title)
+                put("target_id", targetId)
+                put("target_type", "Anime")
+                put("score", score)
+                put("status", shikiStatus)
+                put("rewatches", 0)
+                put("episodes", episodes.coerceAtLeast(0))
+                if (noteTrimmed.isNotEmpty()) {
+                    put("text", noteTrimmed)
+                } else {
+                    put("text", JSONObject.NULL)
+                }
+            }
+            arr.put(obj)
+        }
+        return ShikimoriExportResult(
+            json = arr.toString(2),
+            exported = arr.length(),
+            skipped = skipped
+        )
     }
 
     fun importWatchedJson(content: String, existing: MutableList<WatchedEntry>): Pair<Int, Int> {

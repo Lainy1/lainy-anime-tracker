@@ -17,6 +17,49 @@ const SYNC_META_JSON: &str = "sync_meta.json";
 const DEVICE_CONFIG_JSON: &str = "device_config.json";
 const APP_CONFIG_JSON: &str = "config.json";
 const SHIKIMORI_OAUTH_JSON: &str = "shikimori_oauth.json";
+const APP_PREFS_JSON: &str = "app_prefs.json";
+
+fn default_true_pref() -> bool {
+    true
+}
+
+fn default_lang_ru() -> String {
+    "ru".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppPrefs {
+    #[serde(default = "default_true_pref")]
+    pub snow_enabled: bool,
+    #[serde(default = "default_lang_ru")]
+    pub lang: String,
+}
+
+impl Default for AppPrefs {
+    fn default() -> Self {
+        Self {
+            snow_enabled: true,
+            lang: "ru".to_string(),
+        }
+    }
+}
+
+fn app_prefs_path() -> PathBuf {
+    data_dir().join(APP_PREFS_JSON)
+}
+
+pub fn load_app_prefs() -> AppPrefs {
+    fs::read_to_string(app_prefs_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<AppPrefs>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_app_prefs(prefs: &AppPrefs) {
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let _ = fs::write(app_prefs_path(), json.as_bytes());
+    }
+}
 const LEGACY_TXT: &str = "watched_anime.txt";
 const LEGACY_META_JSON: &str = "watched_anime_meta.json";
 pub const TRUSTED_DEVICE_TTL_SECS: u64 = 30 * 86_400;
@@ -1092,11 +1135,92 @@ fn parse_numbered_line(line: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+pub fn apply_local_player_sources(entries: &mut [WatchedEntry]) {
+    if entries.is_empty() {
+        return;
+    }
+    let map = load_local_player_sources_map();
+    if map.is_empty() {
+        return;
+    }
+    for e in entries.iter_mut() {
+        let mut raw_keys = player_source_keys(e.id, e.source, e.shikimori_id, &e.title);
+        if let Some(eng) = e.english_title.as_deref() {
+            let norm_eng = normalize_title_key(eng);
+            if !norm_eng.is_empty() {
+                raw_keys.push(format!("t:{norm_eng}"));
+            }
+        }
+        let ordered_keys = prioritize_player_source_keys(&raw_keys);
+        let mut best: Option<LocalPlayerSource> = None;
+        for k in ordered_keys {
+            let Some(raw) = map.get(&k) else {
+                continue;
+            };
+            let Some(norm_src) = normalize_player_source(&raw.source) else {
+                continue;
+            };
+            let cand = LocalPlayerSource {
+                source: norm_src.to_string(),
+                preferred_dub: raw.preferred_dub.trim().to_string(),
+                translation_id: raw.translation_id.trim().to_string(),
+                updated_at: normalize_timestamp_secs(raw.updated_at),
+            };
+            let replace = match &best {
+                None => true,
+                Some(cur) => {
+                    if cand.updated_at != cur.updated_at {
+                        cand.updated_at > cur.updated_at
+                    } else if cand.source == cur.source {
+                        (!cand.translation_id.is_empty() && cur.translation_id.is_empty())
+                            || (!cand.preferred_dub.is_empty() && cur.preferred_dub.is_empty())
+                    } else {
+                        false
+                    }
+                }
+            };
+            if replace {
+                best = Some(cand);
+            }
+        }
+        let Some(local) = best else {
+            continue;
+        };
+        let entry_ts = e.effective_updated_at();
+        let entry_has_real_dub =
+            !e.preferred_dub.trim().is_empty() && !is_generic_kodik_dub_label(&e.preferred_dub);
+        let local_has_real_dub = !local.preferred_dub.is_empty()
+            && !is_generic_kodik_dub_label(&local.preferred_dub);
+        let should_apply = local.updated_at > entry_ts
+            || (local.updated_at == entry_ts
+                && local.source == PLAYER_SOURCE_KODIK
+                && ((!entry_has_real_dub && local_has_real_dub)
+                    || (e.translation_id.trim().is_empty() && !local.translation_id.is_empty())));
+        if should_apply {
+            e.player_source = local.source;
+            if local_has_real_dub || e.player_source == PLAYER_SOURCE_ANILIBRIA {
+                e.preferred_dub = local.preferred_dub;
+            }
+            if e.player_source == PLAYER_SOURCE_KODIK {
+                if !local.translation_id.is_empty() {
+                    e.translation_id = local.translation_id;
+                }
+            } else {
+                e.translation_id.clear();
+            }
+            if local.updated_at > entry_ts {
+                e.updated_at = local.updated_at;
+            }
+        }
+    }
+}
+
 pub fn load_watched() -> Vec<WatchedEntry> {
     if let Ok(raw) = fs::read_to_string(cache_path()) {
         if let Ok(entries) = serde_json::from_str::<Vec<WatchedEntry>>(&raw) {
             let mut list = sanitize_and_dedup_watched(entries);
             apply_local_playback_timecodes(&mut list);
+            apply_local_player_sources(&mut list);
             return list;
         }
     }
@@ -2020,6 +2144,77 @@ pub fn export_watched_json(path: &Path, entries: &[WatchedEntry]) -> Result<(), 
     let json = serde_json::to_string_pretty(entries)
         .map_err(|e| format!("Ошибка сериализации JSON: {e}"))?;
     fs::write(path, json.as_bytes()).map_err(|e| format!("Не удалось сохранить бэкап: {e}"))
+}
+
+#[derive(Serialize)]
+struct ShikimoriExportItem {
+    target_title: String,
+    target_id: u64,
+    target_type: &'static str,
+    score: u8,
+    status: &'static str,
+    rewatches: u32,
+    episodes: u32,
+    text: Option<String>,
+}
+
+pub fn export_watched_shikimori_json(
+    path: &Path,
+    entries: &[WatchedEntry],
+) -> Result<(usize, usize), String> {
+    let mut items = Vec::with_capacity(entries.len());
+    let mut skipped = 0usize;
+    for e in entries {
+        let target_id = e.shikimori_id.filter(|&id| id > 0).or_else(|| {
+            if e.source == crate::models::AnimeSource::Shikimori && e.id > 0 {
+                Some(e.id)
+            } else {
+                None
+            }
+        });
+        let Some(target_id) = target_id else {
+            skipped += 1;
+            continue;
+        };
+        let norm_status = normalize_status(&e.status);
+        let shiki_status = match norm_status.as_str() {
+            STATUS_WATCHING => "watching",
+            STATUS_PLANNED => "planned",
+            STATUS_DROPPED => "dropped",
+            _ => "completed",
+        };
+        let watched_count = e.watched_episodes.len() as u32;
+        let episodes = if shiki_status == "completed" {
+            e.effective_total_episodes()
+                .max(watched_count)
+                .max(e.current_episode)
+        } else {
+            watched_count.max(e.current_episode)
+        };
+        let score = e.rating.filter(|&r| (1..=10).contains(&r)).unwrap_or(0);
+        let note_trimmed = e.note.trim();
+        let text = if note_trimmed.is_empty() {
+            None
+        } else {
+            Some(note_trimmed.to_string())
+        };
+        items.push(ShikimoriExportItem {
+            target_title: e.title.clone(),
+            target_id,
+            target_type: "Anime",
+            score,
+            status: shiki_status,
+            rewatches: 0,
+            episodes,
+            text,
+        });
+    }
+    let exported = items.len();
+    let json = serde_json::to_string_pretty(&items)
+        .map_err(|e| format!("Ошибка сериализации Shikimori JSON: {e}"))?;
+    fs::write(path, json.as_bytes())
+        .map_err(|e| format!("Не удалось сохранить файл для Shikimori: {e}"))?;
+    Ok((exported, skipped))
 }
 
 #[derive(Deserialize)]

@@ -7,9 +7,9 @@
   <title>Политика конфиденциальности — Lainy Anime Tracker</title>
   <meta name="description" content="Политика конфиденциальности и обработки данных пользователей приложения Lainy Anime Tracker для Windows и Android." />
   <link rel="canonical" href="https://lainytracker.ru/privacy.html" />
-  <link rel="icon" type="image/png" href="assets/icon.png?v=2.1.0" />
-  <link rel="apple-touch-icon" href="assets/icon.png?v=2.1.0" />
-  <link rel="stylesheet" href="style.css?v=2.1.0" />
+  <link rel="icon" type="image/png" href="assets/icon.png?v=2.2.0" />
+  <link rel="apple-touch-icon" href="assets/icon.png?v=2.2.0" />
+  <link rel="stylesheet" href="style.css?v=2.2.0" />
   <style>
     .policy-hero {
       padding: 48px 0 24px;
@@ -106,16 +106,21 @@
         <span class="brand-name">Lainy Anime Tracker</span>
         <span class="sparkle" aria-hidden="true">✦</span>
       </a>
-      <nav class="nav-links" aria-label="Основная навигация">
-        <a href="index.html">Главная</a>
-        <a href="miniapp/">Premium</a>
+      <nav class="nav-links" aria-label="Основная навигация" data-i18n-aria="aria_nav_main">
+        <a href="index.html" data-i18n="nav_home">Главная</a>
+        <a href="miniapp/" data-i18n="nav_premium">Premium</a>
         <a href="https://github.com/Lainy1/lainy-anime-tracker" target="_blank" rel="noopener">GitHub</a>
       </nav>
+      <div class="lang-switcher" role="group" aria-label="Language">
+        <button type="button" class="lang-btn" data-lang="ru">RU</button>
+        <button type="button" class="lang-btn" data-lang="en">EN</button>
+      </div>
       <button
         type="button"
         class="menu-toggle"
         id="menu-toggle"
         aria-label="Открыть меню"
+        data-i18n-aria="aria_menu_open"
         aria-expanded="false"
         aria-controls="mobile-menu"
       >
@@ -124,116 +129,130 @@
         <span class="menu-toggle-bar" aria-hidden="true"></span>
       </button>
     </div>
-    <nav id="mobile-menu" class="mobile-menu" aria-label="Мобильная навигация" hidden>
+    <nav id="mobile-menu" class="mobile-menu" aria-label="Мобильная навигация" data-i18n-aria="aria_nav_mobile" hidden>
       <div class="container mobile-menu-inner">
-        <a href="index.html">Главная</a>
-        <a href="miniapp/">Premium</a>
+        <a href="index.html" data-i18n="nav_home">Главная</a>
+        <a href="miniapp/" data-i18n="nav_premium">Premium</a>
         <a id="mobile-nav-repo" href="https://github.com/Lainy1/lainy-anime-tracker" target="_blank" rel="noopener">GitHub</a>
+        <div class="lang-switcher" role="group" aria-label="Language">
+          <button type="button" class="lang-btn" data-lang="ru">RU</button>
+          <button type="button" class="lang-btn" data-lang="en">EN</button>
+        </div>
       </div>
     </nav>
   </header>
 
   <main class="container" style="padding-bottom: 56px;">
     <section class="policy-hero">
-      <a href="index.html" class="back-link">← Вернуться на главную</a>
-      <h1>Политика конфиденциальности</h1>
-      <p class="policy-meta">
+      <a href="index.html" class="back-link" data-i18n="priv_back">← Вернуться на главную</a>
+      <h1 data-i18n="priv_title">Политика конфиденциальности</h1>
+      <p class="policy-meta" data-i18n-html="priv_meta">
         Приложение: <strong>Lainy Anime Tracker</strong> (Android и Windows) • Дата последнего обновления: 2026 г.
       </p>
     </section>
 
     <article class="policy-card">
-      <h2><span class="sparkle">✦</span> 1. Общие положения</h2>
-      <p>
+      <h2><span class="sparkle">✦</span> <span data-i18n="priv_s1_title">1. Общие положения</span></h2>
+      <p data-i18n-html="priv_s1_p1">
         Настоящая Политика конфиденциальности описывает, какие данные собирает, хранит и обрабатывает приложение
         <strong>Lainy Anime Tracker</strong>, а также как пользователь может управлять своими данными или полностью удалить аккаунт.
       </p>
-      <p>
+      <p data-i18n-html="priv_s1_p2">
         Используя приложение <strong>Lainy Anime Tracker</strong>, вы соглашаетесь с условиями настоящей Политики конфиденциальности.
       </p>
     </article>
 
     <article class="policy-card">
-      <h2><span class="sparkle">✦</span> 2. Какие данные обрабатываются</h2>
-      <p>Для обеспечения работы синхронизации, профиля, списка друзей и персонализации приложение обрабатывает следующие категории данных:</p>
+      <h2><span class="sparkle">✦</span> <span data-i18n="priv_s2_title">2. Какие данные обрабатываются</span></h2>
+      <p data-i18n="priv_s2_p1">Для обеспечения работы синхронизации, профиля, списка друзей и персонализации приложение обрабатывает следующие категории данных:</p>
       <ul>
-        <li>
+        <li data-i18n-html="priv_s2_l1">
           <strong>Учётные данные (Firebase Authentication):</strong> адрес электронной почты (Email) и уникальный идентификатор пользователя (<code>UID</code>), используемые для входа в аккаунт, восстановления пароля и привязки облачных данных.
         </li>
-        <li>
+        <li data-i18n-html="priv_s2_l2">
           <strong>Данные профиля и списков просмотра (Cloud Firestore):</strong> ваши списки аниме (статусы, просмотренные серии, оценки, таймкоды просмотра), никнейм, аватар, счётчик ударного режима (стрика), настройки приватности (режим невидимки), список друзей и статус подписки <strong>Premium</strong>.
         </li>
-        <li>
+        <li data-i18n-html="priv_s2_l3">
           <strong>Идентификатор устройства для защиты 2FA:</strong> технический идентификатор устройства и сведения об активной сессии для подтверждения доверенных устройств при двухфакторной аутентификации (2FA) и защиты от несанкционированного доступа.
         </li>
-        <li>
+        <li data-i18n-html="priv_s2_l4">
           <strong>Опциональная привязка Telegram:</strong> ваш Telegram ID и флаг уведомлений — сохраняются исключительно по вашему желанию для отправки оповещений о выходе новых серий и управления подпиской через Telegram Mini App.
         </li>
-        <li>
+        <li data-i18n-html="priv_s2_l5">
           <strong>Опциональная привязка Shikimori:</strong> OAuth2-токены и пользовательские настройки синхронизации — хранятся локально на вашем устройстве и используются только для двусторонней синхронизации прогресса с вашим аккаунтом Shikimori.
         </li>
       </ul>
     </article>
 
     <article class="policy-card">
-      <h2><span class="sparkle">✦</span> 3. Реклама и сторонние SDK (Рекламная сеть Яндекса)</h2>
-      <p>
+      <h2><span class="sparkle">✦</span> <span data-i18n="priv_s3_title">3. Реклама и сторонние SDK (Рекламная сеть Яндекса)</span></h2>
+      <p data-i18n-html="priv_s3_p1">
         Для пользователей без активной подписки <strong>Premium</strong> в Android-версии приложения используется рекламный SDK
         <strong>Яндекс (Yandex Mobile Ads / Рекламная сеть Яндекса)</strong>.
       </p>
       <ul>
-        <li>
+        <li data-i18n="priv_s3_l1">
           Yandex Mobile Ads может автоматически обрабатывать технические и обезличенные данные устройства (например, рекламный идентификатор устройства, модель устройства, версию ОС, язык интерфейса, IP-адрес и события показа/клика по рекламе) для показа релевантных объявлений и борьбы с фродом.
         </li>
-        <li>
+        <li data-i18n-html="priv_s3_l2">
           Обработка данных рекламным SDK регулируется политикой конфиденциальности ООО «ЯНДЕКС»:
           <a href="https://yandex.ru/legal/confidential/" target="_blank" rel="noopener">yandex.ru/legal/confidential</a>.
         </li>
-        <li>
+        <li data-i18n-html="priv_s3_l3">
           При наличии активной подписки <strong>Premium</strong> показ рекламы в приложении полностью отключается.
         </li>
       </ul>
     </article>
 
     <article class="policy-card">
-      <h2><span class="sparkle">✦</span> 4. Хранение и защита данных</h2>
-      <p>
+      <h2><span class="sparkle">✦</span> <span data-i18n="priv_s4_title">4. Хранение и защита данных</span></h2>
+      <p data-i18n-html="priv_s4_p1">
         Облачные данные передаются по защищённому протоколу <code>HTTPS/TLS</code> и хранятся в инфраструктуре
         <strong>Google Firebase (Authentication и Cloud Firestore)</strong> с разграничением прав доступа на уровне правил безопасности Firestore.
       </p>
-      <p>
+      <p data-i18n-html="priv_s4_p2">
         Мы не продаём и не передаём ваши персональные данные третьим лицам, за исключением технических сервисов, необходимых для работы приложения (Firebase, Resend для отправки писем восстановления пароля от <code>noreply@lainytracker.ru</code>, Yandex Mobile Ads для бесплатной версии и выбранных вами интеграций Telegram / Shikimori).
       </p>
     </article>
 
     <article class="policy-card policy-highlight" id="delete-account">
-      <h2><span class="sparkle">✦</span> 5. Удаление аккаунта и всех пользовательских данных</h2>
-      <p>
+      <h2><span class="sparkle">✦</span> <span data-i18n="priv_s5_title">5. Удаление аккаунта и всех пользовательских данных</span></h2>
+      <p data-i18n="priv_s5_p1">
         Вы имеете право в любой момент безвозвратно удалить свой аккаунт и все связанные с ним данные. Удаление доступно двумя способами:
       </p>
       <ul>
-        <li>
+        <li data-i18n-html="priv_s5_l1">
           <strong>Непосредственно в приложении (Android и Windows):</strong> откройте раздел <strong>«Профиль»</strong>, прокрутите страницу вниз до блока управления аккаунтом под кнопкой <em>«Выйти из аккаунта»</em>, нажмите кнопку <strong>«Удалить аккаунт»</strong> и подтвердите действие. После подтверждения будут безвозвратно удалены ваша подколлекция друзей (<code>friends</code>), документ профиля и списков просмотра (<code>users/{uid}</code>) в Cloud Firestore, учётная запись в Firebase Authentication, а также локальные данные сессии и кэш на устройстве.
         </li>
-        <li>
+        <li data-i18n-html="priv_s5_l2">
           <strong>По обращению к разработчику:</strong> если у вас нет доступа к приложению, вы можете запросить полное удаление аккаунта, написав разработчику через раздел
           <a href="https://github.com/Lainy1/lainy-anime-tracker/issues" target="_blank" rel="noopener">GitHub Issues</a>
           или на электронную почту: <a href="mailto:aleksandrlapoha53@gmail.com">aleksandrlapoha53@gmail.com</a> (укажите Email, на который зарегистрирован аккаунт). Запрос обрабатывается в срок до 7 рабочих дней.
         </li>
       </ul>
-      <p>
+      <p data-i18n-html="priv_s5_p2">
         <em>Примечание по безопасности:</em> если вы давно не входили в аккаунт, Firebase может запросить повторную авторизацию — в этом случае выйдите из аккаунта, войдите заново и повторите удаление.
       </p>
     </article>
 
     <article class="policy-card">
-      <h2><span class="sparkle">✦</span> 6. Контакты разработчика</h2>
-      <p>
+      <h2><span class="sparkle">✦</span> <span data-i18n="priv_s6_title">6. Пользовательское соглашение и условия использования</span></h2>
+      <p data-i18n-html="priv_s6_p1">
+        Приложение <strong>Lainy Anime Tracker</strong> предоставляется «как есть» (as is) для личного некоммерческого учёта и просмотра аниме. Пользователь обязуется не нарушать работу серверов, не использовать автоматизированные средства обхода защиты (2FA, промокоды, подписка) и соблюдать правила сторонних сервисов (Shikimori, AniLiberty, Kodik, Telegram).
+      </p>
+      <p data-i18n-html="priv_s6_p2">
+        Оформление подписки <strong>Premium</strong> отключает показ рекламы в приложении и открывает функции персонализации. Администрация вправе обновлять настоящие условия и Политику конфиденциальности; актуальная версия всегда доступна по адресу <a href="https://lainytracker.ru/privacy.html">https://lainytracker.ru/privacy.html</a>.
+      </p>
+    </article>
+
+    <article class="policy-card">
+      <h2><span class="sparkle">✦</span> <span data-i18n="priv_s7_title">7. Контакты разработчика</span></h2>
+      <p data-i18n="priv_s7_p1">
         По всем вопросам, связанным с обработкой персональных данных, работой приложения или удалением аккаунта, вы можете связаться с разработчиком:
       </p>
       <ul>
-        <li>Электронная почта: <a href="mailto:aleksandrlapoha53@gmail.com">aleksandrlapoha53@gmail.com</a></li>
-        <li>Официальный сайт: <a href="https://lainytracker.ru/">https://lainytracker.ru/</a></li>
+        <li data-i18n-html="priv_s7_l1">Электронная почта: <a href="mailto:aleksandrlapoha53@gmail.com">aleksandrlapoha53@gmail.com</a></li>
+        <li data-i18n-html="priv_s7_l2">Официальный сайт: <a href="https://lainytracker.ru/">https://lainytracker.ru/</a></li>
         <li>GitHub: <a href="https://github.com/Lainy1/lainy-anime-tracker" target="_blank" rel="noopener">github.com/Lainy1/lainy-anime-tracker</a></li>
       </ul>
     </article>
@@ -243,13 +262,13 @@
     <div class="container footer-inner">
       <span>Developed by <strong>Lainy</strong> ✦</span>
       <div class="footer-links">
-        <a href="index.html">Главная</a>
-        <a href="privacy.html">Политика конфиденциальности</a>
+        <a href="index.html" data-i18n="nav_home">Главная</a>
+        <a href="privacy.html" data-i18n="footer_privacy">Политика конфиденциальности</a>
         <a href="miniapp/">Telegram Mini App</a>
         <a href="https://github.com/Lainy1/lainy-anime-tracker" target="_blank" rel="noopener">GitHub</a>
       </div>
     </div>
   </footer>
-  <script src="script.js?v=2.1.0"></script>
+  <script src="script.js?v=2.2.0"></script>
 </body>
 </html>

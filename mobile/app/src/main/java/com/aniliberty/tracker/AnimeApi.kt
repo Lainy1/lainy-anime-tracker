@@ -2251,6 +2251,49 @@ object AnimeApi {
         return null
     }
 
+    fun fetchShikimoriEnglishTitlesBatch(ids: List<Long>): Map<Long, String> {
+        val out = LinkedHashMap<Long, String>()
+        val clean = ids.filter { it > 0L }.distinct()
+        for (chunk in clean.chunked(40)) {
+            if (chunk.isEmpty()) continue
+            val idsParam = chunk.joinToString(",")
+            val (body, _) = (getShikimoriJson("/api/animes?ids=$idsParam&limit=50") as? ApiResult.Ok)?.value
+                ?: continue
+            try {
+                val arr = JSONArray(body)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optLong("id", 0L)
+                    if (id <= 0L) continue
+                    val enArr = obj.optJSONArray("english")
+                    var picked: String? = null
+                    if (enArr != null) {
+                        for (j in 0 until enArr.length()) {
+                            val s = enArr.optString(j, "").trim()
+                            if (s.isNotEmpty() && s != "null") {
+                                picked = s
+                                break
+                            }
+                        }
+                    }
+                    if (picked.isNullOrBlank()) {
+                        picked = obj.optStringOrNull("name")?.trim()?.takeIf { it.isNotEmpty() }
+                    }
+                    if (!picked.isNullOrBlank()) {
+                        out[id] = picked
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                Thread.sleep(250L)
+            } catch (_: InterruptedException) {
+                break
+            }
+        }
+        return out
+    }
+
     fun fetchShikimoriCalendar(): ApiResult<List<CalendarAnimeItem>> {
         val (body, activeBase) = when (val r = getShikimoriJson("/api/calendar")) {
             is ApiResult.Ok -> r.value

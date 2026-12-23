@@ -285,7 +285,7 @@ object ImageLoader {
                 textSize = 22f
                 textAlign = Paint.Align.CENTER
             }
-            canvas.drawText("Нет обложки", w * 0.5f, h - 36f, subPaint)
+            canvas.drawText(I18n.tr("Нет обложки", "No cover"), w * 0.5f, h - 36f, subPaint)
         }
         return bmp
     }
@@ -354,7 +354,8 @@ object ImageLoader {
         executor: java.util.concurrent.Executor = pool
     ) {
         val cleanUrl = url?.trim()?.takeIf { it.isNotEmpty() && !isMissingOr404Url(it) }
-        val tagKey = cleanUrl ?: if (!title.isNullOrBlank()) "fallback:${title.trim()}" else ""
+        val baseKey = cleanUrl ?: if (!title.isNullOrBlank()) "fallback:${title.trim()}" else ""
+        val tagKey = if (baseKey.isNotEmpty()) "$baseKey|sh=${shikimoriId ?: 0L}|t=$isThumb" else ""
         imageView.tag = tagKey
         if (tagKey.isEmpty()) {
             imageView.setImageBitmap(createPlaceholderBitmap(title, isThumb))
@@ -371,7 +372,7 @@ object ImageLoader {
             memCache.remove(tagKey)
         }
 
-        imageView.setImageBitmap(null)
+        imageView.setImageDrawable(null)
         val appCtx = context.applicationContext
 
         executor.execute {

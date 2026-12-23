@@ -2,6 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -848,6 +849,12 @@ pub struct ProfileData {
     /// "none" | "neon_cyber" | "emerald_pulse" | "solar_gold" | "aurora"
     #[serde(default)]
     pub avatar_frame: String,
+    /// Public random 8-digit code used for friend discovery without exposing private uid.
+    #[serde(default)]
+    pub friend_code: String,
+    /// Synced UI language preference: "ru" | "en" | "".
+    #[serde(default)]
+    pub language: String,
 }
 
 impl ProfileData {
@@ -1189,6 +1196,12 @@ fn parse_profile_fields(fields: &serde_json::Value) -> ProfileData {
         last_watch_date: fv_string(fields, "last_watch_date").unwrap_or_default(),
         accent_theme: fv_string(fields, "accent_theme").unwrap_or_default(),
         avatar_frame: fv_string(fields, "avatar_frame").unwrap_or_default(),
+        friend_code: normalize_friend_code(
+            &fv_string(fields, "friend_code")
+                .or_else(|| fv_int(fields, "friend_code").map(|n| n.to_string()))
+                .unwrap_or_default(),
+        ),
+        language: fv_string(fields, "language").unwrap_or_default(),
     }
 }
 
@@ -1374,6 +1387,30 @@ pub fn push_watch_streak(
         "fields": {
             "watch_streak_days": { "integerValue": streak_days.to_string() },
             "last_watch_date": { "stringValue": last_watch_date }
+        }
+    })
+    .to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+/// Saves the user's selected UI language ("ru" | "en") in `users/{uid}`.
+pub fn push_language(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    lang: &str,
+) -> Result<AuthSession, String> {
+    let norm = if lang.eq_ignore_ascii_case("en") { "en" } else { "ru" };
+    let url = format!(
+        "{}?updateMask.fieldPaths=language",
+        firestore_doc_url(config, &session.user_id)
+    );
+    let payload = json!({
+        "fields": {
+            "language": { "stringValue": norm }
         }
     })
     .to_string();
@@ -1719,6 +1756,7 @@ pub struct FriendWatchingItem {
 #[derive(Debug, Clone, Default)]
 pub struct FriendProfile {
     pub uid: String,
+    pub friend_code: String,
     pub nickname: String,
     pub email: String,
     pub avatar_b64: String,
@@ -1742,10 +1780,12 @@ impl FriendProfile {
         let n = self.nickname.trim();
         if !n.is_empty() {
             n
+        } else if is_valid_friend_code(&self.friend_code) {
+            self.friend_code.trim()
         } else if !self.email.trim().is_empty() {
             self.email.trim()
         } else {
-            &self.uid
+            "Пользователь"
         }
     }
 
@@ -1767,6 +1807,304 @@ fn firestore_friends_col_url(config: &FirebaseConfig, uid: &str) -> String {
         "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/users/{}/friends?pageSize=100",
         config.project_id, uid
     )
+}
+
+static FRIEND_CODE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn firestore_friend_code_doc_url(config: &FirebaseConfig, code: &str) -> String {
+    format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/friend_codes/{}",
+        config.project_id, code
+    )
+}
+
+fn firestore_commit_url(config: &FirebaseConfig) -> String {
+    format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents:commit",
+        config.project_id
+    )
+}
+
+fn firestore_doc_resource_name(config: &FirebaseConfig, rel_path: &str) -> String {
+    format!(
+        "projects/{}/databases/(default)/documents/{}",
+        config.project_id, rel_path
+    )
+}
+
+fn is_firestore_precondition_error(status: u16, body: &str) -> bool {
+    if status == 409 || status == 412 {
+        return true;
+    }
+    if status == 400 {
+        let low = body.to_lowercase();
+        return low.contains("failed_precondition")
+            || low.contains("already_exists")
+            || low.contains("already exists")
+            || low.contains("precondition")
+            || low.contains("aborted")
+            || low.contains("updatetime")
+            || low.contains("update_time");
+    }
+    false
+}
+
+enum RemoteUserDocState {
+    NotFound,
+    Exists {
+        update_time: String,
+        profile: ProfileData,
+    },
+}
+
+fn fetch_user_doc_state(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+) -> Result<(AuthSession, RemoteUserDocState), String> {
+    let url = firestore_doc_url(config, &session.user_id);
+    let (active, status, body) = authed_call(config, session, "GET", &url, None)?;
+    if status == 404 {
+        return Ok((active, RemoteUserDocState::NotFound));
+    }
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let doc: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка разбора профиля: {e}"))?;
+    let update_time = doc
+        .get("updateTime")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let profile = doc
+        .get("fields")
+        .map(parse_profile_fields)
+        .unwrap_or_default();
+    Ok((
+        active,
+        RemoteUserDocState::Exists {
+            update_time,
+            profile,
+        },
+    ))
+}
+
+fn firestore_chat_doc_url(config: &FirebaseConfig, chat_id: &str) -> String {
+    format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/chats/{}",
+        config.project_id, chat_id
+    )
+}
+
+fn firestore_chat_messages_url(config: &FirebaseConfig, chat_id: &str) -> String {
+    format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/chats/{}/messages",
+        config.project_id, chat_id
+    )
+}
+
+fn firestore_release_comments_url(config: &FirebaseConfig, release_key: &str) -> String {
+    format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/release_comments/{}/comments",
+        config.project_id, release_key
+    )
+}
+
+pub fn normalize_friend_code(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+pub fn is_valid_friend_code(code: &str) -> bool {
+    code.len() == 8 && code.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Cryptographically random 8-digit code in 10_000_000..=99_999_999 using OS CSPRNG (rejection sampling).
+pub fn generate_friend_code() -> Result<String, String> {
+    const RANGE: u64 = 90_000_000;
+    const LIMIT: u64 = u64::MAX - (u64::MAX % RANGE);
+    let mut buf = [0u8; 8];
+    loop {
+        getrandom::getrandom(&mut buf)
+            .map_err(|e| format!("Ошибка генерации кода друга (OS RNG): {e}"))?;
+        let n = u64::from_le_bytes(buf);
+        if n < LIMIT {
+            return Ok(format!("{}", 10_000_000 + (n % RANGE)));
+        }
+    }
+}
+
+fn build_friend_code_fields(uid: &str, code: &str, profile: &ProfileData) -> serde_json::Value {
+    let now = now_unix();
+    let is_prem = profile.is_premium_active();
+    let frame = if is_prem {
+        profile.effective_avatar_frame()
+    } else {
+        "none"
+    };
+    json!({
+        "uid": { "stringValue": uid },
+        "friend_code": { "stringValue": code },
+        "nickname": { "stringValue": profile.nickname.trim() },
+        "avatar": { "stringValue": profile.avatar },
+        "avatar_url": { "stringValue": "" },
+        "is_premium": { "booleanValue": is_prem },
+        "avatar_frame": { "stringValue": frame },
+        "updated_at": { "integerValue": now.to_string() }
+    })
+}
+
+fn build_friend_code_payload(uid: &str, code: &str, profile: &ProfileData) -> String {
+    json!({
+        "fields": build_friend_code_fields(uid, code, profile)
+    })
+    .to_string()
+}
+
+fn build_ensure_friend_code_commit_payload(
+    config: &FirebaseConfig,
+    uid: &str,
+    candidate: &str,
+    profile: &ProfileData,
+    existing_update_time: Option<&str>,
+) -> String {
+    let user_name = firestore_doc_resource_name(config, &format!("users/{uid}"));
+    let fc_name = firestore_doc_resource_name(config, &format!("friend_codes/{candidate}"));
+    let user_write = match existing_update_time {
+        Some(ts) => json!({
+            "update": {
+                "name": user_name,
+                "fields": {
+                    "friend_code": { "stringValue": candidate }
+                }
+            },
+            "updateMask": {
+                "fieldPaths": ["friend_code"]
+            },
+            "currentDocument": {
+                "updateTime": ts
+            }
+        }),
+        None => json!({
+            "update": {
+                "name": user_name,
+                "fields": {
+                    "friend_code": { "stringValue": candidate }
+                }
+            },
+            "currentDocument": {
+                "exists": false
+            }
+        }),
+    };
+    let fc_write = json!({
+        "update": {
+            "name": fc_name,
+            "fields": build_friend_code_fields(uid, candidate, profile)
+        },
+        "currentDocument": {
+            "exists": false
+        }
+    });
+    json!({
+        "writes": [user_write, fc_write]
+    })
+    .to_string()
+}
+
+/// Ensures the user has a unique 8-digit `friend_code` in `/users/{uid}` and `/friend_codes/{code}`.
+/// Always fetches `/users/{uid}` first, adopts an existing remote code without creating a new
+/// `/friend_codes` document, and commits new codes atomically with preconditions.
+pub fn ensure_friend_code(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    profile: &ProfileData,
+) -> Result<(AuthSession, String), String> {
+    let _guard = FRIEND_CODE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let mut active = ensure_fresh_session(config, session)?;
+    let commit_url = firestore_commit_url(config);
+
+    for attempt in 0..8usize {
+        let (s1, state) = fetch_user_doc_state(config, &active)?;
+        active = s1;
+
+        let (existing_update_time, public_profile) = match state {
+            RemoteUserDocState::Exists {
+                update_time,
+                profile: remote_prof,
+            } => {
+                let remote_code = normalize_friend_code(&remote_prof.friend_code);
+                if is_valid_friend_code(&remote_code) {
+                    return Ok((active, remote_code));
+                }
+                if update_time.is_empty() {
+                    return Err(
+                        "Firestore не вернул updateTime документа пользователя.".to_string(),
+                    );
+                }
+                let mut merged = remote_prof;
+                if merged.nickname.trim().is_empty() {
+                    merged.nickname = profile.nickname.clone();
+                }
+                if merged.avatar.trim().is_empty() {
+                    merged.avatar = profile.avatar.clone();
+                }
+                (Some(update_time), merged)
+            }
+            RemoteUserDocState::NotFound => (None, profile.clone()),
+        };
+
+        let candidate = generate_friend_code()?;
+        let commit_payload = build_ensure_friend_code_commit_payload(
+            config,
+            &active.user_id,
+            &candidate,
+            &public_profile,
+            existing_update_time.as_deref(),
+        );
+        let (s2, status, body) =
+            authed_call(config, &active, "POST", &commit_url, Some(&commit_payload))?;
+        active = s2;
+
+        if status < 400 {
+            return Ok((active, candidate));
+        }
+        if is_firestore_precondition_error(status, &body) {
+            thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1)));
+            continue;
+        }
+        return Err(translate_firebase_error(&body));
+    }
+    Err("Не удалось сгенерировать уникальный код друга. Попробуйте позже.".to_string())
+}
+
+/// Syncs public friend discovery profile fields to an existing `/friend_codes/{code}` document.
+pub fn sync_friend_code_profile(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    profile: &ProfileData,
+) -> Result<AuthSession, String> {
+    let code = normalize_friend_code(&profile.friend_code);
+    if !is_valid_friend_code(&code) {
+        return Ok(session.clone());
+    }
+    let url = format!(
+        "{}?currentDocument.exists=true",
+        firestore_friend_code_doc_url(config, &code)
+    );
+    let payload = build_friend_code_payload(&session.user_id, &code, profile);
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status == 404 {
+        return Ok(active);
+    }
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
 }
 
 fn build_watching_items(entries: &[WatchedEntry]) -> Vec<FriendWatchingItem> {
@@ -2142,6 +2480,7 @@ fn parse_friend_user_doc(
 
     FriendProfile {
         uid,
+        friend_code: profile.friend_code,
         nickname: profile.nickname,
         email: fv_string(fields, "email").unwrap_or_default(),
         avatar_b64: profile.avatar,
@@ -2166,132 +2505,56 @@ fn parse_friend_user_doc(
     }
 }
 
+/// Exact-match friend lookup by random 8-digit `friend_code` (no `/users` listing).
 pub fn search_users_for_friends(
     config: &FirebaseConfig,
     session: &AuthSession,
     raw_query: &str,
 ) -> Result<(AuthSession, Vec<FriendProfile>), String> {
-    let q = raw_query.trim().to_lowercase();
-    if q.is_empty() {
+    let code = normalize_friend_code(raw_query);
+    if code.is_empty() {
         return Ok((session.clone(), Vec::new()));
     }
-    let url = format!(
-        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents:runQuery",
-        config.project_id
-    );
-    let where_clause = if q.contains('@') {
-        json!({
-            "fieldFilter": {
-                "field": { "fieldPath": "email" },
-                "op": "EQUAL",
-                "value": { "stringValue": q }
-            }
-        })
-    } else {
-        json!({
-            "compositeFilter": {
-                "op": "AND",
-                "filters": [
-                    {
-                        "fieldFilter": {
-                            "field": { "fieldPath": "nickname_lower" },
-                            "op": "GREATER_THAN_OR_EQUAL",
-                            "value": { "stringValue": q }
-                        }
-                    },
-                    {
-                        "fieldFilter": {
-                            "field": { "fieldPath": "nickname_lower" },
-                            "op": "LESS_THAN_OR_EQUAL",
-                            "value": { "stringValue": format!("{q}\u{f8ff}") }
-                        }
-                    }
-                ]
-            }
-        })
-    };
-    let payload = json!({
-        "structuredQuery": {
-            "from": [{ "collectionId": "users" }],
-            "where": where_clause,
-            "limit": 15
-        }
-    })
-    .to_string();
-
-    let (mut active, status, body) = authed_call(config, session, "POST", &url, Some(&payload))?;
+    if !is_valid_friend_code(&code) {
+        return Err("Введите ровно 8 цифр кода друга.".to_string());
+    }
+    let url = firestore_friend_code_doc_url(config, &code);
+    let (active, status, body) = authed_call(config, session, "GET", &url, None)?;
+    if status == 404 {
+        return Ok((active, Vec::new()));
+    }
     if status >= 400 {
         return Err(translate_firebase_error(&body));
     }
-
-    let mut results = Vec::new();
-    if let Ok(arr) = serde_json::from_str::<serde_json::Value>(&body) {
-        if let Some(items) = arr.as_array() {
-            for item in items {
-                let Some(doc) = item.get("document") else { continue };
-                let Some(uid) = doc
-                    .get("name")
-                    .and_then(|n| n.as_str())
-                    .and_then(|n| n.rsplit('/').next())
-                    .map(|s| s.to_string())
-                else {
-                    continue;
-                };
-                if uid == active.user_id {
-                    continue;
-                }
-                if let Some(fields) = doc.get("fields") {
-                    results.push(parse_friend_user_doc(uid, fields, String::new(), 0));
-                }
-            }
-        }
+    let doc: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка разбора кода друга: {e}"))?;
+    let Some(fields) = doc.get("fields") else {
+        return Ok((active, Vec::new()));
+    };
+    let uid = fv_string(fields, "uid").unwrap_or_default();
+    if uid.is_empty() {
+        return Ok((active, Vec::new()));
     }
-
-    // Fallback exact match on `nickname` if user hasn't saved `nickname_lower` yet
-    if results.is_empty() && !q.contains('@') {
-        let fb_payload = json!({
-            "structuredQuery": {
-                "from": [{ "collectionId": "users" }],
-                "where": {
-                    "fieldFilter": {
-                        "field": { "fieldPath": "nickname" },
-                        "op": "EQUAL",
-                        "value": { "stringValue": raw_query.trim() }
-                    }
-                },
-                "limit": 10
-            }
-        })
-        .to_string();
-        if let Ok((s2, st2, body2)) = authed_call(config, &active, "POST", &url, Some(&fb_payload)) {
-            active = s2;
-            if st2 < 400 {
-                if let Ok(arr) = serde_json::from_str::<serde_json::Value>(&body2) {
-                    if let Some(items) = arr.as_array() {
-                        for item in items {
-                            let Some(doc) = item.get("document") else { continue };
-                            let Some(uid) = doc
-                                .get("name")
-                                .and_then(|n| n.as_str())
-                                .and_then(|n| n.rsplit('/').next())
-                                .map(|s| s.to_string())
-                            else {
-                                continue;
-                            };
-                            if uid == active.user_id {
-                                continue;
-                            }
-                            if let Some(fields) = doc.get("fields") {
-                                results.push(parse_friend_user_doc(uid, fields, String::new(), 0));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if uid == active.user_id {
+        return Err("Это ваш собственный код друга.".to_string());
     }
-
-    Ok((active, results))
+    let is_prem = fv_bool(fields, "is_premium").unwrap_or(false);
+    let profile = FriendProfile {
+        uid,
+        friend_code: fv_string(fields, "friend_code").unwrap_or(code),
+        nickname: fv_string(fields, "nickname").unwrap_or_default(),
+        avatar_b64: fv_string(fields, "avatar").unwrap_or_default(),
+        avatar_url: fv_string(fields, "avatar_url").unwrap_or_default(),
+        is_premium: is_prem,
+        avatar_frame: if is_prem {
+            fv_string(fields, "avatar_frame").unwrap_or_else(|| "none".to_string())
+        } else {
+            "none".to_string()
+        },
+        last_seen: fv_int(fields, "updated_at").unwrap_or(0),
+        ..Default::default()
+    };
+    Ok((active, vec![profile]))
 }
 
 pub fn fetch_friends_list(
@@ -2507,8 +2770,28 @@ pub fn delete_account(config: &FirebaseConfig, session: &AuthSession) -> Result<
         }
     }
 
-    // 2. Delete `users/{uid}` document in Cloud Firestore
+    // 1b. Delete public `/friend_codes/{code}` document if assigned
     let doc_url = firestore_doc_url(config, &active.user_id);
+    if let Ok((s_get, get_st, get_body)) = authed_call(config, &active, "GET", &doc_url, None) {
+        active = s_get;
+        if get_st == 200 {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&get_body) {
+                if let Some(code) = val
+                    .get("fields")
+                    .and_then(|f| fv_string(f, "friend_code"))
+                    .map(|s| normalize_friend_code(&s))
+                    .filter(|s| is_valid_friend_code(s))
+                {
+                    let fc_url = firestore_friend_code_doc_url(config, &code);
+                    if let Ok((s_fc, _, _)) = authed_call(config, &active, "DELETE", &fc_url, None) {
+                        active = s_fc;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Delete `users/{uid}` document in Cloud Firestore
     let (s_doc, doc_status, doc_body) = authed_call(config, &active, "DELETE", &doc_url, None)?;
     active = s_doc;
     if doc_status >= 400 && doc_status != 404 && doc_status != 403 {
@@ -2537,6 +2820,320 @@ pub fn delete_account(config: &FirebaseConfig, session: &AuthSession) -> Result<
 }
 
 /// Saves or updates a trusted 2FA device entry in `users/{uid}.trusted_devices` in Firestore.
+// ===================== Direct Friend Chat & Season Comments =====================
+
+pub fn chat_id_for_users(uid_a: &str, uid_b: &str) -> String {
+    if uid_a <= uid_b {
+        format!("{uid_a}_{uid_b}")
+    } else {
+        format!("{uid_b}_{uid_a}")
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChatMessage {
+    pub id: String,
+    pub sender_uid: String,
+    pub sender_name: String,
+    pub text: String,
+    pub created_at: u64,
+}
+
+pub fn fetch_chat_messages(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    friend_uid: &str,
+) -> Result<(AuthSession, Vec<ChatMessage>), String> {
+    let chat_id = chat_id_for_users(&session.user_id, friend_uid);
+    let url = format!("{}?pageSize=100", firestore_chat_messages_url(config, &chat_id));
+    let (active, status, body) = authed_call(config, session, "GET", &url, None)?;
+    if status == 404 {
+        return Ok((active, Vec::new()));
+    }
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка разбора сообщений: {e}"))?;
+    let mut out = Vec::new();
+    if let Some(docs) = parsed.get("documents").and_then(|d| d.as_array()) {
+        for doc in docs {
+            let id = doc
+                .get("name")
+                .and_then(|n| n.as_str())
+                .and_then(|n| n.rsplit('/').next())
+                .unwrap_or_default()
+                .to_string();
+            let Some(fields) = doc.get("fields") else { continue };
+            let text = fv_string(fields, "text").unwrap_or_default();
+            if text.is_empty() {
+                continue;
+            }
+            out.push(ChatMessage {
+                id,
+                sender_uid: fv_string(fields, "sender_uid").unwrap_or_default(),
+                sender_name: fv_string(fields, "sender_name").unwrap_or_default(),
+                text,
+                created_at: fv_int(fields, "created_at").unwrap_or(0),
+            });
+        }
+    }
+    out.sort_by_key(|m| m.created_at);
+    Ok((active, out))
+}
+
+pub fn send_chat_message(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    friend_uid: &str,
+    sender_name: &str,
+    raw_text: &str,
+) -> Result<(AuthSession, ChatMessage), String> {
+    let text = raw_text.trim();
+    if text.is_empty() {
+        return Err("Введите текст сообщения.".to_string());
+    }
+    if text.chars().count() > 1000 {
+        return Err("Сообщение не должно превышать 1000 символов.".to_string());
+    }
+    let chat_id = chat_id_for_users(&session.user_id, friend_uid);
+    let now_ms = crate::models::now_unix_ms();
+    let msg_url = firestore_chat_messages_url(config, &chat_id);
+    let clean_name = sender_name.trim().chars().take(64).collect::<String>();
+    let payload = json!({
+        "fields": {
+            "sender_uid": { "stringValue": session.user_id },
+            "sender_name": { "stringValue": clean_name },
+            "text": { "stringValue": text },
+            "created_at": { "integerValue": now_ms.to_string() }
+        }
+    })
+    .to_string();
+    let (mut active, status, body) = authed_call(config, session, "POST", &msg_url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let created_id = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+        .and_then(|n| n.rsplit('/').next().map(|s| s.to_string()))
+        .unwrap_or_default();
+
+    // Update parent chat metadata (non-fatal if skipped)
+    let (p0, p1) = if active.user_id <= friend_uid.to_string() {
+        (active.user_id.as_str(), friend_uid)
+    } else {
+        (friend_uid, active.user_id.as_str())
+    };
+    let preview: String = text.chars().take(120).collect();
+    let chat_meta_url = firestore_chat_doc_url(config, &chat_id);
+    let chat_meta_payload = json!({
+        "fields": {
+            "participants": {
+                "arrayValue": {
+                    "values": [
+                        { "stringValue": p0 },
+                        { "stringValue": p1 }
+                    ]
+                }
+            },
+            "last_message": { "stringValue": preview },
+            "last_sender_uid": { "stringValue": active.user_id },
+            "last_message_at": { "integerValue": now_ms.to_string() },
+            "updated_at": { "integerValue": now_ms.to_string() }
+        }
+    })
+    .to_string();
+    if let Ok((s2, _, _)) = authed_call(config, &active, "PATCH", &chat_meta_url, Some(&chat_meta_payload)) {
+        active = s2;
+    }
+
+    Ok((
+        active,
+        ChatMessage {
+            id: created_id,
+            sender_uid: session.user_id.clone(),
+            sender_name: clean_name,
+            text: text.to_string(),
+            created_at: now_ms,
+        },
+    ))
+}
+
+/// Strictly scopes comments to a single season/release (never shared across franchise/seasons).
+pub fn release_comment_key(release: &crate::models::AnimeRelease) -> Option<String> {
+    if let Some(sh) = release.effective_shikimori_id().filter(|&v| v > 0) {
+        return Some(format!("shiki_{sh}"));
+    }
+    if release.source == crate::models::AnimeSource::AniLiberty && release.id > 0 {
+        return Some(format!("al_{}", release.id));
+    }
+    None
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReleaseComment {
+    pub id: String,
+    pub release_key: String,
+    pub author_uid: String,
+    pub author_name: String,
+    pub author_avatar: String,
+    pub author_premium: bool,
+    pub text: String,
+    pub created_at: u64,
+}
+
+pub fn fetch_release_comments(
+    config: &FirebaseConfig,
+    session: Option<&AuthSession>,
+    release_key: &str,
+) -> Result<(Option<AuthSession>, Vec<ReleaseComment>), String> {
+    let clean_key = release_key.trim();
+    if clean_key.is_empty() {
+        return Ok((session.cloned(), Vec::new()));
+    }
+    let url = format!("{}?pageSize=100", firestore_release_comments_url(config, clean_key));
+    let (next_sess, status, body) = if let Some(s) = session {
+        let (a, st, b) = authed_call(config, s, "GET", &url, None)?;
+        (Some(a), st, b)
+    } else {
+        let (st, b) = execute_with_retry(|ag| ag.get(&url).call())?;
+        (None, st, b)
+    };
+    if status == 404 {
+        return Ok((next_sess, Vec::new()));
+    }
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка разбора комментариев: {e}"))?;
+    let mut out = Vec::new();
+    if let Some(docs) = parsed.get("documents").and_then(|d| d.as_array()) {
+        for doc in docs {
+            let id = doc
+                .get("name")
+                .and_then(|n| n.as_str())
+                .and_then(|n| n.rsplit('/').next())
+                .unwrap_or_default()
+                .to_string();
+            let Some(fields) = doc.get("fields") else { continue };
+            let doc_key = fv_string(fields, "release_key").unwrap_or_default();
+            if doc_key != clean_key {
+                continue;
+            }
+            let text = fv_string(fields, "text").unwrap_or_default();
+            if text.is_empty() {
+                continue;
+            }
+            out.push(ReleaseComment {
+                id,
+                release_key: doc_key,
+                author_uid: fv_string(fields, "author_uid").unwrap_or_default(),
+                author_name: fv_string(fields, "author_name")
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Аноним".to_string()),
+                author_avatar: fv_string(fields, "author_avatar").unwrap_or_default(),
+                author_premium: fv_bool(fields, "author_premium").unwrap_or(false),
+                text,
+                created_at: fv_int(fields, "created_at").unwrap_or(0),
+            });
+        }
+    }
+    out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    Ok((next_sess, out))
+}
+
+pub fn post_release_comment(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    profile: &ProfileData,
+    release_key: &str,
+    raw_text: &str,
+) -> Result<(AuthSession, ReleaseComment), String> {
+    let clean_key = release_key.trim();
+    if clean_key.is_empty() {
+        return Err("Не определён идентификатор сезона.".to_string());
+    }
+    let text = raw_text.trim();
+    if text.is_empty() {
+        return Err("Введите текст комментария.".to_string());
+    }
+    if text.chars().count() > 1000 {
+        return Err("Комментарий не должен превышать 1000 символов.".to_string());
+    }
+    let now_ms = crate::models::now_unix_ms();
+    let author_name = {
+        let n = profile.nickname.trim();
+        if !n.is_empty() {
+            n.chars().take(64).collect::<String>()
+        } else if is_valid_friend_code(&profile.friend_code) {
+            format!("ID {}", profile.friend_code.trim())
+        } else {
+            "Пользователь".to_string()
+        }
+    };
+    let author_avatar = if profile.avatar.len() <= 64 {
+        profile.avatar.clone()
+    } else {
+        String::new()
+    };
+    let author_premium = profile.is_premium_active();
+    let url = firestore_release_comments_url(config, clean_key);
+    let payload = json!({
+        "fields": {
+            "release_key": { "stringValue": clean_key },
+            "author_uid": { "stringValue": session.user_id },
+            "author_name": { "stringValue": author_name },
+            "author_avatar": { "stringValue": author_avatar },
+            "author_premium": { "booleanValue": author_premium },
+            "text": { "stringValue": text },
+            "created_at": { "integerValue": now_ms.to_string() }
+        }
+    })
+    .to_string();
+    let (active, status, body) = authed_call(config, session, "POST", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let created_id = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+        .and_then(|n| n.rsplit('/').next().map(|s| s.to_string()))
+        .unwrap_or_default();
+    Ok((
+        active,
+        ReleaseComment {
+            id: created_id,
+            release_key: clean_key.to_string(),
+            author_uid: session.user_id.clone(),
+            author_name,
+            author_avatar,
+            author_premium,
+            text: text.to_string(),
+            created_at: now_ms,
+        },
+    ))
+}
+
+pub fn delete_release_comment(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    release_key: &str,
+    comment_id: &str,
+) -> Result<AuthSession, String> {
+    let url = format!(
+        "{}/{}",
+        firestore_release_comments_url(config, release_key.trim()),
+        comment_id.trim()
+    );
+    let (active, status, body) = authed_call(config, session, "DELETE", &url, None)?;
+    if status >= 400 && status != 404 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
 pub fn push_trusted_device(
     config: &FirebaseConfig,
     session: &AuthSession,
@@ -2603,4 +3200,108 @@ pub fn push_trusted_device(
         return Err(translate_firebase_error(&body));
     }
     Ok(active2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config() -> FirebaseConfig {
+        FirebaseConfig {
+            api_key: "test-key".to_string(),
+            project_id: "test-project".to_string(),
+        }
+    }
+
+    #[test]
+    fn parse_profile_fields_normalizes_string_and_integer_friend_code() {
+        let f_str = json!({
+            "friend_code": { "stringValue": "57345382" }
+        });
+        assert_eq!(parse_profile_fields(&f_str).friend_code, "57345382");
+
+        let f_padded = json!({
+            "friend_code": { "stringValue": " 1234-5678 " }
+        });
+        assert_eq!(parse_profile_fields(&f_padded).friend_code, "12345678");
+
+        let f_int = json!({
+            "friend_code": { "integerValue": "87654321" }
+        });
+        assert_eq!(parse_profile_fields(&f_int).friend_code, "87654321");
+    }
+
+    #[test]
+    fn commit_payload_uses_preconditions_for_new_and_existing_user_doc() {
+        let cfg = test_config();
+        let prof = ProfileData {
+            nickname: " Lain ".to_string(),
+            avatar: "abc".to_string(),
+            ..Default::default()
+        };
+
+        let raw_new =
+            build_ensure_friend_code_commit_payload(&cfg, "uid1", "12345678", &prof, None);
+        let parsed_new: serde_json::Value = serde_json::from_str(&raw_new).unwrap();
+        let writes_new = parsed_new["writes"].as_array().unwrap();
+        assert_eq!(writes_new.len(), 2);
+        assert_eq!(
+            writes_new[0]["update"]["name"],
+            "projects/test-project/databases/(default)/documents/users/uid1"
+        );
+        assert_eq!(writes_new[0]["currentDocument"]["exists"], false);
+        assert!(writes_new[0].get("updateMask").is_none());
+        assert_eq!(writes_new[0]["update"]["fields"]["friend_code"]["stringValue"], "12345678");
+
+        assert_eq!(
+            writes_new[1]["update"]["name"],
+            "projects/test-project/databases/(default)/documents/friend_codes/12345678"
+        );
+        assert_eq!(writes_new[1]["currentDocument"]["exists"], false);
+        let fc_fields = writes_new[1]["update"]["fields"].as_object().unwrap();
+        assert_eq!(fc_fields.len(), 8);
+        for key in [
+            "uid",
+            "friend_code",
+            "nickname",
+            "avatar",
+            "avatar_url",
+            "is_premium",
+            "avatar_frame",
+            "updated_at",
+        ] {
+            assert!(fc_fields.contains_key(key), "missing field {key}");
+        }
+
+        let ts = "2026-12-22T16:00:00.123456Z";
+        let raw_upd =
+            build_ensure_friend_code_commit_payload(&cfg, "uid1", "12345678", &prof, Some(ts));
+        let parsed_upd: serde_json::Value = serde_json::from_str(&raw_upd).unwrap();
+        let writes_upd = parsed_upd["writes"].as_array().unwrap();
+        assert_eq!(writes_upd.len(), 2);
+        assert_eq!(writes_upd[0]["currentDocument"]["updateTime"], ts);
+        assert_eq!(writes_upd[0]["updateMask"]["fieldPaths"], json!(["friend_code"]));
+        assert_eq!(writes_upd[1]["currentDocument"]["exists"], false);
+    }
+
+    #[test]
+    fn precondition_error_detection_matches_race_statuses() {
+        assert!(is_firestore_precondition_error(409, ""));
+        assert!(is_firestore_precondition_error(412, ""));
+        assert!(is_firestore_precondition_error(
+            400,
+            r#"{"error":{"status":"FAILED_PRECONDITION","message":"update time mismatch"}}"#
+        ));
+        assert!(is_firestore_precondition_error(
+            400,
+            r#"{"error":{"status":"ALREADY_EXISTS"}}"#
+        ));
+        assert!(is_firestore_precondition_error(
+            400,
+            r#"{"error":{"status":"ABORTED"}}"#
+        ));
+        assert!(!is_firestore_precondition_error(403, "PERMISSION_DENIED"));
+        assert!(!is_firestore_precondition_error(500, "INTERNAL"));
+        assert!(!is_firestore_precondition_error(400, "INVALID_ARGUMENT"));
+    }
 }

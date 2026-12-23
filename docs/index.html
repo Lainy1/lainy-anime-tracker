@@ -4,21 +4,21 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
-  <title>Lainy Anime Tracker v2.1.0 — Центр просмотра и учёта аниме для Windows и Android</title>
-  <meta name="description" content="Lainy Anime Tracker v2.1.0 на lainytracker.ru — кроссплатформенный центр просмотра и учёта аниме для Windows и Android: неоновый интерфейс, личный профиль, Telegram Mini App, плеер Kodik + AniLiberty (1080p HLS), сброс пароля через Resend и облачная синхронизация." />
+  <title>Lainy Anime Tracker v2.2.0 — Центр просмотра и учёта аниме для Windows и Android</title>
+  <meta name="description" content="Lainy Anime Tracker v2.2.0 на lainytracker.ru — кроссплатформенный центр просмотра и учёта аниме для Windows и Android: адаптивная сетка постеров, полная RU/EN локализация, коллекции франшиз, плеер Kodik + AniLiberty и облачная синхронизация." />
   <link rel="canonical" href="https://lainytracker.ru/" />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://lainytracker.ru/" />
-  <meta property="og:title" content="Lainy Anime Tracker v2.1.0 — Windows, Android и Telegram Mini App" />
+  <meta property="og:title" content="Lainy Anime Tracker v2.2.0 — Windows, Android и Telegram Mini App" />
   <meta property="og:description" content="Собственный домен lainytracker.ru, новый сброс пароля через Resend, стабильное сохранение озвучки и позиции плеера Kodik/AniLiberty." />
   <meta property="og:image" content="https://lainytracker.ru/assets/og-banner-v2.1.0.png" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Lainy Anime Tracker v2.1.0" />
+  <meta name="twitter:title" content="Lainy Anime Tracker v2.2.0" />
   <meta name="twitter:description" content="Центр просмотра и учёта аниме для Windows и Android — теперь на lainytracker.ru" />
   <meta name="twitter:image" content="https://lainytracker.ru/assets/og-banner-v2.1.0.png" />
-  <link rel="icon" type="image/png" href="assets/icon.png?v=2.1.0" />
-  <link rel="apple-touch-icon" href="assets/icon.png?v=2.1.0" />
-  <link rel="stylesheet" href="style.css?v=2.1.0" />
+  <link rel="icon" type="image/png" href="assets/icon.png?v=2.2.0" />
+  <link rel="apple-touch-icon" href="assets/icon.png?v=2.2.0" />
+  <link rel="stylesheet" href="style.css?v=2.2.0" />
 </head>
 <body>
   <div class="bg-glow bg-glow-cyan" aria-hidden="true"></div>
@@ -31,18 +31,23 @@
         <span class="brand-name">Lainy Anime Tracker</span>
         <span class="sparkle" aria-hidden="true">✦</span>
       </a>
-      <nav class="nav-links" aria-label="Основная навигация">
-        <a href="#features">Возможности</a>
-        <a href="#changelog">Что нового</a>
-        <a href="#install">Установка</a>
-        <a href="miniapp/">Premium</a>
+      <nav class="nav-links" aria-label="Основная навигация" data-i18n-aria="aria_nav_main">
+        <a href="#features" data-i18n="nav_features">Возможности</a>
+        <a href="#changelog" data-i18n="nav_changelog">Что нового</a>
+        <a href="#install" data-i18n="nav_install">Установка</a>
+        <a href="miniapp/" data-i18n="nav_premium">Premium</a>
         <a id="nav-repo" href="https://github.com/Lainy1/lainy-anime-tracker" target="_blank" rel="noopener">GitHub</a>
       </nav>
+      <div class="lang-switcher" role="group" aria-label="Language">
+        <button type="button" class="lang-btn" data-lang="ru">RU</button>
+        <button type="button" class="lang-btn" data-lang="en">EN</button>
+      </div>
       <button
         type="button"
         class="menu-toggle"
         id="menu-toggle"
         aria-label="Открыть меню"
+        data-i18n-aria="aria_menu_open"
         aria-expanded="false"
         aria-controls="mobile-menu"
       >
@@ -51,13 +56,17 @@
         <span class="menu-toggle-bar" aria-hidden="true"></span>
       </button>
     </div>
-    <nav id="mobile-menu" class="mobile-menu" aria-label="Мобильная навигация" hidden>
+    <nav id="mobile-menu" class="mobile-menu" aria-label="Мобильная навигация" data-i18n-aria="aria_nav_mobile" hidden>
       <div class="container mobile-menu-inner">
-        <a href="#features">Возможности</a>
-        <a href="#changelog">Что нового</a>
-        <a href="#install">Установка</a>
-        <a href="miniapp/">Premium</a>
+        <a href="#features" data-i18n="nav_features">Возможности</a>
+        <a href="#changelog" data-i18n="nav_changelog">Что нового</a>
+        <a href="#install" data-i18n="nav_install">Установка</a>
+        <a href="miniapp/" data-i18n="nav_premium">Premium</a>
         <a id="mobile-nav-repo" href="https://github.com/Lainy1/lainy-anime-tracker" target="_blank" rel="noopener">GitHub</a>
+        <div class="lang-switcher" role="group" aria-label="Language">
+          <button type="button" class="lang-btn" data-lang="ru">RU</button>
+          <button type="button" class="lang-btn" data-lang="en">EN</button>
+        </div>
       </div>
     </nav>
   </header>
@@ -66,32 +75,32 @@
     <section class="hero">
       <div class="container hero-inner">
         <div class="hero-logo-wrap">
-          <img src="assets/icon.png" alt="Логотип Lainy Anime Tracker" class="hero-logo" width="128" height="128" />
+          <img src="assets/icon.png" alt="Логотип Lainy Anime Tracker" data-i18n-alt="alt_hero_logo" class="hero-logo" width="128" height="128" />
         </div>
-        <div class="version-badge" id="version-badge">✦ Актуальная версия: v2.1.0</div>
+        <div class="version-badge" id="version-badge">✦ Актуальная версия: v2.2.0</div>
         <h1>Lainy Anime Tracker</h1>
-        <p class="hero-subtitle">
+        <p class="hero-subtitle" data-i18n-html="hero_subtitle">
           Кроссплатформенный центр просмотра и учёта аниме для Windows и Android с неоновым дизайном, системой друзей, личным профилем, встроенным онлайн-плеером и автосинхронизацией прогресса — теперь на <strong>lainytracker.ru</strong>
         </p>
 
         <div class="download-actions">
-          <a id="btn-win" class="btn btn-primary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.1.0" target="_blank" rel="noopener">
+          <a id="btn-win" class="btn btn-primary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.2.0" target="_blank" rel="noopener">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path d="M3 5.5L10.5 4.4V11.5H3V5.5ZM11.5 4.2L21 2.8V11.5H11.5V4.2ZM3 12.5H10.5V19.6L3 18.5V12.5ZM11.5 12.5H21V21.2L11.5 19.8V12.5Z"/>
             </svg>
             <span class="btn-text">
-              <strong>Скачать для Windows (.exe)</strong>
-              <small id="win-size">Windows 10 / 11 • v2.1.0</small>
+              <strong data-i18n="btn_win_title">Скачать для Windows (.exe)</strong>
+              <small id="win-size">Windows 10 / 11 • v2.2.0</small>
             </span>
           </a>
 
-          <a id="btn-android" class="btn btn-secondary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.1.0" target="_blank" rel="noopener">
+          <a id="btn-android" class="btn btn-secondary" href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.2.0" target="_blank" rel="noopener">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path d="M17.6 9.48L19.44 6.3C19.54 6.12 19.48 5.89 19.3 5.79C19.12 5.69 18.89 5.75 18.79 5.93L16.92 9.16C15.46 8.5 13.79 8.12 12 8.12C10.21 8.12 8.54 8.5 7.08 9.16L5.21 5.93C5.11 5.75 4.88 5.69 4.7 5.79C4.52 5.89 4.46 6.12 4.56 6.3L6.4 9.48C3.3 11.16 1.19 14.3 1 18H23C22.81 14.3 20.7 11.16 17.6 9.48ZM7.5 15C6.81 15 6.25 14.44 6.25 13.75C6.25 13.06 6.81 12.5 7.5 12.5C8.19 12.5 8.75 13.06 8.75 13.75C8.75 14.44 8.19 15 7.5 15ZM16.5 15C15.81 15 15.25 14.44 15.25 13.75C15.25 13.06 15.81 12.5 16.5 12.5C17.19 12.5 17.75 13.06 17.75 13.75C17.75 14.44 17.19 15 16.5 15Z"/>
             </svg>
             <span class="btn-text">
-              <strong>Скачать для Android (.apk)</strong>
-              <small id="android-size">Android 7.0+ • v2.1.0</small>
+              <strong data-i18n="btn_android_title">Скачать для Android (.apk)</strong>
+              <small id="android-size">Android 7.0+ • v2.2.0</small>
             </span>
           </a>
         </div>
@@ -100,42 +109,42 @@
 
     <section id="features" class="section">
       <div class="container">
-        <h2 class="section-title"><span class="sparkle">✦</span> Почему Lainy Anime Tracker</h2>
+        <h2 class="section-title"><span class="sparkle">✦</span> <span data-i18n="features_title">Почему Lainy Anime Tracker</span></h2>
         <div class="features-grid">
           <article class="card">
             <div class="card-icon cyan">▶</div>
-            <h3>Плеер Kodik + AniLiberty (1080p HLS)</h3>
-            <p>Озвучки и субтитры Kodik запускаются первыми по <code>shikimori_id</code>, пункт <code>Kodik (Все озвучки)</code> всегда доступен в списке, а <strong>AniLiberty (1080p HLS)</strong> включается вручную или при отсутствии <code>shikimori_id</code>. Skip OP/ED, автопереход, PiP и трейлеры.</p>
+            <h3 data-i18n="feat_1_title">Плеер Kodik + AniLiberty (1080p HLS)</h3>
+            <p data-i18n-html="feat_1_desc">Озвучки и субтитры Kodik запускаются первыми по <code>shikimori_id</code>, пункт <code>Kodik (Все озвучки)</code> всегда доступен в списке, а <strong>AniLiberty (1080p HLS)</strong> включается вручную или при отсутствии <code>shikimori_id</code>. Skip OP/ED, автопереход, PiP и трейлеры.</p>
           </article>
 
           <article class="card">
             <div class="card-icon purple">👤</div>
-            <h3>Личный профиль и Telegram Mini App</h3>
-            <p>Настраивайте аватарку и никнейм с синхронизацией в Firestore, следите за таймером подписки (дни и часы) и оформляйте <strong>Premium</strong> на 1, 3, 6 или 12 месяцев (−10%) через <strong>Telegram Stars</strong> или <strong>Карту РФ / СБП</strong>.</p>
+            <h3 data-i18n="feat_2_title">Личный профиль и Telegram Mini App</h3>
+            <p data-i18n-html="feat_2_desc">Настраивайте аватарку и никнейм с синхронизацией в Firestore, следите за таймером подписки (дни и часы) и оформляйте <strong>Premium</strong> на 1, 3, 6 или 12 месяцев (−10%) через <strong>Telegram Stars</strong> или <strong>Карту РФ / СБП</strong>.</p>
           </article>
 
           <article class="card">
             <div class="card-icon pink">✓</div>
-            <h3>Отметка серий из других источников</h3>
-            <p>Смотрите аниме на ТВ, другом сайте или офлайн? Быстрая кнопка отметки серий позволяет в пару кликов обновить прогресс, перевести тайтл в «Просмотрено» и синхронизировать статус между ПК и Android.</p>
+            <h3 data-i18n="feat_3_title">Отметка серий из других источников</h3>
+            <p data-i18n="feat_3_desc">Смотрите аниме на ТВ, другом сайте или офлайн? Быстрая кнопка отметки серий позволяет в пару кликов обновить прогресс, перевести тайтл в «Просмотрено» и синхронизировать статус между ПК и Android.</p>
           </article>
 
           <article class="card">
             <div class="card-icon cyan">📅</div>
-            <h3>Обновлённый календарь онгоингов</h3>
-            <p>Вкладка <code>📅 Календарь</code> с расписанием выхода серий по дням недели (Пн–Вс), исправленными обложками и карточками, закреплением ваших тайтлов из «Смотрю» и уведомлениями о новых эпизодах.</p>
+            <h3 data-i18n="feat_4_title">Обновлённый календарь онгоингов</h3>
+            <p data-i18n-html="feat_4_desc">Вкладка <code>📅 Календарь</code> с расписанием выхода серий по дням недели (Пн–Вс), исправленными обложками и карточками, закреплением ваших тайтлов из «Смотрю» и уведомлениями о новых эпизодах.</p>
           </article>
 
           <article class="card">
             <div class="card-icon purple">★</div>
-            <h3>Импорт со Shikimori и JSON-бэкап</h3>
-            <p>Импорт всей коллекции со Shikimori по нику, нечёткое сравнение названий, ручная привязка по ссылке, лента хронологии франшиз, экспорт/импорт в <code>.json</code> и <code>.txt</code> без дубликатов.</p>
+            <h3 data-i18n="feat_5_title">Импорт со Shikimori и JSON-бэкап</h3>
+            <p data-i18n-html="feat_5_desc">Импорт всей коллекции со Shikimori по нику, нечёткое сравнение названий, ручная привязка по ссылке, лента хронологии франшиз, экспорт/импорт в <code>.json</code> и <code>.txt</code> без дубликатов.</p>
           </article>
 
           <article class="card">
             <div class="card-icon pink">⚡</div>
-            <h3>Нативная скорость и офлайн-кэш</h3>
-            <p>Написано на чистом <strong>Rust (eframe)</strong> и <strong>Kotlin</strong> без тяжёлых движков. Параллельная загрузка постеров с каскадным восстановлением, офлайн-кэш <code>covers_cache</code> и облачная синхронизация.</p>
+            <h3 data-i18n="feat_6_title">Нативная скорость и офлайн-кэш</h3>
+            <p data-i18n-html="feat_6_desc">Написано на чистом <strong>Rust (eframe)</strong> и <strong>Kotlin</strong> без тяжёлых движков. Параллельная загрузка постеров с каскадным восстановлением, офлайн-кэш <code>covers_cache</code> и облачная синхронизация.</p>
           </article>
         </div>
       </div>
@@ -143,32 +152,33 @@
 
     <section id="changelog" class="section">
       <div class="container">
-        <h2 class="section-title"><span class="sparkle">✦</span> Что нового в v2.1.0</h2>
+        <h2 class="section-title"><span class="sparkle">✦</span> <span data-i18n="changelog_title">Что нового в v2.2.0</span></h2>
         <div class="card changelog-card">
           <div class="release-banner-wrap">
             <img
-              src="assets/og-banner-v2.1.0.png?v=2.1.0"
-              alt="Релиз Lainy Anime Tracker v2.1.0 на lainytracker.ru"
+              src="assets/og-banner-v2.1.0.png?v=2.2.0"
+              alt="Релиз Lainy Anime Tracker v2.2.0 на lainytracker.ru"
+              data-i18n-alt="alt_release_banner"
               class="release-banner-img"
               loading="lazy"
             />
           </div>
           <div class="changelog-head">
             <img
-              src="assets/release-badge-v2.1.0.svg?v=2.1.0"
-              alt="v2.1.0 — lainytracker.ru"
+              src="assets/release-badge-v2.1.0.svg?v=2.2.0"
+              alt="v2.2.0 — lainytracker.ru"
               class="changelog-badge-img"
               width="231"
               height="32"
             />
-            <span class="changelog-sub">Собственный домен lainytracker.ru, письма сброса пароля через Resend и стабильное сохранение плеера</span>
+            <span class="changelog-sub" data-i18n="changelog_sub">Адаптивная сетка постеров, единый скролл, полная RU/EN локализация, исправления плеера Android и 2FA</span>
           </div>
           <ul class="changelog-list">
-            <li><strong>Перенос на собственный домен <code>https://lainytracker.ru</code>:</strong> официальный сайт и Telegram Mini App переведены на домен <code>lainytracker.ru</code> с HTTPS (GitHub Pages, Firebase, Resend).</li>
-            <li><strong>Новый сброс пароля через Resend:</strong> фирменные HTML-письма от <code>noreply@lainytracker.ru</code> с автоматическим фолбэком на стандартную отправку Firebase.</li>
-            <li><strong>Исправлен сброс источника, озвучки и позиции плеера (ПК и Android):</strong> единый приоритет ключей, сохранение <code>source</code> / <code>dub</code> / <code>translation_id</code> при событиях <code>kodik_player_current_episode</code> и <code>auto_next</code> при автопереходе и повторном открытии тайтла, а также расширенное логирование <code>[LainyPlayer]</code>.</li>
-            <li><strong>Исправлено «мигание» старой версии на сайте:</strong> устранён баг, из-за которого при загрузке страницы на пару секунд отображалась устаревшая версия, и добавлен сброс кэша статических ресурсов.</li>
-            <li><strong>Обновлены сборки Windows (<code>.exe</code>) и Android (<code>.apk</code>):</strong> актуальная версия <code>v2.1.0</code>.</li>
+            <li data-i18n-html="cl_1"><strong>Адаптивная сетка постеров и календарь (ПК и Android):</strong> вертикальные карточки 2:3, переключение сетка/список, чистые вкладки дней недели и единая прокрутка страницы.</li>
+            <li data-i18n-html="cl_2"><strong>Коллекции франшиз в режиме сетки:</strong> нажатие на карточку коллекции теперь открывает список всех сезонов и частей вместо первого сезона.</li>
+            <li data-i18n-html="cl_3"><strong>Полная RU ↔ EN локализация и синхронизация языка:</strong> сайт, ПК и Android, локализованные названия аниме с фоновым backfill со Shikimori и синхронизация выбранного языка через Firestore.</li>
+            <li data-i18n-html="cl_4"><strong>Исправлен онлайн-плеер Android и Telegram 2FA:</strong> нативные диалоги выбора озвучки/серии без прыжка панели и исправленная доставка 2FA-кода через Telegram Bot API.</li>
+            <li data-i18n-html="cl_5"><strong>Обновлены сборки Windows (<code>.exe</code>) и Android (<code>.apk</code>):</strong> актуальная версия <code>v2.2.0</code>.</li>
           </ul>
         </div>
       </div>
@@ -176,23 +186,23 @@
 
     <section id="install" class="section">
       <div class="container">
-        <h2 class="section-title"><span class="sparkle">✨</span> Как установить</h2>
+        <h2 class="section-title"><span class="sparkle">✨</span> <span data-i18n="install_title">Как установить</span></h2>
         <div class="install-grid">
           <div class="card install-card">
             <h3>Windows (<code>.exe</code>)</h3>
             <ol>
-              <li>Скачайте файл <strong>Lainy Anime Tracker.exe</strong> и запустите его.</li>
-              <li>Если появится окно <em>Windows SmartScreen</em> («Система Windows защитила ваш компьютер»), нажмите <strong>«Подробнее»</strong>.</li>
-              <li>Нажмите <strong>«Выполнить в любом случае»</strong> — приложение не требует установки и сразу готово к работе.</li>
+              <li data-i18n-html="inst_win_1">Скачайте файл <strong>Lainy Anime Tracker.exe</strong> и запустите его.</li>
+              <li data-i18n-html="inst_win_2">Если появится окно <em>Windows SmartScreen</em> («Система Windows защитила ваш компьютер»), нажмите <strong>«Подробнее»</strong>.</li>
+              <li data-i18n-html="inst_win_3">Нажмите <strong>«Выполнить в любом случае»</strong> — приложение не требует установки и сразу готово к работе.</li>
             </ol>
           </div>
 
           <div class="card install-card">
             <h3>Android (<code>.apk</code>)</h3>
             <ol>
-              <li>Скачайте файл <strong>Lainy Anime Tracker.apk</strong> на смартфон.</li>
-              <li>Откройте файл из уведомлений или «Загрузок» и разрешите установку из неизвестных источников для браузера/файлового менеджера.</li>
-              <li>Подтвердите установку и войдите в облачный аккаунт, чтобы подхватить список и профиль с ПК.</li>
+              <li data-i18n-html="inst_and_1">Скачайте файл <strong>Lainy Anime Tracker.apk</strong> на смартфон.</li>
+              <li data-i18n="inst_and_2">Откройте файл из уведомлений или «Загрузок» и разрешите установку из неизвестных источников для браузера/файлового менеджера.</li>
+              <li data-i18n="inst_and_3">Подтвердите установку и войдите в облачный аккаунт, чтобы подхватить список и профиль с ПК.</li>
             </ol>
           </div>
         </div>
@@ -204,14 +214,14 @@
     <div class="container footer-inner">
       <span>Developed by <strong>Lainy</strong> ✦</span>
       <div class="footer-links">
-        <a href="privacy.html">Политика конфиденциальности</a>
+        <a href="privacy.html" data-i18n="footer_privacy">Политика конфиденциальности</a>
         <a href="miniapp/">Telegram Mini App</a>
-        <a id="footer-repo" href="https://github.com/Lainy1/lainy-anime-tracker" target="_blank" rel="noopener">Репозиторий GitHub</a>
-        <a id="footer-issues" href="https://github.com/Lainy1/lainy-anime-tracker/issues" target="_blank" rel="noopener">Issues / Сообщить об ошибке</a>
+        <a id="footer-repo" href="https://github.com/Lainy1/lainy-anime-tracker" target="_blank" rel="noopener" data-i18n="footer_repo">Репозиторий GitHub</a>
+        <a id="footer-issues" href="https://github.com/Lainy1/lainy-anime-tracker/issues" target="_blank" rel="noopener" data-i18n="footer_issues">Issues / Сообщить об ошибке</a>
       </div>
     </div>
   </footer>
 
-  <script src="script.js?v=2.1.0"></script>
+  <script src="script.js?v=2.2.0"></script>
 </body>
 </html>

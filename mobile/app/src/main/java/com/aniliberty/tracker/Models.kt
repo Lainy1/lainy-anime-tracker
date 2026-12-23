@@ -27,10 +27,10 @@ fun normalizeStatus(raw: String?): String = when (raw?.trim()?.lowercase()) {
 }
 
 fun statusLabel(status: String): String = when (normalizeStatus(status)) {
-    STATUS_WATCHING -> "Смотрю"
-    STATUS_PLANNED -> "В планах"
-    STATUS_DROPPED -> "Брошено"
-    else -> "Просмотрено"
+    STATUS_WATCHING -> I18n.tr("Смотрю", "Watching")
+    STATUS_PLANNED -> I18n.tr("В планах", "Planned")
+    STATUS_DROPPED -> I18n.tr("Брошено", "Dropped")
+    else -> I18n.tr("Просмотрено", "Completed")
 }
 
 fun normalizeTimestampSecs(raw: Long): Long = when {
@@ -68,10 +68,13 @@ data class AnimeRelease(
     val trailerWatchUrl: String? = null
 ) {
     fun displayTitle(): String {
+        if (I18n.isEn() && !englishTitle.isNullOrBlank()) return englishTitle
         if (mainTitle.isNotBlank()) return mainTitle
         if (!englishTitle.isNullOrBlank()) return englishTitle
-        return "Без названия"
+        return I18n.tr("Без названия", "Untitled")
     }
+
+    fun localizedTitle(): String = displayTitle()
 
     fun effectiveShikimoriId(): Long? =
         shikimoriId?.takeIf { it > 0L } ?: if (source == AnimeSource.Shikimori && id > 0L) id else null
@@ -127,6 +130,8 @@ data class WatchedEntry(
     val watchedEpisodes: List<Int> = emptyList()
 ) {
     fun effectiveTotalEpisodes(): Int = maxOf(totalEpisodes, episodesTotal ?: 0)
+    fun localizedTitle(): String =
+        if (I18n.isEn() && !englishTitle.isNullOrBlank()) englishTitle else title
     fun effectivePositionSec(): Int = if (lastPositionSec > 0) lastPositionSec else timestampSec
     fun effectiveUpdatedAt(): Long =
         maxOf(normalizeTimestampSecs(updatedAt), normalizeTimestampSecs(lastWatchedAt))

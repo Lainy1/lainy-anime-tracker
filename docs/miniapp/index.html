@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="dark" />
   <title>Lainy Premium — Telegram Mini App</title>
   <link rel="canonical" href="https://lainytracker.ru/miniapp/" />
-  <link rel="icon" type="image/png" href="../assets/icon.png?v=2.1.0" />
-  <link rel="stylesheet" href="style.css?v=2.1.0" />
+  <link rel="icon" type="image/png" href="../assets/icon.png?v=2.2.0" />
+  <link rel="stylesheet" href="style.css?v=2.2.0" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body>
@@ -20,15 +20,21 @@
         <img src="../assets/icon.png" alt="Lainy Anime Tracker" class="brand-icon" width="40" height="40" />
         <div class="brand-text">
           <h1>Lainy Premium</h1>
-          <span class="brand-sub">Подписка Lainy Anime Tracker</span>
+          <span class="brand-sub" data-i18n="brand_sub">Подписка Lainy Anime Tracker</span>
         </div>
       </div>
-      <button id="btn-refresh" class="icon-btn" type="button" title="Обновить статус" aria-label="Обновить статус">↻</button>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <div class="lang-switcher" role="group" aria-label="Language" style="display:inline-flex;gap:2px;padding:2px;border-radius:999px;border:1px solid #2A3452;background:#0B0F19;">
+          <button type="button" class="lang-btn" data-lang="ru" style="border:none;border-radius:999px;padding:4px 8px;font-size:11px;font-weight:700;cursor:pointer;background:transparent;color:#94A3B8;">RU</button>
+          <button type="button" class="lang-btn" data-lang="en" style="border:none;border-radius:999px;padding:4px 8px;font-size:11px;font-weight:700;cursor:pointer;background:transparent;color:#94A3B8;">EN</button>
+        </div>
+        <button id="btn-refresh" class="icon-btn" type="button" data-i18n-title="refresh_status" data-i18n-aria="refresh_status" title="Обновить статус" aria-label="Обновить статус">↻</button>
+      </div>
     </header>
 
     <nav id="tab-bar" class="tab-bar hidden" role="tablist">
-      <button id="tab-user" class="tab-btn active" type="button" role="tab" aria-selected="true">Подписка</button>
-      <button id="tab-admin" class="tab-btn" type="button" role="tab" aria-selected="false">👑 Админ</button>
+      <button id="tab-user" class="tab-btn active" type="button" role="tab" aria-selected="true" data-i18n="tab_sub">Подписка</button>
+      <button id="tab-admin" class="tab-btn" type="button" role="tab" aria-selected="false" data-i18n="tab_admin">👑 Админ</button>
     </nav>
 
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
@@ -45,10 +51,10 @@
       <!-- Account link section (shown when not linked or changing email) -->
       <section id="link-card" class="card hidden">
         <div class="card-head">
-          <h2>Привязка аккаунта</h2>
+          <h2 data-i18n="link_title">Привязка аккаунта</h2>
           <span class="badge badge-muted">Firestore</span>
         </div>
-        <p class="muted-text">
+        <p class="muted-text" data-i18n-html="link_desc">
           Укажите Email, с которым вы вошли в <strong>Lainy Anime Tracker</strong>, чтобы привязать Telegram и видеть статус подписки.
         </p>
         <form id="link-form" class="inline-form">
@@ -60,7 +66,7 @@
             autocomplete="email"
             required
           />
-          <button type="submit" class="btn btn-primary btn-compact" id="btn-link-email">Привязать</button>
+          <button type="submit" class="btn btn-primary btn-compact" id="btn-link-email" data-i18n="btn_link">Привязать</button>
         </form>
       </section>
 
@@ -68,48 +74,48 @@
       <section id="status-card" class="card status-card hidden">
         <div class="status-top">
           <div>
-            <div class="label-xs">Текущий тариф</div>
-            <div id="sub-tier" class="tier-title">Бесплатный</div>
+            <div class="label-xs" data-i18n="current_plan">Текущий тариф</div>
+            <div id="sub-tier" class="tier-title" data-i18n="tier_free">Бесплатный</div>
           </div>
           <span id="sub-badge" class="badge badge-free">Free</span>
         </div>
 
         <div class="countdown-box">
-          <div id="sub-countdown" class="countdown-value">Подписка не активна</div>
-          <div id="sub-expiry" class="countdown-sub">Оформите Premium, чтобы отключить рекламу перед сериями</div>
+          <div id="sub-countdown" class="countdown-value" data-i18n="sub_inactive">Подписка не активна</div>
+          <div id="sub-expiry" class="countdown-sub" data-i18n="sub_promo_desc">Оформите Premium, чтобы отключить рекламу перед сериями</div>
         </div>
 
         <div class="account-meta">
           <span id="account-email" class="account-email">—</span>
-          <button id="btn-change-account" class="link-btn" type="button">Сменить Email</button>
+          <button id="btn-change-account" class="link-btn" type="button" data-i18n="btn_change_email">Сменить Email</button>
         </div>
       </section>
 
       <!-- Plan Selector -->
       <section id="plans-section" class="section hidden">
-        <h2 class="section-title">Выберите срок Premium</h2>
-        <div id="plans-grid" class="plans-grid" role="radiogroup" aria-label="Срок подписки">
+        <h2 class="section-title" data-i18n="choose_plan">Выберите срок Premium</h2>
+        <div id="plans-grid" class="plans-grid" role="radiogroup" data-i18n-aria="aria_plan_duration" aria-label="Срок подписки">
           <button type="button" class="plan-card" data-plan="1m" role="radio" aria-checked="false">
-            <span class="plan-duration">1 мес.</span>
+            <span class="plan-duration" data-i18n="dur_1m">1 мес.</span>
             <span class="plan-price">150 ₽</span>
             <span class="plan-stars">85 ★</span>
           </button>
 
           <button type="button" class="plan-card" data-plan="3m" role="radio" aria-checked="false">
-            <span class="plan-duration">3 мес.</span>
+            <span class="plan-duration" data-i18n="dur_3m">3 мес.</span>
             <span class="plan-price">450 ₽</span>
             <span class="plan-stars">255 ★</span>
           </button>
 
           <button type="button" class="plan-card" data-plan="6m" role="radio" aria-checked="false">
-            <span class="plan-duration">6 мес.</span>
+            <span class="plan-duration" data-i18n="dur_6m">6 мес.</span>
             <span class="plan-price">900 ₽</span>
             <span class="plan-stars">510 ★</span>
           </button>
 
           <button type="button" class="plan-card selected" data-plan="12m" role="radio" aria-checked="true">
             <span class="plan-discount">−10%</span>
-            <span class="plan-duration">1 год</span>
+            <span class="plan-duration" data-i18n="dur_12m">1 год</span>
             <span class="plan-price">1 620 ₽</span>
             <span class="plan-stars">920 ★</span>
           </button>
@@ -117,7 +123,7 @@
 
         <div class="gift-box" style="margin-top:12px;padding:12px;border-radius:12px;background:rgba(20,26,43,0.9);border:1px solid #263252;">
           <label style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;font-size:13.5px;font-weight:600;color:#eef4ff;">
-            <span>🎁 Купить в подарок другу</span>
+            <span data-i18n="gift_toggle">🎁 Купить в подарок другу</span>
             <input id="gift-toggle" type="checkbox" style="width:18px;height:18px;accent-color:#a855f7;cursor:pointer;" />
           </label>
           <div id="gift-recipient-wrap" class="hidden" style="margin-top:8px;">
@@ -125,6 +131,7 @@
               id="gift-recipient-input"
               type="text"
               class="input"
+              data-i18n-placeholder="gift_placeholder"
               placeholder="Никнейм или Email получателя..."
               autocomplete="off"
             />
@@ -134,24 +141,24 @@
         <div class="pay-actions">
           <button id="btn-pay-stars" class="btn btn-primary" type="button">
             <span class="btn-icon">★</span>
-            <span>Оплатить Telegram Stars</span>
+            <span data-i18n="pay_stars">Оплатить Telegram Stars</span>
           </button>
           <button id="btn-pay-card" class="btn btn-secondary" type="button">
             <span class="btn-icon">💳</span>
-            <span>Карта РФ / СБП</span>
+            <span data-i18n="pay_card">Карта РФ / СБП</span>
           </button>
         </div>
-        <p class="pay-note">
+        <p class="pay-note" data-i18n="pay_note">
           После оплаты подписка активируется мгновенно на Windows и Android.
         </p>
       </section>
     </main>
 
     <!-- ==================== ADMIN VIEW ==================== -->
-    <section id="view-admin" class="view hidden" aria-label="Админ-панель">
+    <section id="view-admin" class="view hidden" data-i18n-aria="aria_admin" aria-label="Админ-панель">
       <div class="card">
         <div class="card-head">
-          <h2>👑 Выдать «Специальный» по Email</h2>
+          <h2 data-i18n="admin_grant_title">👑 Выдать «Специальный» по Email</h2>
         </div>
         <form id="admin-grant-form" class="stack-form">
           <input
@@ -162,19 +169,19 @@
             required
           />
           <div class="chip-row" id="admin-duration-chips">
-            <button type="button" class="chip" data-days="30" data-perm="0">30 дн.</button>
-            <button type="button" class="chip" data-days="90" data-perm="0">90 дн.</button>
-            <button type="button" class="chip" data-days="180" data-perm="0">180 дн.</button>
-            <button type="button" class="chip" data-days="365" data-perm="0">365 дн.</button>
-            <button type="button" class="chip active" data-days="0" data-perm="1">Бессрочно</button>
+            <button type="button" class="chip" data-days="30" data-perm="0" data-i18n="days_30">30 дн.</button>
+            <button type="button" class="chip" data-days="90" data-perm="0" data-i18n="days_90">90 дн.</button>
+            <button type="button" class="chip" data-days="180" data-perm="0" data-i18n="days_180">180 дн.</button>
+            <button type="button" class="chip" data-days="365" data-perm="0" data-i18n="days_365">365 дн.</button>
+            <button type="button" class="chip active" data-days="0" data-perm="1" data-i18n="days_perm">Бессрочно</button>
           </div>
-          <button type="submit" class="btn btn-primary" id="btn-admin-grant">Выдать «Специальный»</button>
+          <button type="submit" class="btn btn-primary" id="btn-admin-grant" data-i18n="btn_grant_special">Выдать «Специальный»</button>
         </form>
       </div>
 
       <div class="card">
         <div class="card-head">
-          <h2>Активные подписчики</h2>
+          <h2 data-i18n="admin_subs_title">Активные подписчики</h2>
           <span id="admin-count" class="badge badge-premium">0</span>
         </div>
         <div class="inline-form">
@@ -182,28 +189,29 @@
             id="admin-search-input"
             type="search"
             class="input"
+            data-i18n-placeholder="search_email_ph"
             placeholder="Поиск по Email..."
           />
-          <button id="btn-admin-reload" class="btn btn-ghost btn-compact" type="button">Обновить</button>
+          <button id="btn-admin-reload" class="btn btn-ghost btn-compact" type="button" data-i18n="btn_refresh">Обновить</button>
         </div>
         <div id="admin-subscribers-list" class="subscribers-list">
-          <div class="muted-text">Загрузка списка...</div>
+          <div class="muted-text" data-i18n="loading_list">Загрузка списка...</div>
         </div>
       </div>
 
       <div class="card">
         <div class="card-head">
-          <h2>🎟 Промокоды</h2>
+          <h2 data-i18n="admin_promos_title">🎟 Промокоды</h2>
           <span id="admin-promos-count" class="badge badge-premium">0</span>
         </div>
         <form id="admin-promo-create-form" class="stack-form">
           <div class="chip-row" id="admin-promo-days-chips">
-            <button type="button" class="chip" data-days="7">7 дн.</button>
-            <button type="button" class="chip active" data-days="30">30 дн.</button>
-            <button type="button" class="chip" data-days="90">90 дн.</button>
-            <button type="button" class="chip" data-days="365">365 дн.</button>
+            <button type="button" class="chip" data-days="7" data-i18n="days_7">7 дн.</button>
+            <button type="button" class="chip active" data-days="30" data-i18n="days_30">30 дн.</button>
+            <button type="button" class="chip" data-days="90" data-i18n="days_90">90 дн.</button>
+            <button type="button" class="chip" data-days="365" data-i18n="days_365">365 дн.</button>
           </div>
-          <label class="field-label" for="admin-promo-max-uses">Лимит активаций (0 = безлимит):</label>
+          <label class="field-label" for="admin-promo-max-uses" data-i18n="promo_limit_label">Лимит активаций (0 = безлимит):</label>
           <div class="inline-form">
             <input
               id="admin-promo-max-uses"
@@ -212,10 +220,12 @@
               min="0"
               max="100000"
               value="1"
+              data-i18n-placeholder="promo_limit_ph"
+              data-i18n-aria="promo_limit_aria"
               placeholder="Лимит активаций (0 = безлимит)"
               aria-label="Лимит активаций промокода"
             />
-            <button type="submit" class="btn btn-primary btn-compact" id="btn-admin-promo-create">Создать</button>
+            <button type="submit" class="btn btn-primary btn-compact" id="btn-admin-promo-create" data-i18n="btn_create">Создать</button>
           </div>
         </form>
         <form id="admin-promo-delete-form" class="inline-form">
@@ -223,32 +233,34 @@
             id="admin-promo-delete-input"
             type="text"
             class="input"
+            data-i18n-placeholder="promo_del_ph"
+            data-i18n-aria="promo_del_aria"
             placeholder="Удалить код (LAINY-XXXX-XXXX)"
             aria-label="Код промокода для удаления"
             autocomplete="off"
           />
-          <button type="submit" class="btn btn-danger btn-compact" id="btn-admin-promo-delete">Удалить</button>
+          <button type="submit" class="btn btn-danger btn-compact" id="btn-admin-promo-delete" data-i18n="btn_delete">Удалить</button>
         </form>
         <div class="card-head">
-          <span class="label-xs">Список промокодов</span>
-          <button id="btn-admin-promos-reload" class="btn btn-ghost btn-sm" type="button">Обновить</button>
+          <span class="label-xs" data-i18n="promo_list_label">Список промокодов</span>
+          <button id="btn-admin-promos-reload" class="btn btn-ghost btn-sm" type="button" data-i18n="btn_refresh">Обновить</button>
         </div>
         <div id="admin-promos-list" class="subscribers-list">
-          <div class="muted-text">Загрузка промокодов...</div>
+          <div class="muted-text" data-i18n="loading_promos">Загрузка промокодов...</div>
         </div>
       </div>
 
       <div class="card">
         <div class="card-head">
-          <h2>🛡 Доверенные устройства (2FA)</h2>
+          <h2 data-i18n="admin_devices_title">🛡 Доверенные устройства (2FA)</h2>
           <span id="admin-devices-count" class="badge badge-muted">0</span>
         </div>
         <div class="card-head">
-          <span class="muted-text">Отозванное устройство сразу потребует повторную 2FA.</span>
-          <button id="btn-admin-devices-reload" class="btn btn-ghost btn-sm" type="button">Обновить</button>
+          <span class="muted-text" data-i18n="admin_devices_note">Отозванное устройство сразу потребует повторную 2FA.</span>
+          <button id="btn-admin-devices-reload" class="btn btn-ghost btn-sm" type="button" data-i18n="btn_refresh">Обновить</button>
         </div>
         <div id="admin-devices-list" class="subscribers-list">
-          <div class="muted-text">Загрузка устройств...</div>
+          <div class="muted-text" data-i18n="loading_devices">Загрузка устройств...</div>
         </div>
       </div>
     </section>
@@ -257,19 +269,19 @@
   <!-- Modal for updating subscriber days -->
   <dialog id="days-modal" class="modal">
     <form method="dialog" class="modal-box" id="days-modal-form">
-      <h3>Изменить срок подписки</h3>
+      <h3 data-i18n="days_modal_title">Изменить срок подписки</h3>
       <p id="days-modal-email" class="muted-text">—</p>
-      <label class="field-label" for="days-modal-input">Количество дней (от текущего момента):</label>
+      <label class="field-label" for="days-modal-input" data-i18n="days_modal_label">Количество дней (от текущего момента):</label>
       <input id="days-modal-input" type="number" class="input" min="1" max="3650" value="30" required />
       <div class="chip-row">
-        <button type="button" class="chip days-preset" data-val="30">30 дн.</button>
-        <button type="button" class="chip days-preset" data-val="90">90 дн.</button>
-        <button type="button" class="chip days-preset" data-val="180">180 дн.</button>
-        <button type="button" class="chip days-preset" data-val="365">365 дн.</button>
+        <button type="button" class="chip days-preset" data-val="30" data-i18n="days_30">30 дн.</button>
+        <button type="button" class="chip days-preset" data-val="90" data-i18n="days_90">90 дн.</button>
+        <button type="button" class="chip days-preset" data-val="180" data-i18n="days_180">180 дн.</button>
+        <button type="button" class="chip days-preset" data-val="365" data-i18n="days_365">365 дн.</button>
       </div>
       <div class="modal-actions">
-        <button type="button" class="btn btn-ghost" id="btn-days-cancel">Отмена</button>
-        <button type="submit" class="btn btn-primary" id="btn-days-save">Сохранить</button>
+        <button type="button" class="btn btn-ghost" id="btn-days-cancel" data-i18n="btn_cancel">Отмена</button>
+        <button type="submit" class="btn btn-primary" id="btn-days-save" data-i18n="btn_save">Сохранить</button>
       </div>
     </form>
   </dialog>
@@ -277,16 +289,16 @@
   <!-- Reusable confirmation dialog -->
   <dialog id="confirm-modal" class="modal">
     <form method="dialog" class="modal-box" id="confirm-modal-form">
-      <h3 id="confirm-modal-title">Подтверждение</h3>
+      <h3 id="confirm-modal-title" data-i18n="confirm_title">Подтверждение</h3>
       <p id="confirm-modal-text" class="muted-text">—</p>
       <div class="modal-actions">
-        <button type="button" class="btn btn-ghost" id="btn-confirm-cancel">Отмена</button>
-        <button type="submit" class="btn btn-danger" id="btn-confirm-ok">Подтвердить</button>
+        <button type="button" class="btn btn-ghost" id="btn-confirm-cancel" data-i18n="btn_cancel">Отмена</button>
+        <button type="submit" class="btn btn-danger" id="btn-confirm-ok" data-i18n="btn_confirm">Подтвердить</button>
       </div>
     </form>
   </dialog>
 
-  <script src="config.js?v=2.1.0"></script>
-  <script src="app.js?v=2.1.0"></script>
+  <script src="config.js?v=2.2.0"></script>
+  <script src="app.js?v=2.2.0"></script>
 </body>
 </html>

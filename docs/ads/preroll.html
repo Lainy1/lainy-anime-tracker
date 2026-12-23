@@ -154,14 +154,14 @@
 <body>
   <div class="shell">
     <div class="top-bar">
-      <span class="badge">Реклама • Яндекс РСЯ</span>
+      <span id="adBadge" class="badge">Реклама • Яндекс РСЯ</span>
       <span id="timerPill" class="timer-pill">Переход к серии через 10 с...</span>
     </div>
     <div class="ad-stage">
       <div class="ad-box">
         <div id="adPlaceholder" class="ad-placeholder">
-          <strong>Подготовка серии...</strong>
-          <span>Просмотр начнётся автоматически сразу после окончания таймера.</span>
+          <strong id="adPlaceholderTitle">Подготовка серии...</strong>
+          <span id="adPlaceholderDesc">Просмотр начнётся автоматически сразу после окончания таймера.</span>
         </div>
         <div id="yandex_rtb_preroll"></div>
       </div>
@@ -170,7 +170,7 @@
       <div id="progressFill" class="progress-fill"></div>
     </div>
     <div class="footer-bar">
-      <span class="footer-note">Подписка Premium отключает рекламу перед сериями</span>
+      <span id="adFooterNote" class="footer-note">Подписка Premium отключает рекламу перед сериями</span>
       <button id="premiumBtn" class="premium-btn" type="button">Убрать рекламу с Premium</button>
     </div>
   </div>
@@ -198,12 +198,36 @@
         } catch (_) {}
       }
 
+      const params = new URLSearchParams(window.location.search);
+      const isEn = (() => {
+        const qp = String(params.get('lang') || '').toLowerCase();
+        if (qp === 'en' || qp === 'ru') return qp === 'en';
+        try {
+          const saved = localStorage.getItem('lainy_lang');
+          if (saved === 'en' || saved === 'ru') return saved === 'en';
+        } catch (_) {}
+        return String(navigator.language || '').toLowerCase().startsWith('en');
+      })();
+      if (isEn) {
+        document.documentElement.lang = 'en';
+        document.title = 'Lainy Anime Tracker — Ad';
+        const adBadge = document.getElementById('adBadge');
+        const adTitle = document.getElementById('adPlaceholderTitle');
+        const adDesc = document.getElementById('adPlaceholderDesc');
+        const adFooter = document.getElementById('adFooterNote');
+        if (adBadge) adBadge.textContent = 'Ad • Yandex Ad Network';
+        if (adTitle) adTitle.textContent = 'Preparing episode...';
+        if (adDesc) adDesc.textContent = 'Playback will start automatically once the timer finishes.';
+        if (adFooter) adFooter.textContent = 'Premium subscription removes pre-roll ads';
+        if (premiumBtn) premiumBtn.textContent = 'Remove ads with Premium';
+      }
+
       function finish() {
         if (finished) return;
         finished = true;
         clearInterval(interval);
         progressFill.style.width = '100%';
-        timerPill.textContent = 'Запуск серии...';
+        timerPill.textContent = isEn ? 'Starting episode...' : 'Запуск серии...';
         notifyParent({ __lainyPrerollDone: true });
       }
 
@@ -213,7 +237,9 @@
         if (left <= 0) {
           finish();
         } else {
-          timerPill.textContent = 'Переход к серии через ' + left + ' с...';
+          timerPill.textContent = isEn
+            ? ('Starting episode in ' + left + ' s...')
+            : ('Переход к серии через ' + left + ' с...');
         }
       }
 
@@ -227,7 +253,6 @@
         notifyParent({ __lainyOpenProfile: true });
       });
 
-      const params = new URLSearchParams(window.location.search);
       const blockId = params.get('blockId') || 'R-A-20655289-1';
 
       window.yaContextCb.push(function () {

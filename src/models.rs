@@ -19,10 +19,10 @@ pub fn normalize_status(status: &str) -> String {
 
 pub fn status_label(status: &str) -> &'static str {
     match status {
-        STATUS_WATCHING => "Смотрю",
-        STATUS_PLANNED => "В планах",
-        STATUS_DROPPED => "Брошено",
-        _ => "Просмотрено",
+        STATUS_WATCHING => crate::i18n::tr("Смотрю", "Watching"),
+        STATUS_PLANNED => crate::i18n::tr("В планах", "Planned"),
+        STATUS_DROPPED => crate::i18n::tr("Брошено", "Dropped"),
+        _ => crate::i18n::tr("Просмотрено", "Completed"),
     }
 }
 
@@ -290,15 +290,22 @@ impl AnimeEpisode {
 
 impl AnimeRelease {
     pub fn display_title(&self) -> &str {
+        if crate::i18n::is_en() {
+            if let Some(eng) = &self.name.english {
+                if !eng.trim().is_empty() {
+                    return eng;
+                }
+            }
+        }
         if !self.name.main.trim().is_empty() {
             &self.name.main
         } else if let Some(eng) = &self.name.english {
             if !eng.trim().is_empty() {
                 return eng;
             }
-            "Без названия"
+            crate::i18n::tr("Без названия", "Untitled")
         } else {
-            "Без названия"
+            crate::i18n::tr("Без названия", "Untitled")
         }
     }
 
@@ -497,6 +504,17 @@ impl Default for WatchedEntry {
 impl WatchedEntry {
     pub fn effective_total_episodes(&self) -> u32 {
         self.total_episodes.max(self.episodes_total.unwrap_or(0))
+    }
+
+    pub fn localized_title(&self) -> &str {
+        if crate::i18n::is_en() {
+            if let Some(eng) = &self.english_title {
+                if !eng.trim().is_empty() {
+                    return eng;
+                }
+            }
+        }
+        &self.title
     }
 
     pub fn effective_position_sec(&self) -> u32 {

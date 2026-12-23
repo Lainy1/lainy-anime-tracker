@@ -2,6 +2,7 @@ package com.aniliberty.tracker
 
 import android.content.Context
 import android.util.Log
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -200,7 +201,9 @@ data class UserProfile(
     val watchStreakDays: Int = 0,
     val lastWatchDate: String = "",
     val accentTheme: String = "default",
-    val avatarFrame: String = "none"
+    val avatarFrame: String = "none",
+    val friendCode: String = "",
+    val language: String = ""
 ) {
     fun expiresAtMs(): Long = normalizeTimestampMs(expiresAt)
 
@@ -304,7 +307,7 @@ object FirebaseClient {
         val noQuery = raw.replace(Regex("(https?://[^\\s\"')>]+?)\\?[^\\s\"')>,;]+"), "$1")
             .replace(Regex("(?i)\\?key=[^\\s\"')>&,;]+"), "")
             .replace(Regex("AIza[0-9A-Za-z_\\-]+"), "[hidden]")
-        return noQuery
+        return I18n.t(noQuery)
     }
 
     fun isNetworkError(err: String): Boolean {
@@ -697,8 +700,30 @@ object FirebaseClient {
             }
         }
 
-        // 2. Delete user's Firestore document `users/{uid}` (ignore 404/403 so Auth deletion still completes)
+        // 1b. Delete public `/friend_codes/{code}` document if assigned
         val docUrl = firestoreDocUrl(active.userId)
+        val docGetRes = authed(active, docUrl, "GET")
+        if (docGetRes is ApiResult.Ok) {
+            active = docGetRes.value.first
+            val (gSt, gBody) = docGetRes.value.second
+            if (gSt == 200) {
+                try {
+                    val codeRaw = JSONObject(gBody)
+                        .optJSONObject("fields")
+                        ?.optJSONObject("friend_code")
+                        ?.optString("stringValue", "")
+                        .orEmpty()
+                    val code = normalizeFriendCode(codeRaw)
+                    if (isValidFriendCode(code)) {
+                        val delFc = authed(active, friendCodeDocUrl(code), "DELETE")
+                        if (delFc is ApiResult.Ok) active = delFc.value.first
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        // 2. Delete user's Firestore document `users/{uid}` (ignore 404/403 so Auth deletion still completes)
         val docDelRes = authed(active, docUrl, "DELETE")
         if (docDelRes is ApiResult.Err) return docDelRes
         val (sAfterDoc, fsResp) = (docDelRes as ApiResult.Ok).value
@@ -777,7 +802,13 @@ object FirebaseClient {
             watchStreakDays = long("watch_streak_days").toInt().coerceAtLeast(0),
             lastWatchDate = str("last_watch_date"),
             accentTheme = str("accent_theme").ifBlank { "default" },
-            avatarFrame = str("avatar_frame").ifBlank { "none" }
+            avatarFrame = str("avatar_frame").ifBlank { "none" },
+            friendCode = normalizeFriendCode(
+                str("friend_code").ifBlank {
+                    long("friend_code").takeIf { it > 0L }?.toString().orEmpty()
+                }
+            ),
+            language = str("language")
         )
     }
 
@@ -1700,6 +1731,7 @@ object FirebaseClient {
         val lastSeen = long(fields, "last_seen").let { if (it > 0L) it else long(fields, "updated_at") }
         return FriendProfile(
             uid = uid,
+            friendCode = prof.friendCode,
             nickname = prof.nickname,
             email = str(fields, "email"),
             avatarB64 = prof.avatarB64,
@@ -1718,75 +1750,442 @@ object FirebaseClient {
         )
     }
 
-    fun searchUsersForFriends(session: AuthSession, rawQuery: String): ApiResult<Pair<AuthSession, List<FriendProfile>>> {
-        val q = rawQuery.trim().lowercase()
-        if (q.isEmpty()) return ApiResult.Ok(session to emptyList())
-        val url = "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents:runQuery"
+    private val secureRandom = java.security.SecureRandom()
+    private val friendCodeLock = Any()
 
-        fun runQuery(whereObj: JSONObject, sess: AuthSession): ApiResult<Pair<AuthSession, List<FriendProfile>>> {
-            val query = JSONObject().put(
-                "structuredQuery", JSONObject()
-                    .put("from", org.json.JSONArray().put(JSONObject().put("collectionId", "users")))
-                    .put("where", whereObj)
-                    .put("limit", 15)
-            ).toString()
-            val (s, resp) = when (val r = authed(sess, url, "POST", query)) {
+    private fun friendCodeDocUrl(code: String): String =
+        "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents/friend_codes/$code"
+
+    private fun firestoreCommitUrl(): String =
+        "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents:commit"
+
+    private fun docResourceName(relativePath: String): String =
+        "projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents/$relativePath"
+
+    private fun isFirestorePreconditionError(status: Int, body: String): Boolean {
+        if (status == 409 || status == 412) return true
+        if (status == 400) {
+            val low = body.lowercase()
+            return low.contains("failed_precondition")
+                || low.contains("already_exists")
+                || low.contains("already exists")
+                || low.contains("precondition")
+                || low.contains("aborted")
+                || low.contains("updatetime")
+                || low.contains("update_time")
+        }
+        return false
+    }
+
+    private sealed class RemoteUserDocState {
+        object NotFound : RemoteUserDocState()
+        data class Exists(val updateTime: String, val profile: UserProfile) : RemoteUserDocState()
+    }
+
+    private fun fetchUserDocState(session: AuthSession): ApiResult<Pair<AuthSession, RemoteUserDocState>> {
+        val (s, resp) = when (val r = authed(session, docUrlFor(session.userId), "GET")) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first == 404) return ApiResult.Ok(s to RemoteUserDocState.NotFound)
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return try {
+            val doc = JSONObject(resp.second)
+            val updateTime = doc.optString("updateTime", "").trim()
+            val profile = parseProfile(doc.optJSONObject("fields"))
+            ApiResult.Ok(s to RemoteUserDocState.Exists(updateTime, profile))
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка разбора профиля: ${e.message}")
+        }
+    }
+
+    private fun chatDocUrl(chatId: String): String =
+        "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents/chats/$chatId"
+
+    private fun chatMessagesUrl(chatId: String): String =
+        "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents/chats/$chatId/messages"
+
+    private fun releaseCommentsUrl(releaseKey: String): String =
+        "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents/release_comments/$releaseKey/comments"
+
+    fun normalizeFriendCode(raw: String): String =
+        raw.filter { it in '0'..'9' }
+
+    fun isValidFriendCode(code: String): Boolean =
+        code.length == 8 && code.all { it in '0'..'9' }
+
+    fun generateFriendCode(): String =
+        (10_000_000 + secureRandom.nextInt(90_000_000)).toString()
+
+    private fun buildFriendCodeFields(uid: String, code: String, profile: UserProfile): JSONObject {
+        val isPrem = profile.isActive()
+        val frame = if (isPrem) profile.effectiveAvatarFrame() else "none"
+        return JSONObject().apply {
+            put("uid", JSONObject().put("stringValue", uid))
+            put("friend_code", JSONObject().put("stringValue", code))
+            put("nickname", JSONObject().put("stringValue", profile.nickname.trim()))
+            put("avatar", JSONObject().put("stringValue", profile.avatarB64))
+            put("avatar_url", JSONObject().put("stringValue", ""))
+            put("is_premium", JSONObject().put("booleanValue", isPrem))
+            put("avatar_frame", JSONObject().put("stringValue", frame))
+            put("updated_at", JSONObject().put("integerValue", nowUnix().toString()))
+        }
+    }
+
+    private fun buildFriendCodePayload(uid: String, code: String, profile: UserProfile): String =
+        JSONObject().put("fields", buildFriendCodeFields(uid, code, profile)).toString()
+
+    fun syncFriendCodeProfile(session: AuthSession, profile: UserProfile): ApiResult<AuthSession> {
+        val code = normalizeFriendCode(profile.friendCode)
+        if (!isValidFriendCode(code)) return ApiResult.Ok(session)
+        val payload = buildFriendCodePayload(session.userId, code, profile)
+        val url = "${friendCodeDocUrl(code)}?currentDocument.exists=true"
+        val (s, resp) = when (val r = authed(session, url, "PATCH", payload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first == 404) return ApiResult.Ok(s)
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return ApiResult.Ok(s)
+    }
+
+    fun ensureFriendCode(session: AuthSession, profile: UserProfile): ApiResult<Pair<AuthSession, String>> {
+        synchronized(friendCodeLock) {
+            var active = when (val r = ensureFreshSession(session)) {
                 is ApiResult.Ok -> r.value
                 is ApiResult.Err -> return r
             }
-            if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
-            val out = ArrayList<FriendProfile>()
-            try {
-                val arr = org.json.JSONArray(resp.second)
-                for (i in 0 until arr.length()) {
-                    val doc = arr.optJSONObject(i)?.optJSONObject("document") ?: continue
-                    val uid = doc.optString("name", "").substringAfterLast('/')
-                    if (uid.isBlank() || uid == s.userId) continue
-                    out.add(parseFriendUserDoc(uid, doc.optJSONObject("fields"), "", 0L))
+            val commitUrl = firestoreCommitUrl()
+            for (attempt in 0 until 8) {
+                val (s1, state) = when (val r = fetchUserDocState(active)) {
+                    is ApiResult.Ok -> r.value
+                    is ApiResult.Err -> return r
                 }
-            } catch (e: Exception) {
-                return ApiResult.Err("Ошибка разбора поиска: ${e.message}")
-            }
-            return ApiResult.Ok(s to out)
-        }
+                active = s1
 
-        val whereClause = if (q.contains("@")) {
-            JSONObject().put(
-                "fieldFilter", JSONObject()
-                    .put("field", JSONObject().put("fieldPath", "email"))
-                    .put("op", "EQUAL")
-                    .put("value", JSONObject().put("stringValue", q))
-            )
-        } else {
-            JSONObject().put(
-                "compositeFilter", JSONObject()
-                    .put("op", "AND")
-                    .put("filters", org.json.JSONArray().apply {
-                        put(JSONObject().put("fieldFilter", JSONObject()
-                            .put("field", JSONObject().put("fieldPath", "nickname_lower"))
-                            .put("op", "GREATER_THAN_OR_EQUAL")
-                            .put("value", JSONObject().put("stringValue", q))))
-                        put(JSONObject().put("fieldFilter", JSONObject()
-                            .put("field", JSONObject().put("fieldPath", "nickname_lower"))
-                            .put("op", "LESS_THAN_OR_EQUAL")
-                            .put("value", JSONObject().put("stringValue", "$q\uf8ff"))))
+                val existingUpdateTime: String?
+                val effectiveProfile: UserProfile
+                when (state) {
+                    is RemoteUserDocState.Exists -> {
+                        val remoteCode = normalizeFriendCode(state.profile.friendCode)
+                        if (isValidFriendCode(remoteCode)) {
+                            return ApiResult.Ok(active to remoteCode)
+                        }
+                        if (state.updateTime.isBlank()) {
+                            return ApiResult.Err("Firestore не вернул updateTime документа пользователя.")
+                        }
+                        effectiveProfile = state.profile.copy(
+                            nickname = state.profile.nickname.ifBlank { profile.nickname },
+                            avatarB64 = state.profile.avatarB64.ifBlank { profile.avatarB64 }
+                        )
+                        existingUpdateTime = state.updateTime
+                    }
+                    RemoteUserDocState.NotFound -> {
+                        effectiveProfile = profile
+                        existingUpdateTime = null
+                    }
+                }
+
+                val candidate = generateFriendCode()
+                val userWrite = JSONObject().apply {
+                    put("update", JSONObject().apply {
+                        put("name", docResourceName("users/${active.userId}"))
+                        put("fields", JSONObject().apply {
+                            put("friend_code", JSONObject().put("stringValue", candidate))
+                        })
                     })
-            )
+                    if (existingUpdateTime != null) {
+                        put("updateMask", JSONObject().apply {
+                            put("fieldPaths", JSONArray().put("friend_code"))
+                        })
+                        put("currentDocument", JSONObject().apply {
+                            put("updateTime", existingUpdateTime)
+                        })
+                    } else {
+                        put("currentDocument", JSONObject().apply {
+                            put("exists", false)
+                        })
+                    }
+                }
+                val fcWrite = JSONObject().apply {
+                    put("update", JSONObject().apply {
+                        put("name", docResourceName("friend_codes/$candidate"))
+                        put("fields", buildFriendCodeFields(active.userId, candidate, effectiveProfile))
+                    })
+                    put("currentDocument", JSONObject().apply {
+                        put("exists", false)
+                    })
+                }
+                val commitPayload = JSONObject().apply {
+                    put("writes", JSONArray().put(userWrite).put(fcWrite))
+                }.toString()
+
+                val res = authed(active, commitUrl, "POST", commitPayload)
+                if (res is ApiResult.Err) return res
+                val (s2, resp) = (res as ApiResult.Ok).value
+                active = s2
+                if (resp.first < 400) {
+                    return ApiResult.Ok(active to candidate)
+                }
+                if (isFirestorePreconditionError(resp.first, resp.second)) {
+                    try {
+                        Thread.sleep(150L * (attempt + 1))
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
+                return ApiResult.Err(translateFirebaseError(resp.second))
+            }
+            return ApiResult.Err("Не удалось сгенерировать уникальный код друга.")
         }
+    }
 
-        val first = runQuery(whereClause, session)
-        if (first is ApiResult.Err) return first
-        val (s1, list1) = (first as ApiResult.Ok).value
-        if (list1.isNotEmpty() || q.contains("@")) return ApiResult.Ok(s1 to list1)
+    /** Exact-match lookup by 8-digit `friend_code` (never lists `/users`). */
+    fun searchUsersForFriends(session: AuthSession, rawQuery: String): ApiResult<Pair<AuthSession, List<FriendProfile>>> {
+        val code = normalizeFriendCode(rawQuery)
+        if (code.isEmpty()) return ApiResult.Ok(session to emptyList())
+        if (!isValidFriendCode(code)) {
+            return ApiResult.Err("Введите ровно 8 цифр кода друга.")
+        }
+        val (s, resp) = when (val r = authed(session, friendCodeDocUrl(code), "GET")) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first == 404) return ApiResult.Ok(s to emptyList())
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return try {
+            val fields = JSONObject(resp.second).optJSONObject("fields") ?: return ApiResult.Ok(s to emptyList())
+            val uid = fields.optJSONObject("uid")?.optString("stringValue", "").orEmpty()
+            if (uid.isBlank()) return ApiResult.Ok(s to emptyList())
+            if (uid == s.userId) return ApiResult.Err("Это ваш собственный код друга.")
+            val isPrem = parseFirestoreBool(fields.optJSONObject("is_premium"))
+            val found = FriendProfile(
+                uid = uid,
+                friendCode = fields.optJSONObject("friend_code")?.optString("stringValue", code).orEmpty().ifBlank { code },
+                nickname = fields.optJSONObject("nickname")?.optString("stringValue", "").orEmpty(),
+                avatarB64 = fields.optJSONObject("avatar")?.optString("stringValue", "").orEmpty(),
+                avatarUrl = fields.optJSONObject("avatar_url")?.optString("stringValue", "").orEmpty(),
+                isPremium = isPrem,
+                avatarFrame = if (isPrem) {
+                    fields.optJSONObject("avatar_frame")?.optString("stringValue", "none").orEmpty().ifBlank { "none" }
+                } else "none",
+                lastSeen = parseFirestoreLong(fields.optJSONObject("updated_at"))
+            )
+            ApiResult.Ok(s to listOf(found))
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка разбора кода друга: ${e.message}")
+        }
+    }
 
-        // Fallback exact nickname match for accounts without nickname_lower
-        val fbWhere = JSONObject().put(
-            "fieldFilter", JSONObject()
-                .put("field", JSONObject().put("fieldPath", "nickname"))
-                .put("op", "EQUAL")
-                .put("value", JSONObject().put("stringValue", rawQuery.trim()))
+    fun chatIdForUsers(uidA: String, uidB: String): String =
+        if (uidA <= uidB) "${uidA}_$uidB" else "${uidB}_$uidA"
+
+    fun fetchChatMessages(session: AuthSession, friendUid: String): ApiResult<Pair<AuthSession, List<ChatMessage>>> {
+        val chatId = chatIdForUsers(session.userId, friendUid)
+        val (s, resp) = when (val r = authed(session, "${chatMessagesUrl(chatId)}?pageSize=100", "GET")) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first == 404) return ApiResult.Ok(s to emptyList())
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return try {
+            val docs = JSONObject(resp.second).optJSONArray("documents")
+            val out = ArrayList<ChatMessage>()
+            if (docs != null) {
+                for (i in 0 until docs.length()) {
+                    val doc = docs.optJSONObject(i) ?: continue
+                    val id = doc.optString("name", "").substringAfterLast('/')
+                    val fields = doc.optJSONObject("fields") ?: continue
+                    val text = fields.optJSONObject("text")?.optString("stringValue", "").orEmpty()
+                    if (text.isEmpty()) continue
+                    out.add(
+                        ChatMessage(
+                            id = id,
+                            senderUid = fields.optJSONObject("sender_uid")?.optString("stringValue", "").orEmpty(),
+                            senderName = fields.optJSONObject("sender_name")?.optString("stringValue", "").orEmpty(),
+                            text = text,
+                            createdAt = parseFirestoreLong(fields.optJSONObject("created_at"))
+                        )
+                    )
+                }
+            }
+            out.sortBy { it.createdAt }
+            ApiResult.Ok(s to out)
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка разбора сообщений: ${e.message}")
+        }
+    }
+
+    fun sendChatMessage(
+        session: AuthSession,
+        friendUid: String,
+        senderName: String,
+        rawText: String
+    ): ApiResult<Pair<AuthSession, ChatMessage>> {
+        val text = rawText.trim()
+        if (text.isEmpty()) return ApiResult.Err("Введите текст сообщения.")
+        if (text.length > 1000) return ApiResult.Err("Сообщение не должно превышать 1000 символов.")
+        val chatId = chatIdForUsers(session.userId, friendUid)
+        val nowMs = System.currentTimeMillis()
+        val cleanName = senderName.trim().take(64)
+        val payload = JSONObject().put("fields", JSONObject().apply {
+            put("sender_uid", JSONObject().put("stringValue", session.userId))
+            put("sender_name", JSONObject().put("stringValue", cleanName))
+            put("text", JSONObject().put("stringValue", text))
+            put("created_at", JSONObject().put("integerValue", nowMs.toString()))
+        }).toString()
+        val (s1, resp) = when (val r = authed(session, chatMessagesUrl(chatId), "POST", payload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        val createdId = try {
+            JSONObject(resp.second).optString("name", "").substringAfterLast('/')
+        } catch (_: Exception) { "" }
+        var active = s1
+        val (p0, p1) = if (active.userId <= friendUid) active.userId to friendUid else friendUid to active.userId
+        val metaPayload = JSONObject().put("fields", JSONObject().apply {
+            put("participants", JSONObject().put("arrayValue", JSONObject().put(
+                "values", org.json.JSONArray()
+                    .put(JSONObject().put("stringValue", p0))
+                    .put(JSONObject().put("stringValue", p1))
+            )))
+            put("last_message", JSONObject().put("stringValue", text.take(120)))
+            put("last_sender_uid", JSONObject().put("stringValue", active.userId))
+            put("last_message_at", JSONObject().put("integerValue", nowMs.toString()))
+            put("updated_at", JSONObject().put("integerValue", nowMs.toString()))
+        }).toString()
+        val metaRes = authed(active, chatDocUrl(chatId), "PATCH", metaPayload)
+        if (metaRes is ApiResult.Ok) active = metaRes.value.first
+        return ApiResult.Ok(
+            active to ChatMessage(
+                id = createdId,
+                senderUid = session.userId,
+                senderName = cleanName,
+                text = text,
+                createdAt = nowMs
+            )
         )
-        return runQuery(fbWhere, s1)
+    }
+
+    /** Strictly scopes comments to a single season/release. */
+    fun releaseCommentKey(release: AnimeRelease): String? {
+        val sh = release.effectiveShikimoriId()
+        if (sh != null && sh > 0L) return "shiki_$sh"
+        if (release.source == AnimeSource.AniLiberty && release.id > 0L) return "al_${release.id}"
+        return null
+    }
+
+    fun fetchReleaseComments(
+        session: AuthSession?,
+        releaseKey: String
+    ): ApiResult<Pair<AuthSession?, List<ReleaseComment>>> {
+        val cleanKey = releaseKey.trim()
+        if (cleanKey.isEmpty()) return ApiResult.Ok(session to emptyList())
+        val url = "${releaseCommentsUrl(cleanKey)}?pageSize=100"
+        val (nextSess, status, body) = if (session != null) {
+            when (val r = authed(session, url, "GET")) {
+                is ApiResult.Ok -> Triple(r.value.first, r.value.second.first, r.value.second.second)
+                is ApiResult.Err -> return r
+            }
+        } else {
+            when (val r = executeHttp(url, "GET")) {
+                is ApiResult.Ok -> Triple(null, r.value.first, r.value.second)
+                is ApiResult.Err -> return r
+            }
+        }
+        if (status == 404) return ApiResult.Ok(nextSess to emptyList())
+        if (status >= 400) return ApiResult.Err(translateFirebaseError(body))
+        return try {
+            val docs = JSONObject(body).optJSONArray("documents")
+            val out = ArrayList<ReleaseComment>()
+            if (docs != null) {
+                for (i in 0 until docs.length()) {
+                    val doc = docs.optJSONObject(i) ?: continue
+                    val id = doc.optString("name", "").substringAfterLast('/')
+                    val fields = doc.optJSONObject("fields") ?: continue
+                    val docKey = fields.optJSONObject("release_key")?.optString("stringValue", "").orEmpty()
+                    if (docKey != cleanKey) continue
+                    val text = fields.optJSONObject("text")?.optString("stringValue", "").orEmpty()
+                    if (text.isEmpty()) continue
+                    out.add(
+                        ReleaseComment(
+                            id = id,
+                            releaseKey = docKey,
+                            authorUid = fields.optJSONObject("author_uid")?.optString("stringValue", "").orEmpty(),
+                            authorName = fields.optJSONObject("author_name")?.optString("stringValue", "").orEmpty().ifBlank { "Аноним" },
+                            authorAvatar = fields.optJSONObject("author_avatar")?.optString("stringValue", "").orEmpty(),
+                            authorPremium = parseFirestoreBool(fields.optJSONObject("author_premium")),
+                            text = text,
+                            createdAt = parseFirestoreLong(fields.optJSONObject("created_at"))
+                        )
+                    )
+                }
+            }
+            out.sortByDescending { it.createdAt }
+            ApiResult.Ok(nextSess to out)
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка разбора комментариев: ${e.message}")
+        }
+    }
+
+    fun postReleaseComment(
+        session: AuthSession,
+        profile: UserProfile,
+        releaseKey: String,
+        rawText: String
+    ): ApiResult<Pair<AuthSession, ReleaseComment>> {
+        val cleanKey = releaseKey.trim()
+        if (cleanKey.isEmpty()) return ApiResult.Err("Не определён идентификатор сезона.")
+        val text = rawText.trim()
+        if (text.isEmpty()) return ApiResult.Err("Введите текст комментария.")
+        if (text.length > 1000) return ApiResult.Err("Комментарий не должен превышать 1000 символов.")
+        val nowMs = System.currentTimeMillis()
+        val authorName = profile.nickname.trim().take(64).ifEmpty {
+            if (isValidFriendCode(profile.friendCode)) "ID ${profile.friendCode.trim()}" else "Пользователь"
+        }
+        val authorAvatar = if (profile.avatarB64.length <= 64) profile.avatarB64 else ""
+        val authorPremium = profile.isActive()
+        val payload = JSONObject().put("fields", JSONObject().apply {
+            put("release_key", JSONObject().put("stringValue", cleanKey))
+            put("author_uid", JSONObject().put("stringValue", session.userId))
+            put("author_name", JSONObject().put("stringValue", authorName))
+            put("author_avatar", JSONObject().put("stringValue", authorAvatar))
+            put("author_premium", JSONObject().put("booleanValue", authorPremium))
+            put("text", JSONObject().put("stringValue", text))
+            put("created_at", JSONObject().put("integerValue", nowMs.toString()))
+        }).toString()
+        val (s, resp) = when (val r = authed(session, releaseCommentsUrl(cleanKey), "POST", payload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        val createdId = try {
+            JSONObject(resp.second).optString("name", "").substringAfterLast('/')
+        } catch (_: Exception) { "" }
+        return ApiResult.Ok(
+            s to ReleaseComment(
+                id = createdId,
+                releaseKey = cleanKey,
+                authorUid = session.userId,
+                authorName = authorName,
+                authorAvatar = authorAvatar,
+                authorPremium = authorPremium,
+                text = text,
+                createdAt = nowMs
+            )
+        )
+    }
+
+    fun deleteReleaseComment(session: AuthSession, releaseKey: String, commentId: String): ApiResult<AuthSession> {
+        val url = "${releaseCommentsUrl(releaseKey.trim())}/${commentId.trim()}"
+        val (s, resp) = when (val r = authed(session, url, "DELETE")) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400 && resp.first != 404) return ApiResult.Err(translateFirebaseError(resp.second))
+        return ApiResult.Ok(s)
     }
 
     fun fetchFriendsList(session: AuthSession): ApiResult<Pair<AuthSession, List<FriendProfile>>> {
@@ -1993,8 +2392,28 @@ data class FriendWatchingItem(
     val source: String = "AniLiberty"
 )
 
+data class ChatMessage(
+    val id: String = "",
+    val senderUid: String = "",
+    val senderName: String = "",
+    val text: String = "",
+    val createdAt: Long = 0L
+)
+
+data class ReleaseComment(
+    val id: String = "",
+    val releaseKey: String = "",
+    val authorUid: String = "",
+    val authorName: String = "",
+    val authorAvatar: String = "",
+    val authorPremium: Boolean = false,
+    val text: String = "",
+    val createdAt: Long = 0L
+)
+
 data class FriendProfile(
     val uid: String = "",
+    val friendCode: String = "",
     val nickname: String = "",
     val email: String = "",
     val avatarB64: String = "",
@@ -2011,6 +2430,9 @@ data class FriendProfile(
     val avatarFrame: String = "none",
     val watchStreakDays: Int = 0
 ) {
-    fun displayName(): String = nickname.trim().ifEmpty { email.trim().ifEmpty { uid } }
+    fun displayName(): String = nickname.trim().ifEmpty {
+        friendCode.trim().takeIf { FirebaseClient.isValidFriendCode(it) }
+            ?: email.trim().ifEmpty { "Пользователь" }
+    }
     fun isOnlineRecently(): Boolean = lastSeen > 0L && (nowUnix() - lastSeen) <= 900L
 }
