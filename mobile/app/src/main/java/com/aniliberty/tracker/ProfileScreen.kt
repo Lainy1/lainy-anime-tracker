@@ -366,7 +366,7 @@ class ProfileScreen(
 ) {
     companion object {
         const val MINIAPP_URL = "https://lainy1.github.io/lainy-anime-tracker/miniapp/"
-        const val PRIVACY_POLICY_URL = "https://lainy1.github.io/lainy-anime-tracker/privacy.html"
+        const val PRIVACY_POLICY_URL = "https://lainytracker.ru/privacy.html"
     }
 
     private data class Plan(val key: String, val title: String, val price: String, val oldPrice: String?, val badge: String?, val days: Int)
