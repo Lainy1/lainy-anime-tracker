@@ -357,7 +357,12 @@ class ProfileScreen(
     private val requestAdmin2FA: (onVerified: (String) -> Unit, onCancelled: () -> Unit) -> Unit,
     private val onProfileSyncFinished: ((UserProfile, Boolean) -> Unit)? = null,
     private val onSnowChanged: (Boolean) -> Unit = {},
-    private val onLanguageChanged: () -> Unit = {}
+    private val onLanguageChanged: () -> Unit = {},
+    private val onDownloadsTestersChanged: (DownloadsTestersConfig) -> Unit = {},
+    private val getDownloadsTesters: () -> DownloadsTestersConfig = { DownloadsTestersConfig() },
+    private val isDownloadsAllowedForUser: () -> Boolean = { false },
+    private val onManualCheckUpdates: () -> Unit = {},
+    private val onRequestCleanupWatched: () -> Unit = {}
 ) {
     companion object {
         const val MINIAPP_URL = "https://lainy1.github.io/lainy-anime-tracker/miniapp/"
@@ -396,6 +401,16 @@ class ProfileScreen(
     private lateinit var hideWatchingSwitch: Switch
     private lateinit var snowSwitch: Switch
     private var updatingSnowSwitch = false
+    private lateinit var localNotifySwitch: Switch
+    private var updatingLocalNotifySwitch = false
+    private lateinit var autoDelWatchedSwitch: Switch
+    private var updatingAutoDelWatchedSwitch = false
+    private lateinit var autoDelWatchedWrap: LinearLayout
+    private lateinit var cleanupWatchedBtn: TextView
+    private var testersBox: LinearLayout? = null
+    private var testersNoticeText: TextView? = null
+    private var testersListCol: LinearLayout? = null
+    private var testersBusy = false
     private lateinit var notifyEpisodesSwitch: Switch
     private lateinit var tgIdEdit: EditText
     private lateinit var promoCodeEdit: EditText
@@ -686,6 +701,69 @@ class ProfileScreen(
             text("Показывать анимацию снега поверх интерфейса.", 11.5f, "#94A3B8"),
             lp(3)
         )
+
+        // v2.3.1: Local new-episode notifications toggle
+        val localNotifyRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        localNotifyRow.addView(
+            text("🔔 Уведомления о новых сериях", 13f, "#DCE6FA").apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        localNotifySwitch = Switch(activity).apply {
+            isChecked = Storage.loadLocalNewEpisodeNotify(activity)
+            setOnCheckedChangeListener { _, isChecked ->
+                if (!updatingLocalNotifySwitch) {
+                    Storage.saveLocalNewEpisodeNotify(activity, isChecked)
+                }
+            }
+        }
+        localNotifyRow.addView(localNotifySwitch)
+        settingsCard.addView(localNotifyRow, lp(10))
+
+        // v2.3.1: Auto-cleanup watched episodes (visible only when Downloads allowed)
+        autoDelWatchedWrap = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (isDownloadsAllowedForUser()) View.VISIBLE else View.GONE
+        }
+        val autoDelRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        autoDelRow.addView(
+            text("Автоудаление просмотренных серий", 13f, "#DCE6FA").apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        autoDelWatchedSwitch = Switch(activity).apply {
+            isChecked = Storage.loadAutoDeleteWatchedDownloads(activity)
+            setOnCheckedChangeListener { _, isChecked ->
+                if (!updatingAutoDelWatchedSwitch) {
+                    Storage.saveAutoDeleteWatchedDownloads(activity, isChecked)
+                }
+            }
+        }
+        autoDelRow.addView(autoDelWatchedSwitch)
+        autoDelWatchedWrap.addView(autoDelRow, lp(8))
+        cleanupWatchedBtn = text("🧹 Удалить просмотренное", 12.5f, "#FCA5A5", true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(Color.parseColor("#30161C"), 8, Color.parseColor("#82303C"))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setOnClickListener { onRequestCleanupWatched() }
+        }
+        autoDelWatchedWrap.addView(cleanupWatchedBtn, lp(6))
+        settingsCard.addView(autoDelWatchedWrap, lp(4))
+
+        // v2.3.1: Manual GitHub update check button
+        val checkUpdBtn = text("🔄 Проверить обновления", 12.5f, "#A0F8FF", true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(Color.parseColor("#142C3A"), 8, Color.parseColor("#00B4D8"))
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            setOnClickListener { onManualCheckUpdates() }
+        }
+        settingsCard.addView(checkUpdBtn, lp(10))
         content.addView(settingsCard, lp(12))
 
         // Privacy setting card ("Watching now" status) temporarily hidden.
@@ -1187,6 +1265,17 @@ class ProfileScreen(
             snowSwitch.isChecked = I18n.isSnowEnabled()
             updatingSnowSwitch = false
         }
+        if (::localNotifySwitch.isInitialized) {
+            updatingLocalNotifySwitch = true
+            localNotifySwitch.isChecked = Storage.loadLocalNewEpisodeNotify(activity)
+            updatingLocalNotifySwitch = false
+        }
+        if (::autoDelWatchedWrap.isInitialized) {
+            autoDelWatchedWrap.visibility = if (isDownloadsAllowedForUser()) View.VISIBLE else View.GONE
+            updatingAutoDelWatchedSwitch = true
+            autoDelWatchedSwitch.isChecked = Storage.loadAutoDeleteWatchedDownloads(activity)
+            updatingAutoDelWatchedSwitch = false
+        }
         I18n.applyToViewTree(content)
         emailText.text = if (s != null) I18n.t("Почта: ${s.email}") else I18n.t("Вы не вошли в аккаунт — войдите, чтобы сохранять профиль в облаке")
         if (::friendCodeText.isInitialized) {
@@ -1218,6 +1307,18 @@ class ProfileScreen(
         } else if (!isAdmin && adminBox != null) {
             adminContainer.removeView(adminBox)
             adminBox = null
+        }
+        if (isAdmin && testersBox == null) {
+            testersBox = buildDownloadsTestersPanel().also { adminContainer.addView(it, lp(12)) }
+            I18n.applyToViewTree(testersBox)
+            refreshDownloadsTestersList()
+        } else if (isAdmin && testersBox != null) {
+            refreshDownloadsTestersList()
+        } else if (!isAdmin && testersBox != null) {
+            adminContainer.removeView(testersBox)
+            testersBox = null
+            testersListCol = null
+            testersNoticeText = null
         }
         logoutBtn.visibility = if (s != null) View.VISIBLE else View.GONE
         deleteAccountBtn.visibility = if (s != null) View.VISIBLE else View.GONE
@@ -1743,6 +1844,201 @@ class ProfileScreen(
     }
 
     // ------------------------------------------------------------ admin
+
+    private fun buildDownloadsTestersPanel(): LinearLayout {
+        val box = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#121A28"), 14, Color.parseColor("#00B4D8"))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        box.addView(text("🧪 Тестировщики загрузок", 14f, "#A0F8FF", true))
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val codeEt = EditText(activity).apply {
+            hint = I18n.tr("Код друга (8 цифр)", "Friend code (8 digits)")
+            isSingleLine = true
+            setTextColor(Color.parseColor("#F0F6FF"))
+            setHintTextColor(Color.parseColor("#64748B"))
+            textSize = 13f
+            background = rounded(Color.parseColor("#0B0F19"), 8, Color.parseColor("#334155"))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val addBtn = text(I18n.tr("Добавить", "Add"), 12.5f, "#0B0F19", true).apply {
+            background = rounded(Color.parseColor("#00E5FF"), 8)
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+        }
+        row.addView(codeEt)
+        row.addView(addBtn)
+        box.addView(row, lp(8))
+
+        val noticeTv = text("", 11.5f, "#94A3B8").apply { visibility = View.GONE }
+        testersNoticeText = noticeTv
+        box.addView(noticeTv, lp(4))
+
+        val listCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        testersListCol = listCol
+        box.addView(listCol, lp(6))
+
+        addBtn.setOnClickListener {
+            val s = getSession() ?: return@setOnClickListener
+            if (testersBusy) return@setOnClickListener
+            val code = FirebaseClient.normalizeFriendCode(codeEt.text?.toString().orEmpty())
+            if (!FirebaseClient.isValidFriendCode(code)) {
+                noticeTv.setTextColor(Color.parseColor("#F87171"))
+                noticeTv.text = I18n.tr("Код друга должен состоять из 8 цифр.", "Friend code must be 8 digits.")
+                noticeTv.visibility = View.VISIBLE
+                return@setOnClickListener
+            }
+            testersBusy = true
+            noticeTv.visibility = View.GONE
+            pool.execute {
+                when (val lookup = FirebaseClient.lookupTesterByFriendCode(s, code)) {
+                    is ApiResult.Err -> activity.runOnUiThread {
+                        testersBusy = false
+                        noticeTv.setTextColor(Color.parseColor("#F87171"))
+                        noticeTv.text = lookup.message
+                        noticeTv.visibility = View.VISIBLE
+                    }
+                    is ApiResult.Ok -> {
+                        val (s1, found) = lookup.value
+                        if (found == null) {
+                            activity.runOnUiThread {
+                                setSession(s1)
+                                testersBusy = false
+                                noticeTv.setTextColor(Color.parseColor("#F87171"))
+                                noticeTv.text = I18n.tr(
+                                    "Пользователь с таким кодом друга не найден.",
+                                    "User with this friend code was not found."
+                                )
+                                noticeTv.visibility = View.VISIBLE
+                            }
+                            return@execute
+                        }
+                        val cur = getDownloadsTesters()
+                        val exists = cur.testers.any {
+                            (found.uid.isNotEmpty() && it.uid == found.uid) ||
+                                (found.code.isNotEmpty() && it.code.equals(found.code, ignoreCase = true))
+                        }
+                        if (exists) {
+                            activity.runOnUiThread {
+                                setSession(s1)
+                                testersBusy = false
+                                noticeTv.setTextColor(Color.parseColor("#F87171"))
+                                noticeTv.text = I18n.tr(
+                                    "Этот пользователь уже в списке тестеров.",
+                                    "This user is already in the testers list."
+                                )
+                                noticeTv.visibility = View.VISIBLE
+                            }
+                            return@execute
+                        }
+                        val nextCfg = cur.copy(testers = cur.testers + found).normalized()
+                        when (val save = FirebaseClient.saveDownloadsTesters(s1, nextCfg)) {
+                            is ApiResult.Ok -> activity.runOnUiThread {
+                                setSession(save.value)
+                                testersBusy = false
+                                codeEt.setText("")
+                                Storage.saveDownloadsTestersCache(activity, nextCfg)
+                                onDownloadsTestersChanged(nextCfg)
+                                noticeTv.setTextColor(Color.parseColor("#4ADE80"))
+                                val lbl = if (found.nickname.isNotBlank()) "${found.nickname} (${found.code})" else found.code
+                                noticeTv.text = "${I18n.tr("Добавлен тестер", "Tester added")}: $lbl"
+                                noticeTv.visibility = View.VISIBLE
+                                refreshDownloadsTestersList()
+                            }
+                            is ApiResult.Err -> activity.runOnUiThread {
+                                setSession(s1)
+                                testersBusy = false
+                                noticeTv.setTextColor(Color.parseColor("#F87171"))
+                                noticeTv.text = save.message
+                                noticeTv.visibility = View.VISIBLE
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return box
+    }
+
+    private fun refreshDownloadsTestersList() {
+        val listCol = testersListCol ?: return
+        listCol.removeAllViews()
+        val cfg = getDownloadsTesters()
+        if (cfg.testers.isEmpty()) {
+            listCol.addView(
+                text(
+                    I18n.tr(
+                        "Пока нет добавленных тестеров (владелец всегда имеет доступ).",
+                        "No testers added yet (owner always has access)."
+                    ),
+                    11.5f,
+                    "#94A3B8"
+                )
+            )
+            return
+        }
+        for (t in cfg.testers) {
+            val itemRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, dp(4))
+            }
+            val label = if (t.nickname.isNotBlank()) "${t.code} — ${t.nickname}" else t.code
+            itemRow.addView(
+                text(label, 12.5f, "#E2E8F0").apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+            )
+            itemRow.addView(
+                text(I18n.tr("Убрать", "Remove"), 11.5f, "#FCA5A5", true).apply {
+                    background = rounded(Color.parseColor("#30161C"), 6, Color.parseColor("#82303C"))
+                    setPadding(dp(10), dp(5), dp(10), dp(5))
+                    setOnClickListener {
+                        val s = getSession() ?: return@setOnClickListener
+                        if (testersBusy) return@setOnClickListener
+                        testersBusy = true
+                        val cur = getDownloadsTesters()
+                        val nextCfg = cur.copy(
+                            testers = cur.testers.filterNot { it.uid == t.uid },
+                            uids = cur.uids.filterNot { it == t.uid },
+                            codes = emptyList()
+                        ).normalized()
+                        pool.execute {
+                            when (val save = FirebaseClient.saveDownloadsTesters(s, nextCfg)) {
+                                is ApiResult.Ok -> activity.runOnUiThread {
+                                    setSession(save.value)
+                                    testersBusy = false
+                                    Storage.saveDownloadsTestersCache(activity, nextCfg)
+                                    onDownloadsTestersChanged(nextCfg)
+                                    testersNoticeText?.apply {
+                                        setTextColor(Color.parseColor("#4ADE80"))
+                                        text = I18n.tr("Тестер удалён.", "Tester removed.")
+                                        visibility = View.VISIBLE
+                                    }
+                                    refreshDownloadsTestersList()
+                                }
+                                is ApiResult.Err -> activity.runOnUiThread {
+                                    testersBusy = false
+                                    testersNoticeText?.apply {
+                                        setTextColor(Color.parseColor("#F87171"))
+                                        text = save.message
+                                        visibility = View.VISIBLE
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            )
+            listCol.addView(itemRow)
+        }
+    }
 
     private fun buildAdminPanel(): LinearLayout {
         val box = LinearLayout(activity).apply {

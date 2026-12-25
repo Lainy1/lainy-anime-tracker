@@ -1,14 +1,14 @@
 const GITHUB_OWNER = "Lainy1";
 const GITHUB_REPO = "lainy-anime-tracker";
-const DEFAULT_VERSION = "v2.2.0";
+const DEFAULT_VERSION = "v2.3.1";
 const LANG_STORAGE_KEY = "lainy_lang";
 
 const I18N_DICT = {
   ru: {
-    page_title_index: "Lainy Anime Tracker v2.2.0 — Центр просмотра и учёта аниме для Windows и Android",
+    page_title_index: "Lainy Anime Tracker v2.3.1 — Центр просмотра и учёта аниме для Windows и Android",
     page_title_privacy: "Политика конфиденциальности и условия использования — Lainy Anime Tracker",
     alt_hero_logo: "Логотип Lainy Anime Tracker",
-    alt_release_banner: "Релиз Lainy Anime Tracker v2.2.0 на lainytracker.ru",
+    alt_release_banner: "Релиз Lainy Anime Tracker v2.3.1 на lainytracker.ru",
     aria_nav_main: "Основная навигация",
     aria_nav_mobile: "Мобильная навигация",
     aria_menu_open: "Открыть меню",
@@ -41,13 +41,16 @@ const I18N_DICT = {
     feat_6_title: "Нативная скорость и офлайн-кэш",
     feat_6_desc: "Написано на чистом <strong>Rust (eframe)</strong> и <strong>Kotlin</strong> без тяжёлых движков. Параллельная загрузка постеров с каскадным восстановлением, офлайн-кэш <code>covers_cache</code> и облачная синхронизация.",
 
-    changelog_title: "Что нового в v2.2.0",
-    changelog_sub: "Адаптивная сетка постеров, единый скролл, полная RU/EN локализация, исправления плеера Android и 2FA",
-    cl_1: "<strong>Адаптивная сетка постеров и календарь (ПК и Android):</strong> вертикальные карточки 2:3, переключение сетка/список, чистые вкладки дней недели и единая прокрутка страницы.",
-    cl_2: "<strong>Коллекции франшиз в режиме сетки:</strong> нажатие на карточку коллекции теперь открывает список всех сезонов и частей вместо первого сезона.",
-    cl_3: "<strong>Полная RU ↔ EN локализация и синхронизация языка:</strong> сайт, ПК и Android, локализованные названия аниме с фоновым backfill со Shikimori и синхронизация выбранного языка через Firestore.",
-    cl_4: "<strong>Исправлен онлайн-плеер Android и Telegram 2FA:</strong> нативные диалоги выбора озвучки/серии без прыжка панели и исправленная доставка 2FA-кода через Telegram Bot API.",
-    cl_5: "<strong>Обновлены сборки Windows (<code>.exe</code>) и Android (<code>.apk</code>):</strong> актуальная версия <code>v2.2.0</code>.",
+    changelog_title: "Что нового в v2.3.1",
+    changelog_sub: "Синхронизация «Аниме дня», нативный офлайн-плеер (для тестеров), автоочистка серий, уведомления, улучшения поиска и автообновление",
+    cl_1: "<strong>Синхронизация «Аниме дня»:</strong> кросс-девайс синхронизация через Firebase Firestore с офлайн-поддержкой.",
+    cl_2: "<strong>Офлайн-плеер и загрузки (пока доступно только тестерам):</strong> новый нативный движок <code>MediaExtractor + MediaCodec + AudioTrack</code> на Android (мгновенный старт звука, исправлена нарезка ADTS AAC и плавное сглаживание видео PTS); плавная подгрузка и Range-запросы на ПК.",
+    cl_3: "<strong>Ограниченный доступ к загрузкам:</strong> меню <strong>«Тестировщики загрузок»</strong> по коду друга (только для владельца) с синхронизацией через Firestore (<code>config/downloads_testers</code>).",
+    cl_4: "<strong>Автоочистка просмотренного:</strong> кнопка <strong>«Удалить просмотренное»</strong> и настройка автоматического удаления просмотренных серий.",
+    cl_5: "<strong>Уведомления о новых сериях:</strong> локальная фоновая проверка онгоингов из списка «Смотрю».",
+    cl_6: "<strong>Улучшения поиска:</strong> фильтр <strong>«Скрывать просмотренное»</strong> и история последних запросов.",
+    cl_7: "<strong>Автообновление с GitHub:</strong> окно с changelog, ссылкой на скачивание и ручной проверкой в настройках.",
+    cl_8: "<strong>Исправления:</strong> починен тест парсинга Kodik; обновлены сборки Windows (<code>.exe</code>) и Android (<code>.apk</code>) до <code>v2.3.1</code>.",
 
     install_title: "Как установить",
     inst_win_1: "Скачайте файл <strong>Lainy Anime Tracker.exe</strong> и запустите его.",
@@ -96,10 +99,10 @@ const I18N_DICT = {
     priv_s7_l2: "Официальный сайт: <a href=\"https://lainytracker.ru/\">https://lainytracker.ru/</a>",
   },
   en: {
-    page_title_index: "Lainy Anime Tracker v2.2.0 — Anime Tracking & Streaming Hub for Windows and Android",
+    page_title_index: "Lainy Anime Tracker v2.3.1 — Anime Tracking & Streaming Hub for Windows and Android",
     page_title_privacy: "Privacy Policy & Terms of Use — Lainy Anime Tracker",
     alt_hero_logo: "Lainy Anime Tracker logo",
-    alt_release_banner: "Lainy Anime Tracker v2.2.0 release on lainytracker.ru",
+    alt_release_banner: "Lainy Anime Tracker v2.3.1 release on lainytracker.ru",
     aria_nav_main: "Main navigation",
     aria_nav_mobile: "Mobile navigation",
     aria_menu_open: "Open menu",
@@ -132,13 +135,16 @@ const I18N_DICT = {
     feat_6_title: "Native Speed & Offline Cache",
     feat_6_desc: "Built in pure <strong>Rust (eframe)</strong> and <strong>Kotlin</strong> without heavy frameworks. Parallel poster loading with cascading fallbacks, offline <code>covers_cache</code>, and cloud sync.",
 
-    changelog_title: "What's New in v2.2.0",
-    changelog_sub: "Adaptive poster grid, unified scrolling, full RU/EN localization, Android player & Telegram 2FA fixes",
-    cl_1: "<strong>Adaptive poster grid & ongoing schedule (PC & Android):</strong> vertical 2:3 cards, grid/list toggle, clean weekday tabs, and unified full-page scrolling.",
-    cl_2: "<strong>Franchise collections in Poster Grid mode:</strong> clicking a collection card now opens the list of all seasons and parts instead of jumping straight to season 1.",
-    cl_3: "<strong>Full RU ↔ EN localization & account language sync:</strong> website, PC, and Android, localized anime titles with background Shikimori backfill, and Firestore language sync.",
-    cl_4: "<strong>Android online player & Telegram 2FA fixes:</strong> native pickers for audio/episode with no toolbar jump, and reliable 2FA code delivery via Telegram Bot API.",
-    cl_5: "<strong>Updated Windows (<code>.exe</code>) and Android (<code>.apk</code>) builds:</strong> current version <code>v2.2.0</code>.",
+    changelog_title: "What's New in v2.3.1",
+    changelog_sub: "Anime of the Day sync, native offline player (testers), watched cleanup, episode alerts, search improvements, and GitHub auto-update",
+    cl_1: "<strong>Anime of the Day sync:</strong> cross-device synchronization via Firebase Firestore with offline support.",
+    cl_2: "<strong>Offline player & downloads (currently testers only):</strong> new native <code>MediaExtractor + MediaCodec + AudioTrack</code> engine on Android (instant audio start, fixed ADTS AAC splitting, and smooth video PTS pacing); smooth buffering and HTTP Range requests on PC.",
+    cl_3: "<strong>Restricted downloads access:</strong> owner-only <strong>Downloads Testers</strong> menu by friend code synced via Firestore (<code>config/downloads_testers</code>).",
+    cl_4: "<strong>Watched episode cleanup:</strong> <strong>Delete Watched</strong> button and optional auto-delete setting for watched episodes.",
+    cl_5: "<strong>New episode notifications:</strong> local background checks for ongoing titles in your Watching list.",
+    cl_6: "<strong>Search improvements:</strong> <strong>Hide Completed</strong> filter and recent search history.",
+    cl_7: "<strong>GitHub auto-update:</strong> update dialog with changelog, download link, and manual check in settings.",
+    cl_8: "<strong>Fixes:</strong> fixed the Kodik parsing unit test; updated Windows (<code>.exe</code>) and Android (<code>.apk</code>) builds to <code>v2.3.1</code>.",
 
     install_title: "How to Install",
     inst_win_1: "Download <strong>Lainy Anime Tracker.exe</strong> and run it.",

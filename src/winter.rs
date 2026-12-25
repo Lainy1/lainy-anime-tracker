@@ -685,6 +685,7 @@ impl SnowState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_easter_egg_active(&self) -> bool {
         self.easter_egg_started.is_some()
     }
@@ -846,7 +847,7 @@ impl SnowState {
             painter.rect_stroke(
                 pill_rect,
                 egui::Rounding::same(12.0),
-                egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, (110.0 * egg_alpha) as u8)),
+                egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(56, 189, 248, (110.0 * egg_alpha) as u8)),
             );
 
             let text_pos = Pos2::new(center_x - half_w, center_y - half_h);

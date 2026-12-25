@@ -7,12 +7,14 @@
     <img src="https://img.shields.io/badge/Windows-Rust%20%2F%20eframe-38BDF8?style=for-the-badge&logo=windows" alt="Windows" />
     <img src="https://img.shields.io/badge/Android-Kotlin-A855F7?style=for-the-badge&logo=android" alt="Android" />
     <img src="https://img.shields.io/badge/Sync-Firebase%20Firestore-EC4899?style=for-the-badge&logo=firebase" alt="Firebase" />
-    <img src="https://img.shields.io/badge/Release-v2.1.0-38BDF8?style=for-the-badge" alt="Version v2.1.0" />
+    <img src="https://img.shields.io/badge/Release-v2.3.1-38BDF8?style=for-the-badge" alt="Version v2.3.1" />
   </p>
 
   <p>
     <a href="https://lainytracker.ru/"><strong>🌐 Официальный сайт (lainytracker.ru)</strong></a> •
-    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.1.0"><strong>📦 Релиз v2.1.0</strong></a> •
+    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/tag/v2.3.1"><strong>📦 Релиз v2.3.1</strong></a> •
+    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/download/v2.3.1/Lainy-Anime-Tracker.exe"><strong>⬇ Windows (.exe)</strong></a> •
+    <a href="https://github.com/Lainy1/lainy-anime-tracker/releases/download/v2.3.1/Lainy-Anime-Tracker.apk"><strong>⬇ Android (.apk)</strong></a> •
     <a href="https://lainytracker.ru/miniapp/"><strong>✨ Telegram Mini App (Premium)</strong></a>
   </p>
 
@@ -23,7 +25,7 @@
 
 ---
 
-## ✦ Возможности (v2.1.0)
+## ✦ Возможности (v2.3.1)
 
 - **Система друзей и статус «Что смотрит друг» (Windows и Android):** поиск друзей по нику или Email, заявки в друзья, индикатор активности, отображение текущего аниме и серии друга в реальном времени и просмотр вкладки «Смотрю» друга с быстрым добавлением в «В планах».
 
@@ -35,6 +37,19 @@
 - **Умное восстановление обложек и офлайн-кэш:** параллельная загрузка постеров с `https://shikimori.io`, проверка HTTP 200 / `image/*`, каскадный фолбэк (`original` → `preview`/`x96` → постер AniLiberty → градиентная заглушка) и автоочистка битого кэша `covers_cache/`.
 - **Импорт со Shikimori, хронология франшиз и JSON-бэкап:** импорт списка со `https://shikimori.io` по нику с резервным прокси Яндекс Облака (`?route=api/shikimori-proxy`), нечёткое сравнение названий, ручная привязка по ссылке, лента связанных релизов (приквелы, сиквелы, фильмы, OVA), сортировка, фильтры по жанрам, «Случайный тайтл» и экспорт/импорт `.json` / `.txt`.
 - **Автосинхронизация в реальном времени (ПК ↔ Android):** фоновый двусторонний обмен с Cloud Firestore каждые 5 минут и при локальных правках.
+
+---
+
+## 🆕 Что нового в v2.3.1
+
+- **Синхронизация «Аниме дня»:** кросс-девайс синхронизация через Firebase Firestore с офлайн-поддержкой.
+- **Офлайн-плеер и загрузки (пока доступно только тестерам):** новый нативный движок `MediaExtractor + MediaCodec + AudioTrack` на Android (мгновенный старт звука, исправлена нарезка ADTS AAC и плавное сглаживание видео PTS); плавная подгрузка и Range-запросы на ПК.
+- **Ограниченный доступ к загрузкам:** меню **«Тестировщики загрузок»** по коду друга (только для владельца) с синхронизацией через Firestore (`config/downloads_testers`).
+- **Автоочистка просмотренного:** кнопка **«Удалить просмотренное»** и настройка автоматического удаления просмотренных серий.
+- **Уведомления о новых сериях:** локальная фоновая проверка онгоингов из списка «Смотрю».
+- **Улучшения поиска:** фильтр **«Скрывать просмотренное»** и история последних запросов.
+- **Автообновление с GitHub:** окно с changelog, ссылкой на скачивание и ручной проверкой в настройках.
+- **Исправления:** починен тест парсинга Kodik; обновлены сборки Windows (`.exe`) и Android (`.apk`) до `v2.3.1`.
 
 ---
 

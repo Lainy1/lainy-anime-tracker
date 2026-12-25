@@ -21,6 +21,19 @@ class App : Application() {
         var adsInitialized: Boolean = false
             private set
 
+        @Volatile
+        private var downloadManagerInstance: DownloadManager? = null
+
+        fun getDownloadManager(context: Context): DownloadManager {
+            val existing = downloadManagerInstance
+            if (existing != null) return existing
+            return synchronized(this) {
+                downloadManagerInstance ?: DownloadManager(context.applicationContext).also {
+                    downloadManagerInstance = it
+                }
+            }
+        }
+
         fun initMobileAdsSafely(context: Context) {
             if (adsInitialized) return
             try {
@@ -46,6 +59,8 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         installCrashHandler()
+        I18n.init(this)
+        getDownloadManager(this)
     }
 
     private fun isThirdPartyAdSdkBackgroundCrash(thread: Thread, throwable: Throwable): Boolean {

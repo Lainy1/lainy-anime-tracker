@@ -57,6 +57,9 @@ class FriendsScreen(
     private var chatMessages: List<ChatMessage> = emptyList()
     private var chatBusy = false
     private var chatInputView: EditText? = null
+    private var chatRenderedFriendUid: String? = null
+    private var chatMessagesBox: LinearLayout? = null
+    private var lastRenderedChatSig: String = ""
     private var chatPollRunnable: Runnable? = null
     private var friendDetailTab: Int = 0 // 0 = Смотрю, 1 = Общие аниме
     private var busy = false
@@ -98,6 +101,9 @@ class FriendsScreen(
         root = ScrollView(activity).apply {
             setBackgroundColor(Color.parseColor("#0B0E17"))
             isFillViewport = true
+            isClickable = true
+            isFocusable = true
+            isFocusableInTouchMode = true
             visibility = View.GONE
         }
         content.orientation = LinearLayout.VERTICAL
@@ -239,9 +245,21 @@ class FriendsScreen(
         content.addView(listContainer, lp(10))
     }
 
+    private fun setFriendSearchFocusable(enabled: Boolean) {
+        if (!::searchInput.isInitialized) return
+        if (!enabled) searchInput.clearFocus()
+        searchInput.isFocusable = enabled
+        searchInput.isFocusableInTouchMode = enabled
+    }
+
     fun show() {
         selectedFriendUid = null
         selectedChatFriendUid = null
+        chatRenderedFriendUid = null
+        chatMessagesBox = null
+        chatInputView = null
+        lastRenderedChatSig = ""
+        setFriendSearchFocusable(true)
         stopChatPolling()
         root.visibility = View.VISIBLE
         root.scrollTo(0, 0)
@@ -261,6 +279,11 @@ class FriendsScreen(
     fun close() {
         selectedFriendUid = null
         selectedChatFriendUid = null
+        chatRenderedFriendUid = null
+        chatMessagesBox = null
+        chatInputView = null
+        lastRenderedChatSig = ""
+        setFriendSearchFocusable(false)
         stopChatPolling()
         root.visibility = View.GONE
         onClose()
@@ -269,6 +292,11 @@ class FriendsScreen(
     private fun openChat(friendUid: String) {
         selectedFriendUid = null
         selectedChatFriendUid = friendUid
+        chatRenderedFriendUid = null
+        chatMessagesBox = null
+        chatInputView = null
+        lastRenderedChatSig = ""
+        setFriendSearchFocusable(false)
         chatMessages = emptyList()
         noticeTv.visibility = View.GONE
         renderList()
@@ -279,8 +307,12 @@ class FriendsScreen(
     private fun closeChat() {
         stopChatPolling()
         selectedChatFriendUid = null
+        chatRenderedFriendUid = null
+        chatMessagesBox = null
         chatMessages = emptyList()
         chatInputView = null
+        lastRenderedChatSig = ""
+        setFriendSearchFocusable(true)
         renderList()
     }
 
@@ -357,20 +389,9 @@ class FriendsScreen(
         }
     }
 
-    private fun renderChatView(friendUid: String, draft: String) {
-        val friend = friendsList.firstOrNull { it.uid == friendUid }
-        backBtn.text = I18n.t("← К друзьям")
-        headerTitleTv.text = "💬 ${friend?.displayName() ?: "Чат"}"
-        myCodeCardView.visibility = View.GONE
-        searchRowView.visibility = View.GONE
-        listContainer.removeAllViews()
-
+    private fun populateChatMessages(msgBox: LinearLayout) {
+        msgBox.removeAllViews()
         val myUid = getSession()?.userId.orEmpty()
-        val msgBox = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(Color.parseColor("#0F1524"), 14, Color.parseColor("#263252"))
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-        }
         if (chatMessages.isEmpty()) {
             msgBox.addView(
                 text(
@@ -401,16 +422,49 @@ class FriendsScreen(
                     bubble.addView(text(fmt.format(java.util.Date(normalizeTimestampMs(m.createdAt))), 10f, "#94A3B8"))
                 }
                 val maxW = (activity.resources.displayMetrics.widthPixels * 0.72f).toInt()
-                bubble.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    if (maxW > 0) {
-                        // visual cap via TextView maxWidth
-                    }
-                }
+                bubble.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 (bubble.getChildAt(0) as? TextView)?.maxWidth = maxW
                 row.addView(bubble)
                 msgBox.addView(row, lp(6))
             }
         }
+        I18n.applyToViewTree(msgBox)
+    }
+
+    private fun renderChatView(friendUid: String, draft: String) {
+        val friend = friendsList.firstOrNull { it.uid == friendUid }
+        backBtn.text = I18n.t("← К друзьям")
+        headerTitleTv.text = "💬 ${friend?.displayName() ?: "Чат"}"
+        myCodeCardView.visibility = View.GONE
+        searchRowView.visibility = View.GONE
+        setFriendSearchFocusable(false)
+
+        val sig = "$chatBusy|${chatMessages.size}|${chatMessages.lastOrNull()?.id.orEmpty()}|${chatMessages.lastOrNull()?.createdAt ?: 0L}"
+        val existingBox = chatMessagesBox
+        val existingInput = chatInputView
+        if (chatRenderedFriendUid == friendUid
+            && existingBox != null
+            && existingInput != null
+            && existingBox.parent != null
+            && existingInput.parent != null
+        ) {
+            if (sig != lastRenderedChatSig) {
+                populateChatMessages(existingBox)
+                lastRenderedChatSig = sig
+            }
+            return
+        }
+
+        listContainer.removeAllViews()
+
+        val msgBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#0F1524"), 14, Color.parseColor("#263252"))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        chatMessagesBox = msgBox
+        populateChatMessages(msgBox)
+        lastRenderedChatSig = sig
         listContainer.addView(msgBox, lp(4))
 
         val inputRow = LinearLayout(activity).apply {
@@ -443,6 +497,7 @@ class FriendsScreen(
             }
         )
         listContainer.addView(inputRow, lp(10))
+        chatRenderedFriendUid = friendUid
         I18n.applyToViewTree(content)
     }
 
@@ -561,6 +616,11 @@ class FriendsScreen(
             renderChatView(chatUid, chatInputView?.text?.toString().orEmpty())
             return
         }
+        chatRenderedFriendUid = null
+        chatMessagesBox = null
+        chatInputView = null
+        lastRenderedChatSig = ""
+        setFriendSearchFocusable(true)
         myCodeCardView.visibility = View.VISIBLE
         searchRowView.visibility = View.VISIBLE
         val myFc = getProfile().friendCode.trim()

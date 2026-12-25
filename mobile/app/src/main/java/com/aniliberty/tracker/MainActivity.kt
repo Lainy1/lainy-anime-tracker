@@ -6,8 +6,11 @@ import android.app.AlertDialog
 import android.app.PictureInPictureParams
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -93,7 +96,9 @@ class MainActivity : Activity() {
 
     private enum class UnifiedButtonStyle { PRIMARY, SECONDARY, DANGER }
 
-    private enum class HomeTab { All, Watching, Planned, Watched, Dropped, Stats, Calendar }
+    private enum class HomeTab { All, Watching, Planned, Watched, Dropped, Downloads, Stats, Calendar, DailyAnime }
+
+    private enum class PipTarget { NONE, ONLINE_CUSTOM_VIEW, ONLINE_WEBVIEW, OFFLINE_PLAYER }
     private enum class SortOrder(val label: String) {
         DateAddedDesc("По дате добавления"),
         RatingDesc("По оценке (10 → 1)"),
@@ -144,6 +149,8 @@ class MainActivity : Activity() {
     private lateinit var homeView: LinearLayout
     private lateinit var statsView: ScrollView
     private lateinit var calendarView: ScrollView
+    private lateinit var dailyView: ScrollView
+    private lateinit var downloadsView: ScrollView
     private lateinit var detailView: ScrollView
 
     private lateinit var countBadge: TextView
@@ -155,7 +162,19 @@ class MainActivity : Activity() {
     private lateinit var cloudStatusText: TextView
     private lateinit var searchInput: EditText
     private lateinit var clearSearchBtn: TextView
+    private lateinit var searchGenreBtn: TextView
+    private lateinit var activeSearchGenresScroll: HorizontalScrollView
+    private lateinit var activeSearchGenresRow: LinearLayout
+    private var catalogGenres: List<CatalogGenre> = AnimeApi.fallbackCatalogGenres()
+    private var catalogFilters = CatalogFilters()
+    private var searchPage = 1
+    private var searchHasMore = false
+    private var isLoadingMoreSearch = false
+    private var searchGenresDialog: AlertDialog? = null
     private lateinit var searchPanel: LinearLayout
+    private lateinit var searchLoadMoreFooter: LinearLayout
+    private lateinit var searchLoadMoreBtn: TextView
+    private lateinit var searchLoadMoreProgress: ProgressBar
     private lateinit var searchProgress: ProgressBar
     private lateinit var searchStatusLabel: TextView
     private lateinit var searchListView: ListView
@@ -172,7 +191,24 @@ class MainActivity : Activity() {
     private lateinit var homeScrollHeader: LinearLayout
     private lateinit var watchedHeaderHost: FrameLayout
     private lateinit var calendarHeaderHost: FrameLayout
+    private lateinit var dailyHeaderHost: FrameLayout
     private lateinit var statsHeaderHost: FrameLayout
+    private lateinit var downloadsHeaderHost: FrameLayout
+    private var dailyState: DailyAnimeState = DailyAnimeState()
+    private var dailyLoading = false
+    private var dailyError: String? = null
+    private var dailyReqId = 0L
+    private var dailyDirty = false
+    private var dailySyncInFlight = false
+    private var dailyWaitingInitialSync = false
+    private var dailyCountdownRunnable: Runnable? = null
+    private var downloadsTesters: DownloadsTestersConfig = DownloadsTestersConfig()
+    private var hideCompletedInSearch: Boolean = false
+    private var searchHistory: List<String> = emptyList()
+    private lateinit var searchHistoryScroll: HorizontalScrollView
+    private lateinit var searchHistoryRow: LinearLayout
+    private var updateDialogShownThisSession = false
+    private var periodicOngoingRunnable: Runnable? = null
     private lateinit var emptyHeaderHost: FrameLayout
 
     // Detail UI references
@@ -208,6 +244,7 @@ class MainActivity : Activity() {
     private lateinit var playerContainer: FrameLayout
     private lateinit var detailWebView: WebView
     private lateinit var playerPipBtn: TextView
+    private lateinit var playerDownloadBtn: TextView
     private lateinit var playerOpenBrowserBtn: TextView
     private var defaultPlayerHeightPx = 0
     private var isPlayerPlaying = false
@@ -228,12 +265,31 @@ class MainActivity : Activity() {
     private lateinit var continueProgFill: View
     private lateinit var continueBtn: TextView
     private var isInPipMode = false
+    private var pipTarget = PipTarget.NONE
+    private var pipOverlayContainer: FrameLayout? = null
+    private val pipSavedRootVisibilities = HashMap<View, Int>()
+    private var pipSavedViewParent: ViewGroup? = null
+    private var pipSavedViewIndex = -1
+    private var pipSavedViewLp: ViewGroup.LayoutParams? = null
+    private var pipWasFullscreen = false
+    private lateinit var downloadManager: DownloadManager
+    private var pendingNotificationDownloadReqs: List<EnqueueDownloadRequest>? = null
+    private val downloadUiListener: () -> Unit = {
+        if (!isFinishing && !isDestroyed) {
+            refreshWatchedUi()
+        }
+    }
+    private lateinit var offlinePlayerController: OfflinePlayerController
+    private val localPosterCache = HashMap<String, Bitmap?>()
+    private var dlConfirmDeleteAnimeId: Long? = null
 
     @Volatile
     private var currentDetailToken = 0L
     private var isMetaFetching = false
     private var kodikLoading = false
     private var kodikCatalog: KodikCatalog? = null
+    private var liveKodikTranslations: List<KodikTranslation> = emptyList()
+    private var onLiveKodikDubsUpdated: (() -> Unit)? = null
     private val kodikCatalogCache = HashMap<Long, KodikCatalog>()
     private var kodikError: String? = null
     private var alEpisodesLoading = false
@@ -279,6 +335,7 @@ class MainActivity : Activity() {
         private const val REQ_IMPORT_JSON = 1004
         private const val REQ_PICK_AVATAR = 1005
         private const val REQ_EXPORT_SHIKIMORI_JSON = 1006
+        private const val REQ_CODE_POST_NOTIFICATIONS = 4210
         private val APP_VERSION_NUM: String get() = BuildConfig.VERSION_NAME
         private val APP_VERSION: String get() = "v${BuildConfig.VERSION_NAME}"
         private const val GITHUB_OWNER = "Lainy1"
@@ -298,6 +355,8 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         I18n.init(this)
+        downloadManager = App.getDownloadManager(this)
+        downloadManager.addListener(downloadUiListener)
 
         deviceId = Storage.getOrCreateDeviceId(this)
         watched = Storage.loadWatched(this)
@@ -320,10 +379,25 @@ class MainActivity : Activity() {
         refreshWatchedUi()
         updateCloudHeader()
         startEnglishTitlesBackfillIfNeeded()
+        handleOpenDownloadsIntent(intent)
+        if (downloadManager.hasPendingQueuedTasks()) {
+            val resumed = downloadManager.resumePendingQueue()
+            if (resumed > 0) {
+                showToast(
+                    I18n.tr(
+                        "Возобновление прерванных загрузок ($resumed)...",
+                        "Resuming interrupted downloads ($resumed)..."
+                    )
+                )
+            }
+        }
 
         when (I18n.consumeReopenTarget(this)) {
             "auth" -> mainHandler.post { showAuthDialog() }
-            "profile" -> mainHandler.post { profileScreen.show() }
+            "profile" -> mainHandler.post {
+                profileScreen.show()
+                syncBackDispatcherState()
+            }
         }
 
         if (needStartup2FA && loadedSession != null) {
@@ -362,6 +436,7 @@ class MainActivity : Activity() {
             runAutoSyncCycle(silent = true)
             profileScreen.refresh(manual = false)
             friendsScreen.refreshSilentBackground()
+            fetchDownloadsTestersAsync()
             if (locallyTrustedStartup && loadedSession != null) {
                 // Silently refresh 2FA token in background without ever interrupting startup or resetting trust.
                 bgPool.execute {
@@ -386,7 +461,8 @@ class MainActivity : Activity() {
             }
         }
         startOngoingCheck()
-        checkGithubUpdates()
+        schedulePeriodicOngoingCheck()
+        checkGithubUpdates(manual = false)
     }
 
     override fun onResume() {
@@ -408,13 +484,23 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        val inPip = isInPipMode || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode)
+        if (::offlinePlayerController.isInitialized) {
+            offlinePlayerController.onHostPause(inPip)
+        }
         flushPendingDetailNote()
         flushActivePlayerProgressForLifecycle("onPause")
-        stopAutoSyncLoop()
+        if (!inPip) {
+            stopAutoSyncLoop()
+        }
     }
 
     override fun onStop() {
         super.onStop()
+        val inPip = isInPipMode || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode)
+        if (::offlinePlayerController.isInitialized) {
+            offlinePlayerController.onHostStop(inPip)
+        }
         val shouldClearCw = currentWatchingIsSet ||
             (::detailView.isInitialized && detailView.visibility == View.VISIBLE) ||
             pendingCurrentWatchingUpdate is FirebaseClient.CurrentWatchingUpdate.Clear
@@ -423,7 +509,7 @@ class MainActivity : Activity() {
         }
         flushPendingDetailNote()
         flushActivePlayerProgressForLifecycle("onStop")
-        if (shouldClearCw) {
+        if (shouldClearCw && !inPip) {
             if (pendingCurrentWatchingUpdate is FirebaseClient.CurrentWatchingUpdate.Clear) {
                 clearCurrentWatchingNow("onStop")
             } else {
@@ -431,6 +517,16 @@ class MainActivity : Activity() {
                 lastPushedCurrentWatchingKey = null
                 Log.i("LainySync", "[LainySync] current_watching clear reason=onStop_with_push")
             }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::offlinePlayerController.isInitialized) {
+            offlinePlayerController.onConfigChanged()
+        }
+        if (activeTab == HomeTab.Downloads && ::downloadsView.isInitialized && downloadsView.visibility == View.VISIBLE) {
+            renderDownloadsView()
         }
     }
 
@@ -508,7 +604,103 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOpenDownloadsIntent(intent)
+    }
+
+    private fun isDownloadsAllowed(): Boolean = canAccessDownloads(
+        email = session?.email,
+        uid = session?.userId,
+        friendCode = userProfile.friendCode,
+        testers = downloadsTesters
+    )
+
+    private fun fetchDownloadsTestersAsync() {
+        val activeSession = session ?: return
+        bgPool.execute {
+            when (val res = FirebaseClient.fetchDownloadsTesters(activeSession)) {
+                is ApiResult.Ok -> {
+                    val (freshSess, cfg) = res.value
+                    mainHandler.post {
+                        if (isFinishing || isDestroyed) return@post
+                        session = freshSess
+                        FirebaseClient.saveSession(this, freshSess)
+                        downloadsTesters = cfg
+                        Storage.saveDownloadsTestersCache(this, cfg)
+                        updateCloudHeader()
+                        refreshWatchedUi()
+                        if (::profileScreen.isInitialized) profileScreen.refreshViews()
+                    }
+                }
+                is ApiResult.Err -> {
+                    // Keep cached list silently on network error.
+                }
+            }
+        }
+    }
+
+    private fun handleOpenDownloadsIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(DownloadForegroundService.EXTRA_OPEN_DOWNLOADS, false) != true) return
+        intent.removeExtra(DownloadForegroundService.EXTRA_OPEN_DOWNLOADS)
+        mainHandler.post {
+            if (!isDownloadsAllowed()) return@post
+            if (::offlinePlayerController.isInitialized && offlinePlayerController.isShown) {
+                offlinePlayerController.close()
+            }
+            if (::detailView.isInitialized && detailView.visibility == View.VISIBLE) {
+                closeDetail()
+            }
+            activeTab = HomeTab.Downloads
+            refreshWatchedUi()
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_CODE_POST_NOTIFICATIONS) {
+            val reqs = pendingNotificationDownloadReqs
+            pendingNotificationDownloadReqs = null
+            if (!reqs.isNullOrEmpty()) {
+                performEnqueueDownloads(reqs)
+            }
+        }
+    }
+
+    private fun enqueueDownloadsWithNotifPermission(reqs: List<EnqueueDownloadRequest>) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingNotificationDownloadReqs = reqs
+            requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                REQ_CODE_POST_NOTIFICATIONS
+            )
+        } else {
+            performEnqueueDownloads(reqs)
+        }
+    }
+
+    private fun performEnqueueDownloads(reqs: List<EnqueueDownloadRequest>) {
+        val added = downloadManager.enqueue(reqs)
+        showToast(
+            if (I18n.isEn()) "Added $added episode(s) to queue"
+            else "Добавлено в очередь: $added эп."
+        )
+        refreshWatchedUi()
+    }
+
     override fun onDestroy() {
+        stopDailyCountdownTicker()
+        if (::downloadManager.isInitialized) {
+            downloadManager.removeListener(downloadUiListener)
+        }
         if (currentWatchingIsSet || (::detailView.isInitialized && detailView.visibility == View.VISIBLE)) {
             clearCurrentWatchingNow("onDestroy")
         }
@@ -529,24 +721,242 @@ class MainActivity : Activity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            ::detailView.isInitialized &&
-            detailView.visibility == View.VISIBLE &&
-            (isPlayerPlaying || customVideoView != null)
-        ) {
-            enterPipMode()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val offlineActive = ::offlinePlayerController.isInitialized &&
+                offlinePlayerController.isShown &&
+                offlinePlayerController.isPlaying()
+            val onlineActive = ::detailView.isInitialized &&
+                detailView.visibility == View.VISIBLE &&
+                (isPlayerPlaying || customVideoView != null)
+            if (offlineActive || onlineActive) {
+                enterPipMode()
+            }
         }
+    }
+
+    private fun preparePipUi(enable: Boolean) {
+        if (!::rootContainer.isInitialized) return
+        if (enable) {
+            if (pipTarget != PipTarget.NONE && pipSavedRootVisibilities.isNotEmpty()) {
+                if (pipTarget == PipTarget.ONLINE_WEBVIEW && ::detailWebView.isInitialized) {
+                    injectWebViewPipStyle(true)
+                    detailWebView.onResume()
+                    detailWebView.resumeTimers()
+                }
+                return
+            }
+            val target = when {
+                ::offlinePlayerController.isInitialized && offlinePlayerController.isShown -> PipTarget.OFFLINE_PLAYER
+                customVideoView != null -> PipTarget.ONLINE_CUSTOM_VIEW
+                ::detailView.isInitialized && detailView.visibility == View.VISIBLE && ::playerContainer.isInitialized -> PipTarget.ONLINE_WEBVIEW
+                else -> PipTarget.NONE
+            }
+            if (target == PipTarget.NONE) return
+            pipTarget = target
+            pipSavedRootVisibilities.clear()
+            for (i in 0 until rootContainer.childCount) {
+                val ch = rootContainer.getChildAt(i)
+                pipSavedRootVisibilities[ch] = ch.visibility
+                val keep = (target == PipTarget.ONLINE_CUSTOM_VIEW && ch === customVideoView)
+                if (!keep) {
+                    ch.visibility = View.GONE
+                }
+            }
+            rootContainer.setPadding(0, 0, 0, 0)
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            when (target) {
+                PipTarget.ONLINE_CUSTOM_VIEW -> {
+                    customVideoView?.let { cv ->
+                        cv.visibility = View.VISIBLE
+                        cv.layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                }
+                PipTarget.ONLINE_WEBVIEW -> {
+                    pipWasFullscreen = isPlayerContainerFullscreen
+                    val ov = pipOverlayContainer ?: FrameLayout(this).apply {
+                        setBackgroundColor(Color.BLACK)
+                    }.also { pipOverlayContainer = it }
+                    val parent = playerContainer.parent as? ViewGroup
+                    if (parent != null && parent !== ov) {
+                        pipSavedViewParent = parent
+                        pipSavedViewIndex = parent.indexOfChild(playerContainer)
+                        pipSavedViewLp = playerContainer.layoutParams
+                        parent.removeView(playerContainer)
+                    }
+                    if (ov.parent == null) {
+                        rootContainer.addView(
+                            ov,
+                            FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                        )
+                    }
+                    ov.visibility = View.VISIBLE
+                    if (playerContainer.parent !== ov) {
+                        ov.addView(
+                            playerContainer,
+                            FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                        )
+                    }
+                    playerContainer.visibility = View.VISIBLE
+                    if (::detailWebView.isInitialized) {
+                        detailWebView.onResume()
+                        detailWebView.resumeTimers()
+                        injectWebViewPipStyle(true)
+                    }
+                }
+                PipTarget.OFFLINE_PLAYER -> {
+                    val vHost = offlinePlayerController.getVideoHostView()
+                    offlinePlayerController.setPipChromeHidden(true)
+                    val ov = pipOverlayContainer ?: FrameLayout(this).apply {
+                        setBackgroundColor(Color.BLACK)
+                    }.also { pipOverlayContainer = it }
+                    val parent = vHost.parent as? ViewGroup
+                    if (parent != null && parent !== ov) {
+                        pipSavedViewParent = parent
+                        pipSavedViewIndex = parent.indexOfChild(vHost)
+                        pipSavedViewLp = vHost.layoutParams
+                        parent.removeView(vHost)
+                    }
+                    if (ov.parent == null) {
+                        rootContainer.addView(
+                            ov,
+                            FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                        )
+                    }
+                    ov.visibility = View.VISIBLE
+                    if (vHost.parent !== ov) {
+                        ov.addView(
+                            vHost,
+                            FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                        )
+                    }
+                    vHost.visibility = View.VISIBLE
+                }
+                PipTarget.NONE -> {}
+            }
+        } else {
+            val prevTarget = pipTarget
+            if (prevTarget == PipTarget.NONE && pipSavedRootVisibilities.isEmpty()) return
+            pipTarget = PipTarget.NONE
+
+            val ov = pipOverlayContainer
+            if (ov != null) {
+                val detached = when (prevTarget) {
+                    PipTarget.ONLINE_WEBVIEW -> if (::playerContainer.isInitialized) playerContainer else null
+                    PipTarget.OFFLINE_PLAYER -> if (::offlinePlayerController.isInitialized) offlinePlayerController.getVideoHostView() else null
+                    else -> null
+                }
+                if (detached != null && detached.parent === ov) {
+                    ov.removeView(detached)
+                    val savedP = pipSavedViewParent
+                    if (savedP != null && detached.parent == null) {
+                        savedP.addView(
+                            detached,
+                            pipSavedViewIndex.coerceIn(0, savedP.childCount),
+                            pipSavedViewLp
+                        )
+                    }
+                }
+                if (ov.parent != null) {
+                    rootContainer.removeView(ov)
+                }
+            }
+            pipSavedViewParent = null
+            pipSavedViewIndex = -1
+            pipSavedViewLp = null
+
+            for ((v, vis) in pipSavedRootVisibilities) {
+                if (::snowOverlayView.isInitialized && v === snowOverlayView && !I18n.isSnowEnabled()) {
+                    v.visibility = View.GONE
+                } else {
+                    v.visibility = vis
+                }
+            }
+            pipSavedRootVisibilities.clear()
+
+            if (prevTarget == PipTarget.ONLINE_WEBVIEW && ::detailWebView.isInitialized) {
+                injectWebViewPipStyle(false)
+                if (!pipWasFullscreen && ::playerContainer.isInitialized) {
+                    val maxW = (resources.displayMetrics.widthPixels - dp(28)).coerceAtLeast(dp(240))
+                    val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                    val h = defaultPlayerHeightPx.coerceAtLeast(dp(180))
+                    val w = if (isLandscape) ((h - dp(42)).coerceAtLeast(dp(140)) * 16 / 9).coerceAtMost(maxW) else ViewGroup.LayoutParams.MATCH_PARENT
+                    playerContainer.layoutParams = LinearLayout.LayoutParams(w, h).apply {
+                        gravity = Gravity.CENTER_HORIZONTAL
+                        topMargin = dp(8)
+                    }
+                }
+            }
+            if (prevTarget == PipTarget.OFFLINE_PLAYER && ::offlinePlayerController.isInitialized) {
+                offlinePlayerController.setPipChromeHidden(false)
+            }
+            if (!isPlayerContainerFullscreen) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            rootContainer.requestApplyInsets()
+        }
+    }
+
+    private fun injectWebViewPipStyle(enable: Boolean) {
+        if (!::detailWebView.isInitialized) return
+        val js = if (enable) {
+            """
+            (function(){
+              window.__lainySetPipMode && window.__lainySetPipMode(true);
+              var s = document.getElementById('lainy-pip-style');
+              if (!s) {
+                s = document.createElement('style');
+                s.id = 'lainy-pip-style';
+                (document.head || document.documentElement).appendChild(s);
+              }
+              s.textContent = 'html, body { margin:0!important; padding:0!important; width:100vw!important; height:100vh!important; overflow:hidden!important; background:#000!important; } #topBar, #noticeBanner, #statusOverlay, #trailerOverlay { display:none!important; } iframe, #kodikFrame, #stage, #hlsVideo, video { position:fixed!important; inset:0!important; top:0!important; left:0!important; width:100vw!important; height:100vh!important; max-width:none!important; max-height:none!important; border:0!important; z-index:999999!important; object-fit:contain!important; background:#000!important; }';
+            })();
+            """.trimIndent()
+        } else {
+            """
+            (function(){
+              var s = document.getElementById('lainy-pip-style');
+              if (s && s.parentNode) s.parentNode.removeChild(s);
+              window.__lainySetPipMode && window.__lainySetPipMode(false);
+            })();
+            """.trimIndent()
+        }
+        detailWebView.evaluateJavascript(js, null)
     }
 
     private fun enterPipMode() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            showToast(I18n.t("PiP недоступен на этом устройстве"))
+            return
+        }
         try {
+            preparePipUi(true)
             val params = PictureInPictureParams.Builder()
                 .setAspectRatio(Rational(16, 9))
                 .build()
-            enterPictureInPictureMode(params)
+            val entered = enterPictureInPictureMode(params)
+            if (!entered) {
+                preparePipUi(false)
+                showToast(I18n.t("PiP недоступен на этом устройстве"))
+            }
         } catch (_: Exception) {
-            showToast("PiP недоступен на этом устройстве")
+            preparePipUi(false)
+            showToast(I18n.t("PiP недоступен на этом устройстве"))
         }
     }
 
@@ -556,36 +966,14 @@ class MainActivity : Activity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         isInPipMode = isInPictureInPictureMode
-        if (!::detailContainer.isInitialized || !::playerContainer.isInitialized) return
-
-        for (i in 0 until detailContainer.childCount) {
-            val child = detailContainer.getChildAt(i)
-            if (child !== playerContainer) {
-                child.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
-            }
-        }
         if (isInPictureInPictureMode) {
-            if (::snowOverlayView.isInitialized) snowOverlayView.visibility = View.GONE
-            rootContainer.setPadding(0, 0, 0, 0)
-            detailContainer.setPadding(0, 0, 0, 0)
-            playerContainer.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                resources.displayMetrics.heightPixels.coerceAtLeast(dp(180))
-            )
-            detailView.scrollTo(0, 0)
-            detailWebView.evaluateJavascript("window.__lainySetPipMode && window.__lainySetPipMode(true);", null)
-        } else {
-            detailContainer.setPadding(dp(14), dp(12), dp(14), dp(24))
-            val maxW = (resources.displayMetrics.widthPixels - dp(28)).coerceAtLeast(dp(240))
-            val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-            val h = defaultPlayerHeightPx.coerceAtLeast(dp(180))
-            val w = if (isLandscape) ((h - dp(42)).coerceAtLeast(dp(140)) * 16 / 9).coerceAtMost(maxW) else ViewGroup.LayoutParams.MATCH_PARENT
-            playerContainer.layoutParams = LinearLayout.LayoutParams(w, h).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = dp(8)
+            preparePipUi(true)
+            if (::detailWebView.isInitialized) {
+                detailWebView.onResume()
+                detailWebView.resumeTimers()
             }
-            rootContainer.requestApplyInsets()
-            detailWebView.evaluateJavascript("window.__lainySetPipMode && window.__lainySetPipMode(false);", null)
+        } else {
+            preparePipUi(false)
         }
     }
 
@@ -593,11 +981,33 @@ class MainActivity : Activity() {
         twoFaOverlay != null ||
             customVideoView != null ||
             isPlayerContainerFullscreen ||
+            (::offlinePlayerController.isInitialized && offlinePlayerController.isShown) ||
             (::friendsScreen.isInitialized && friendsScreen.isShown) ||
             (::profileScreen.isInitialized && profileScreen.isShown) ||
             (::detailView.isInitialized && detailView.visibility == View.VISIBLE)
 
+    private fun syncHomeSearchFocusPolicy() {
+        if (!::homeView.isInitialized || !::searchInput.isInitialized) return
+        val overlayOpen =
+            (searchGenresDialog?.isShowing == true) ||
+            (::friendsScreen.isInitialized && friendsScreen.isShown) ||
+            (::profileScreen.isInitialized && profileScreen.isShown) ||
+            (::offlinePlayerController.isInitialized && offlinePlayerController.isShown) ||
+            (::detailView.isInitialized && detailView.visibility == View.VISIBLE)
+        if (overlayOpen) {
+            searchInput.clearFocus()
+            searchInput.isFocusable = false
+            searchInput.isFocusableInTouchMode = false
+            homeView.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        } else {
+            homeView.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            searchInput.isFocusable = true
+            searchInput.isFocusableInTouchMode = true
+        }
+    }
+
     private fun syncBackDispatcherState() {
+        syncHomeSearchFocusPolicy()
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         val needCallback = hasActiveBackConsumer()
         if (needCallback && backCallback == null) {
@@ -631,6 +1041,10 @@ class MainActivity : Activity() {
             twoFaOverlay != null -> return
             customVideoView != null || isPlayerContainerFullscreen -> {
                 setPlayerContainerFullscreen(false)
+                syncBackDispatcherState()
+            }
+            ::offlinePlayerController.isInitialized && offlinePlayerController.isShown -> {
+                offlinePlayerController.close()
                 syncBackDispatcherState()
             }
             ::friendsScreen.isInitialized && friendsScreen.isShown -> {
@@ -1037,20 +1451,32 @@ class MainActivity : Activity() {
         }
         watchedHeaderHost = FrameLayout(this)
         calendarHeaderHost = FrameLayout(this)
+        dailyHeaderHost = FrameLayout(this)
         statsHeaderHost = FrameLayout(this)
+        downloadsHeaderHost = FrameLayout(this)
         emptyHeaderHost = FrameLayout(this)
         homeScrollHeader.addView(continueCard)
 
-        // Search Bar (pill-shaped desktop style)
+        // Search Bar (pill-shaped desktop style) + compact Genres button
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+
         val searchBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = roundedBg(Color.parseColor("#141A2B"), 999, Color.parseColor("#263252"))
             setPadding(dp(14), dp(4), dp(10), dp(4))
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply { marginEnd = dp(8) }
         }
 
         searchInput = EditText(this).apply {
@@ -1076,9 +1502,54 @@ class MainActivity : Activity() {
             }
         }
 
+        searchGenreBtn = TextView(this).apply {
+            text = "${I18n.tr("Фильтры", "Filters")} ▾"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#DCE6FA"))
+            background = roundedBg(Color.parseColor("#141A2B"), 999, Color.parseColor("#263252"))
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            isFocusable = false
+            isFocusableInTouchMode = false
+            setOnClickListener { showSearchGenrePickerDialog() }
+        }
+
         searchBox.addView(searchInput)
         searchBox.addView(clearSearchBtn)
-        homeScrollHeader.addView(searchBox)
+        searchRow.addView(searchBox)
+        searchRow.addView(searchGenreBtn)
+        homeScrollHeader.addView(searchRow)
+
+        activeSearchGenresScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        activeSearchGenresRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        activeSearchGenresScroll.addView(activeSearchGenresRow)
+        homeScrollHeader.addView(activeSearchGenresScroll)
+
+        // Search history quick chips (shown when input is empty & focused)
+        searchHistoryScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        searchHistoryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        searchHistoryScroll.addView(searchHistoryRow)
+        homeScrollHeader.addView(searchHistoryScroll)
 
         // Search Results Panel
         searchPanel = LinearLayout(this).apply {
@@ -1088,7 +1559,7 @@ class MainActivity : Activity() {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(250)
+                dp(280)
             ).apply { topMargin = dp(8) }
         }
 
@@ -1109,10 +1580,47 @@ class MainActivity : Activity() {
         searchPanel.addView(searchHeader)
 
         searchAdapter = SearchAdapter()
+        val footerWrapper = FrameLayout(this)
+        searchLoadMoreFooter = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(10), dp(8), dp(8))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        searchLoadMoreProgress = ProgressBar(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(8) }
+            visibility = View.GONE
+        }
+        searchLoadMoreBtn = TextView(this).apply {
+            text = I18n.tr("Загрузить ещё", "Load more")
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#A0F8FF"))
+            background = roundedBg(Color.parseColor("#122E42"), 8, Color.parseColor("#00C3E1"))
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+            setOnClickListener {
+                if (!isLoadingMoreSearch && searchHasMore) {
+                    val q = searchInput.text?.toString()?.trim().orEmpty()
+                    val effQ = if (q.length >= 3) q else ""
+                    triggerSearch(effQ, append = true)
+                }
+            }
+        }
+        searchLoadMoreFooter.addView(searchLoadMoreProgress)
+        searchLoadMoreFooter.addView(searchLoadMoreBtn)
+        footerWrapper.addView(searchLoadMoreFooter)
+
+        val searchTouchSlop = android.view.ViewConfiguration.get(this).scaledTouchSlop
         searchListView = ListView(this).apply {
+            addFooterView(footerWrapper, null, false)
             adapter = searchAdapter
             isFocusable = false
             isFocusableInTouchMode = false
+            isNestedScrollingEnabled = true
             divider = null
             dividerHeight = dp(6)
             layoutParams = LinearLayout.LayoutParams(
@@ -1120,6 +1628,32 @@ class MainActivity : Activity() {
                 0,
                 1f
             ).apply { topMargin = dp(4) }
+            var touchStartY = 0f
+            setOnTouchListener { v, event ->
+                val canScrollUp = v.canScrollVertically(-1)
+                val canScrollDown = v.canScrollVertically(1)
+                val canScroll = canScrollUp || canScrollDown
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        touchStartY = event.y
+                        v.parent?.requestDisallowInterceptTouchEvent(canScroll)
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (!canScroll) {
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                        } else {
+                            val dy = event.y - touchStartY
+                            val atTopPullingDown = dy > searchTouchSlop && !canScrollUp
+                            val atBottomPullingUp = dy < -searchTouchSlop && !canScrollDown
+                            v.parent?.requestDisallowInterceptTouchEvent(!(atTopPullingDown || atBottomPullingUp))
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                }
+                false
+            }
             setOnItemClickListener { _, _, position, _ ->
                 if (position in searchResults.indices) {
                     openDetail(searchResults[position])
@@ -1299,7 +1833,47 @@ class MainActivity : Activity() {
         }
         homeView.addView(calendarView)
 
+        // Daily Anime View
+        dailyState = Storage.loadDailyAnimeState(this)
+        dailyDirty = Storage.loadDailyAnimeDirty(this)
+        dailyView = ScrollView(this).apply {
+            visibility = View.GONE
+            clipToPadding = false
+            setPadding(0, 0, 0, dp(54))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        homeView.addView(dailyView)
+
+        // Downloads View
+        downloadsView = ScrollView(this).apply {
+            visibility = View.GONE
+            clipToPadding = false
+            setPadding(0, 0, 0, dp(54))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        homeView.addView(downloadsView)
+
+        downloadsTesters = Storage.loadDownloadsTestersCache(this)
+        hideCompletedInSearch = Storage.loadHideCompletedInSearch(this)
+        searchHistory = Storage.loadSearchHistory(this)
         setupSearchWatcher()
+        catalogGenres = AnimeApi.loadCachedCatalogGenres(this)
+        bgPool.execute {
+            val fetched = AnimeApi.fetchCatalogGenres(this, forceRefresh = true)
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed && fetched.isNotEmpty()) {
+                    catalogGenres = fetched
+                }
+            }
+        }
 
         // --- DETAIL VIEW ---
         detailView = buildDetailView()
@@ -1412,6 +1986,9 @@ class MainActivity : Activity() {
                 if (currentDetail != null) {
                     pushSourcesToWebView()
                 }
+                if (activeTab == HomeTab.DailyAnime && ::dailyView.isInitialized && dailyView.visibility == View.VISIBLE) {
+                    renderDailyAnimeView()
+                }
             },
             onSnowChanged = { enabled ->
                 if (::snowOverlayView.isInitialized) {
@@ -1422,7 +1999,16 @@ class MainActivity : Activity() {
             },
             onLanguageChanged = {
                 recreate()
-            }
+            },
+            onDownloadsTestersChanged = { nextCfg ->
+                downloadsTesters = nextCfg
+                updateCloudHeader()
+                refreshWatchedUi()
+            },
+            getDownloadsTesters = { downloadsTesters },
+            isDownloadsAllowedForUser = { isDownloadsAllowed() },
+            onManualCheckUpdates = { checkGithubUpdates(manual = true) },
+            onRequestCleanupWatched = { confirmCleanupWatchedDownloads() }
         )
 
         // --- FRIENDS SCREEN ---
@@ -1455,8 +2041,34 @@ class MainActivity : Activity() {
             }
         )
 
+        offlinePlayerController = OfflinePlayerController(
+            activity = this,
+            downloadManager = downloadManager,
+            onRequestPip = { enterPipMode() },
+            onRequestFullscreen = { fs -> applyFullscreenSystemUi(fs) },
+            onProgressUpdated = { anime, ep, posSec, durSec, completed ->
+                handleOfflineProgressUpdated(anime, ep, posSec, durSec, completed)
+            },
+            onClosed = {
+                if (::snowOverlayView.isInitialized) {
+                    snowOverlayView.visibility = View.VISIBLE
+                }
+                homeView.visibility = View.VISIBLE
+                activeTab = if (isDownloadsAllowed()) HomeTab.Downloads else HomeTab.All
+                refreshWatchedUi()
+                syncBackDispatcherState()
+            }
+        )
+
         rootContainer.addView(homeView)
         rootContainer.addView(detailView)
+        rootContainer.addView(
+            offlinePlayerController.rootView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
         rootContainer.addView(profileScreen.root)
         rootContainer.addView(
             friendsScreen.root,
@@ -2051,6 +2663,11 @@ class MainActivity : Activity() {
             setTextColor(Color.parseColor("#F0F4FA"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        playerDownloadBtn = makeChipButton(I18n.tr("⬇ Скачать", "⬇ Download"), "#142C3A", "#00E5FF") {
+            showDownloadDialog()
+        }.apply {
+            visibility = if (isDownloadsAllowed()) View.VISIBLE else View.GONE
+        }
         playerPipBtn = makeChipButton("⧉ PiP", "#142C3A", "#00E5FF") {
             enterPipMode()
         }.apply {
@@ -2065,6 +2682,7 @@ class MainActivity : Activity() {
             }
         }
         playerHeaderRow.addView(playerTitle)
+        playerHeaderRow.addView(playerDownloadBtn, marginEndParams(dp(6)))
         playerHeaderRow.addView(playerPipBtn, marginEndParams(dp(6)))
         playerHeaderRow.addView(playerOpenBrowserBtn)
         container.addView(playerHeaderRow)
@@ -2482,6 +3100,39 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
+        fun onKodikDubs(itemsJson: String?) {
+            if (itemsJson.isNullOrBlank()) return
+            try {
+                val arr = JSONArray(itemsJson)
+                val parsed = ArrayList<KodikTranslation>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val title = o.optString("title", "").trim()
+                    val embed = o.optString("embedUrl", "").trim()
+                    if (title.isEmpty() || embed.isEmpty() || Storage.isGenericKodikDubLabel(title)) continue
+                    val rawEp = o.optInt("episodesCount", 0)
+                    parsed.add(
+                        KodikTranslation(
+                            title = title,
+                            embedUrl = embed,
+                            translationId = o.optString("id", "").trim().ifEmpty { null },
+                            episodesCount = if (rawEp > 0) rawEp else (currentDetail?.episodesTotal ?: 0),
+                            isSubtitles = o.optBoolean("isSubtitles", false),
+                            isMovie = o.optBoolean("isMovie", false),
+                            isFallbackFindPlayer = false
+                        )
+                    )
+                }
+                if (parsed.isNotEmpty()) {
+                    mainHandler.post {
+                        liveKodikTranslations = parsed
+                        onLiveKodikDubsUpdated?.invoke()
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        @JavascriptInterface
         fun onVoiceChange(
             episode: Int,
             sec: Int,
@@ -2797,7 +3448,10 @@ class MainActivity : Activity() {
           var otitle = String(opt.getAttribute('data-title') || opt.textContent || '').replace(/\s+/g, ' ').trim();
           if (isSub && otitle && otitle.toLowerCase().indexOf('субтит') === -1) otitle += ' (Субтитры)';
           var oembed = (mid && mhash) ? (origin.replace(/\/+$/, '') + '/' + mtype + '/' + mid + '/' + mhash + '/720p') : '';
-          list.push({ id: oid, title: otitle, embedUrl: oembed, isMovie: mtype === 'video', isSubtitles: isSub });
+          var rawText = String(opt.textContent || '').replace(/\s+/g, ' ');
+          var epMatch = rawText.match(/\b(\d{1,4})\s*(?:эп|сер|ep)/i);
+          var epCnt = epMatch ? parseInt(epMatch[1], 10) : 0;
+          list.push({ id: oid, title: otitle, embedUrl: oembed, episodesCount: Number.isFinite(epCnt) && epCnt > 0 ? epCnt : 0, isMovie: mtype === 'video', isSubtitles: isSub });
           if (opt === activeOpt) { trId = oid; trTitle = otitle; trEmbedUrl = oembed; }
         }
       }
@@ -3319,7 +3973,587 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun updateSearchLoadMoreFooter() {
+        if (!::searchLoadMoreFooter.isInitialized) return
+        val show = (searchHasMore || isLoadingMoreSearch) && searchResults.isNotEmpty()
+        searchLoadMoreFooter.visibility = if (show) View.VISIBLE else View.GONE
+        searchLoadMoreProgress.visibility = if (isLoadingMoreSearch) View.VISIBLE else View.GONE
+        searchLoadMoreBtn.visibility = if (isLoadingMoreSearch) View.GONE else View.VISIBLE
+    }
+
+    private fun refreshSearchGenreControls() {
+        if (!::searchGenreBtn.isInitialized || !::activeSearchGenresScroll.isInitialized) return
+        val count = catalogFilters.activeFilterCount()
+        val baseLabel = I18n.tr("Фильтры", "Filters")
+        if (count > 0) {
+            searchGenreBtn.text = "$baseLabel ($count) ▾"
+            searchGenreBtn.setTextColor(Color.parseColor("#A0F8FF"))
+            searchGenreBtn.background = roundedBg(Color.parseColor("#103042"), 999, Color.parseColor("#00E5FF"))
+            activeSearchGenresScroll.visibility = View.VISIBLE
+            activeSearchGenresRow.removeAllViews()
+
+            fun addPill(label: String, fill: String = "#102C3E", stroke: String = "#00C3E1", fg: String = "#A0F8FF", onRemove: () -> Unit) {
+                val pill = TextView(this).apply {
+                    text = "$label ✕"
+                    textSize = 11.5f
+                    setTextColor(Color.parseColor(fg))
+                    background = roundedBg(Color.parseColor(fill), 999, Color.parseColor(stroke))
+                    setPadding(dp(10), dp(5), dp(10), dp(5))
+                    setOnClickListener { onRemove() }
+                }
+                activeSearchGenresRow.addView(pill, marginEndParams(dp(6)))
+            }
+
+            for (g in catalogFilters.genres.toList()) {
+                addPill(g.displayName()) {
+                    catalogFilters = catalogFilters.copy(genres = catalogFilters.genres.filterNot { it.id == g.id })
+                    onSearchGenresUpdated()
+                }
+            }
+            catalogFilters.yearLabel()?.let { yl ->
+                addPill(yl) {
+                    catalogFilters = catalogFilters.copy(yearFrom = null, yearTo = null)
+                    onSearchGenresUpdated()
+                }
+            }
+            catalogFilters.season?.let { sn ->
+                addPill(sn.label()) {
+                    catalogFilters = catalogFilters.copy(season = null)
+                    onSearchGenresUpdated()
+                }
+            }
+            catalogFilters.kind?.let { k ->
+                addPill(k.label()) {
+                    catalogFilters = catalogFilters.copy(kind = null)
+                    onSearchGenresUpdated()
+                }
+            }
+            catalogFilters.status?.let { st ->
+                addPill(st.label()) {
+                    catalogFilters = catalogFilters.copy(status = null)
+                    onSearchGenresUpdated()
+                }
+            }
+            if (catalogFilters.sort != CatalogSort.POPULARITY) {
+                addPill(catalogFilters.sort.label(), "#26163A", "#BE5AFA", "#E9D5FF") {
+                    catalogFilters = catalogFilters.copy(sort = CatalogSort.POPULARITY)
+                    onSearchGenresUpdated()
+                }
+            }
+
+            val clearPill = TextView(this).apply {
+                text = I18n.tr("Сбросить всё", "Reset all")
+                textSize = 11.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#F8A5A5"))
+                background = roundedBg(Color.parseColor("#2C181E"), 999, Color.parseColor("#823A44"))
+                setPadding(dp(10), dp(5), dp(10), dp(5))
+                setOnClickListener {
+                    catalogFilters = catalogFilters.clearedFilters()
+                    onSearchGenresUpdated()
+                }
+            }
+            activeSearchGenresRow.addView(clearPill)
+        } else {
+            searchGenreBtn.text = "$baseLabel ▾"
+            searchGenreBtn.setTextColor(Color.parseColor("#DCE6FA"))
+            searchGenreBtn.background = roundedBg(Color.parseColor("#141A2B"), 999, Color.parseColor("#263252"))
+            activeSearchGenresScroll.visibility = View.GONE
+            activeSearchGenresRow.removeAllViews()
+        }
+    }
+
+    private fun onSearchGenresUpdated() {
+        refreshSearchGenreControls()
+        searchRunnable?.let { mainHandler.removeCallbacks(it) }
+        val q = searchInput.text?.toString()?.trim().orEmpty()
+        val direct = AnimeApi.parseDirectLookup(q)
+        if (direct != null || q.length >= 3 || catalogFilters.hasActiveFilters()) {
+            val effQ = if (direct != null || q.length >= 3) q else ""
+            triggerSearch(effQ, append = false)
+        } else {
+            latestSearchId++
+            searchHasMore = false
+            isLoadingMoreSearch = false
+            searchPage = 1
+            searchPanel.visibility = View.GONE
+            searchResults.clear()
+            searchAdapter.notifyDataSetChanged()
+            updateSearchLoadMoreFooter()
+        }
+    }
+
+    private fun showSearchGenrePickerDialog() {
+        if (::friendsScreen.isInitialized && friendsScreen.isShown) return
+        if (::profileScreen.isInitialized && profileScreen.isShown) return
+        if (::detailView.isInitialized && detailView.visibility == View.VISIBLE) return
+        if (::offlinePlayerController.isInitialized && offlinePlayerController.isShown) return
+        searchInput.clearFocus()
+        if (catalogGenres.size <= 25) {
+            bgPool.execute {
+                val fetched = AnimeApi.fetchCatalogGenres(this, forceRefresh = true)
+                mainHandler.post {
+                    if (!isFinishing && !isDestroyed && fetched.size > catalogGenres.size) {
+                        catalogGenres = fetched
+                    }
+                }
+            }
+        }
+
+        var wSort = catalogFilters.sort
+        var wKind = catalogFilters.kind
+        var wStatus = catalogFilters.status
+        var wSeason = catalogFilters.season
+        var wYearFrom = catalogFilters.yearFrom
+        var wYearTo = catalogFilters.yearTo
+        val wGenres = HashSet<Long>(catalogFilters.genres.map { it.id })
+        val genres = catalogGenres
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(10))
+            background = roundedBg(Color.parseColor("#121829"), 14, Color.parseColor("#00C3E1"))
+        }
+
+        val titleTv = TextView(this).apply {
+            textSize = 16.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F0F6FF"))
+        }
+        fun refreshTitle() {
+            val n = wGenres.size +
+                (if (wYearFrom != null || wYearTo != null) 1 else 0) +
+                (if (wSeason != null) 1 else 0) +
+                (if (wKind != null) 1 else 0) +
+                (if (wStatus != null) 1 else 0) +
+                (if (wSort != CatalogSort.POPULARITY) 1 else 0)
+            titleTv.text = if (n == 0) {
+                I18n.tr("Фильтры каталога", "Catalog filters")
+            } else {
+                "${I18n.tr("Фильтры каталога", "Catalog filters")} ($n)"
+            }
+        }
+        refreshTitle()
+        root.addView(titleTv)
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                minOf(dp(400), (resources.displayMetrics.heightPixels * 0.58f).toInt())
+            ).apply { topMargin = dp(8) }
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(body)
+        root.addView(scroll)
+
+        fun addSectionHeader(label: String): TextView = TextView(this).apply {
+            text = label
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#94B2D2"))
+            setPadding(0, dp(10), 0, dp(5))
+        }.also { body.addView(it) }
+
+        fun makeToggleChip(label: String, selected: Boolean, onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 12f
+            setTextColor(Color.parseColor(if (selected) "#A0F8FF" else "#CBD5E1"))
+            background = roundedBg(
+                Color.parseColor(if (selected) "#12384E" else "#1A2236"),
+                999,
+                Color.parseColor(if (selected) "#00E5FF" else "#2F3E63")
+            )
+            setPadding(dp(11), dp(6), dp(11), dp(6))
+            setOnClickListener { onClick() }
+        }
+
+        fun addHorizChipRow(build: (LinearLayout) -> Unit): LinearLayout {
+            val hsv = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            hsv.addView(row)
+            build(row)
+            body.addView(hsv)
+            return row
+        }
+
+        // 1. Sort
+        addSectionHeader(I18n.tr("Сортировка", "Sort"))
+        val sortRow = addHorizChipRow {}
+        fun renderSortRow() {
+            sortRow.removeAllViews()
+            for (s in CatalogSort.values()) {
+                sortRow.addView(makeToggleChip(s.label(), wSort == s) {
+                    wSort = s
+                    renderSortRow()
+                    refreshTitle()
+                }, marginEndParams(dp(6)))
+            }
+        }
+        renderSortRow()
+
+        // 2. Type
+        addSectionHeader(I18n.tr("Тип", "Type"))
+        val kindRow = addHorizChipRow {}
+        fun renderKindRow() {
+            kindRow.removeAllViews()
+            kindRow.addView(makeToggleChip(I18n.tr("Любой", "Any"), wKind == null) {
+                wKind = null
+                renderKindRow()
+                refreshTitle()
+            }, marginEndParams(dp(6)))
+            for (k in CatalogKind.values()) {
+                kindRow.addView(makeToggleChip(k.label(), wKind == k) {
+                    wKind = if (wKind == k) null else k
+                    renderKindRow()
+                    refreshTitle()
+                }, marginEndParams(dp(6)))
+            }
+        }
+        renderKindRow()
+
+        // 3. Status
+        addSectionHeader(I18n.tr("Статус", "Status"))
+        val statusRow = addHorizChipRow {}
+        fun renderStatusRow() {
+            statusRow.removeAllViews()
+            statusRow.addView(makeToggleChip(I18n.tr("Любой", "Any"), wStatus == null) {
+                wStatus = null
+                renderStatusRow()
+                refreshTitle()
+            }, marginEndParams(dp(6)))
+            for (st in CatalogStatus.values()) {
+                statusRow.addView(makeToggleChip(st.label(), wStatus == st) {
+                    wStatus = if (wStatus == st) null else st
+                    renderStatusRow()
+                    refreshTitle()
+                }, marginEndParams(dp(6)))
+            }
+        }
+        renderStatusRow()
+
+        // 4. Season
+        addSectionHeader(I18n.tr("Сезон", "Season"))
+        val seasonRow = addHorizChipRow {}
+        fun renderSeasonRow() {
+            seasonRow.removeAllViews()
+            seasonRow.addView(makeToggleChip(I18n.tr("Любой", "Any"), wSeason == null) {
+                wSeason = null
+                renderSeasonRow()
+                refreshTitle()
+            }, marginEndParams(dp(6)))
+            for (sn in CatalogSeason.values()) {
+                seasonRow.addView(makeToggleChip(sn.label(), wSeason == sn) {
+                    wSeason = if (wSeason == sn) null else sn
+                    renderSeasonRow()
+                    refreshTitle()
+                }, marginEndParams(dp(6)))
+            }
+        }
+        renderSeasonRow()
+
+        // 5. Year / Range
+        addSectionHeader(I18n.tr("Год / Период", "Year / Range"))
+        val yearRow = addHorizChipRow {}
+        val yearFromEt = EditText(this).apply {
+            hint = I18n.tr("От", "From")
+            setHintTextColor(Color.parseColor("#78808E"))
+            setTextColor(Color.parseColor("#F0F4FA"))
+            textSize = 13f
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            background = roundedBg(Color.parseColor("#182036"), 8, Color.parseColor("#2E3D63"))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setText(wYearFrom?.toString().orEmpty())
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+        }
+        val yearToEt = EditText(this).apply {
+            hint = I18n.tr("До", "To")
+            setHintTextColor(Color.parseColor("#78808E"))
+            setTextColor(Color.parseColor("#F0F4FA"))
+            textSize = 13f
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            background = roundedBg(Color.parseColor("#182036"), 8, Color.parseColor("#2E3D63"))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setText(wYearTo?.toString().orEmpty())
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val yearPresets = listOf(
+            Triple(null, null, I18n.tr("Любой", "Any")),
+            Triple(2026, 2026, "2026"),
+            Triple(2025, 2025, "2025"),
+            Triple(2024, 2024, "2024"),
+            Triple(2020, 2023, "2020–2023"),
+            Triple(2010, 2019, "2010–2019"),
+            Triple(null, 2009, I18n.tr("До 2010", "Before 2010"))
+        )
+        fun renderYearRow() {
+            yearRow.removeAllViews()
+            for ((yf, yt, lbl) in yearPresets) {
+                val active = wYearFrom == yf && wYearTo == yt
+                yearRow.addView(makeToggleChip(lbl, active) {
+                    wYearFrom = yf
+                    wYearTo = yt
+                    yearFromEt.setText(yf?.toString().orEmpty())
+                    yearToEt.setText(yt?.toString().orEmpty())
+                    renderYearRow()
+                    refreshTitle()
+                }, marginEndParams(dp(6)))
+            }
+        }
+        renderYearRow()
+        val yearInputsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        yearInputsRow.addView(yearFromEt)
+        yearInputsRow.addView(yearToEt)
+        body.addView(yearInputsRow)
+
+        val yearWatcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                wYearFrom = yearFromEt.text?.toString()?.trim()?.toIntOrNull()?.takeIf { it in 1960..2030 }
+                wYearTo = yearToEt.text?.toString()?.trim()?.toIntOrNull()?.takeIf { it in 1960..2030 }
+                renderYearRow()
+                refreshTitle()
+            }
+        }
+        yearFromEt.addTextChangedListener(yearWatcher)
+        yearToEt.addTextChangedListener(yearWatcher)
+
+        // 6. Genres
+        val genresHeaderTv = addSectionHeader(
+            if (wGenres.isEmpty()) I18n.tr("Жанры", "Genres")
+            else "${I18n.tr("Жанры", "Genres")} (${wGenres.size})"
+        )
+        val filterEt = EditText(this).apply {
+            hint = I18n.tr("Фильтр по названию жанра...", "Filter genre name...")
+            setHintTextColor(Color.parseColor("#78808E"))
+            setTextColor(Color.parseColor("#F0F4FA"))
+            textSize = 13.5f
+            background = roundedBg(Color.parseColor("#182036"), 8, Color.parseColor("#2E3D63"))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        body.addView(filterEt)
+
+        val listCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(listCol)
+
+        fun renderGenreRows(filterRaw: String) {
+            listCol.removeAllViews()
+            val fq = filterRaw.trim().lowercase()
+            val filtered = genres.filter {
+                fq.isEmpty() ||
+                    it.nameRu.lowercase().contains(fq) ||
+                    it.nameEn.lowercase().contains(fq)
+            }
+            var i = 0
+            while (i < filtered.size) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(6) }
+                }
+                for (col in 0 until 2) {
+                    val idx = i + col
+                    val cellLp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (col == 0) marginEnd = dp(6)
+                    }
+                    if (idx < filtered.size) {
+                        val g = filtered[idx]
+                        val chip = TextView(this).apply {
+                            fun style(sel: Boolean) {
+                                text = if (sel) "✓ ${g.displayName()}" else g.displayName()
+                                setTextColor(Color.parseColor(if (sel) "#A0F8FF" else "#CBD5E1"))
+                                background = roundedBg(
+                                    Color.parseColor(if (sel) "#12384E" else "#1A2236"),
+                                    8,
+                                    Color.parseColor(if (sel) "#00E5FF" else "#2F3E63")
+                                )
+                            }
+                            textSize = 12.5f
+                            setPadding(dp(10), dp(8), dp(10), dp(8))
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            style(wGenres.contains(g.id))
+                            setOnClickListener {
+                                val nextSel = if (wGenres.contains(g.id)) {
+                                    wGenres.remove(g.id)
+                                    false
+                                } else {
+                                    wGenres.add(g.id)
+                                    true
+                                }
+                                style(nextSel)
+                                genresHeaderTv.text = if (wGenres.isEmpty()) {
+                                    I18n.tr("Жанры", "Genres")
+                                } else {
+                                    "${I18n.tr("Жанры", "Genres")} (${wGenres.size})"
+                                }
+                                refreshTitle()
+                            }
+                        }
+                        row.addView(chip, cellLp)
+                    } else {
+                        row.addView(View(this), cellLp)
+                    }
+                }
+                listCol.addView(row)
+                i += 2
+            }
+        }
+        renderGenreRows("")
+
+        filterEt.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                renderGenreRows(s?.toString().orEmpty())
+            }
+        })
+
+        var dlg: AlertDialog? = null
+        val hideCompletedCb = android.widget.CheckBox(this).apply {
+            text = I18n.tr("Скрывать просмотренное", "Hide completed")
+            isChecked = hideCompletedInSearch
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setOnCheckedChangeListener { _, checked ->
+                hideCompletedInSearch = checked
+                Storage.saveHideCompletedInSearch(this@MainActivity, checked)
+                searchAdapter.notifyDataSetChanged()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        (filterEt.parent as? LinearLayout)?.addView(hideCompletedCb)
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        val clearBtn = TextView(this).apply {
+            text = I18n.tr("Сбросить всё", "Reset all")
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F8A5A5"))
+            background = roundedBg(Color.parseColor("#30181E"), 8, Color.parseColor("#823A44"))
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setOnClickListener {
+                catalogFilters = catalogFilters.clearedFilters()
+                dlg?.dismiss()
+                onSearchGenresUpdated()
+            }
+        }
+        val spacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
+        }
+        val applyBtn = TextView(this).apply {
+            text = I18n.tr("Применить", "Apply")
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0B0F19"))
+            background = roundedBg(Color.parseColor("#00E5FF"), 8)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setOnClickListener {
+                catalogFilters = CatalogFilters(
+                    query = searchInput.text?.toString()?.trim().orEmpty(),
+                    genres = genres.filter { wGenres.contains(it.id) },
+                    yearFrom = wYearFrom,
+                    yearTo = wYearTo,
+                    season = wSeason,
+                    kind = wKind,
+                    status = wStatus,
+                    sort = wSort,
+                    page = 1
+                )
+                dlg?.dismiss()
+                onSearchGenresUpdated()
+            }
+        }
+        btnRow.addView(clearBtn)
+        btnRow.addView(spacer)
+        btnRow.addView(applyBtn)
+        root.addView(btnRow)
+
+        dlg = AlertDialog.Builder(this)
+            .setView(root)
+            .create()
+        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dlg.setOnDismissListener {
+            if (searchGenresDialog === dlg) {
+                searchGenresDialog = null
+            }
+            syncHomeSearchFocusPolicy()
+        }
+        searchGenresDialog = dlg
+        syncHomeSearchFocusPolicy()
+        dlg.show()
+    }
+
+    private fun renderSearchHistoryChips() {
+        if (!::searchHistoryScroll.isInitialized || !::searchHistoryRow.isInitialized) return
+        val q = searchInput.text?.toString()?.trim().orEmpty()
+        val show = q.isEmpty() && searchHistory.isNotEmpty() &&
+            (!::detailView.isInitialized || detailView.visibility != View.VISIBLE)
+        searchHistoryScroll.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) return
+        searchHistoryRow.removeAllViews()
+        searchHistoryRow.addView(TextView(this).apply {
+            text = I18n.tr("Недавние:", "Recent:")
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, 0, dp(6), 0)
+        })
+        for (item in searchHistory) {
+            searchHistoryRow.addView(TextView(this).apply {
+                text = item
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#C8DCF8"))
+                background = roundedBg(Color.parseColor("#141A28"), 999, Color.parseColor("#2E3A56"))
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                setOnClickListener {
+                    searchInput.setText(item)
+                    searchInput.setSelection(item.length)
+                    triggerSearch(item, append = false)
+                    renderSearchHistoryChips()
+                }
+            }, marginEndParams(dp(6)))
+        }
+        searchHistoryRow.addView(TextView(this).apply {
+            text = I18n.tr("Очистить", "Clear")
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#F8A5A5"))
+            setPadding(dp(6), dp(4), dp(4), dp(4))
+            setOnClickListener {
+                Storage.clearSearchHistory(this@MainActivity)
+                searchHistory = emptyList()
+                renderSearchHistoryChips()
+            }
+        })
+    }
+
     private fun setupSearchWatcher() {
+        searchInput.setOnFocusChangeListener { _, _ -> renderSearchHistoryChips() }
         searchInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -3327,36 +4561,58 @@ class MainActivity : Activity() {
                 val q = s?.toString()?.trim() ?: ""
                 clearSearchBtn.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
                 searchRunnable?.let { mainHandler.removeCallbacks(it) }
+                renderSearchHistoryChips()
 
                 val direct = AnimeApi.parseDirectLookup(q)
-                if (direct == null && q.length < 3) {
+                if (direct == null && q.length < 3 && !catalogFilters.hasActiveFilters()) {
                     latestSearchId++
+                    searchHasMore = false
+                    isLoadingMoreSearch = false
+                    searchPage = 1
                     searchPanel.visibility = View.GONE
                     searchResults.clear()
                     searchAdapter.notifyDataSetChanged()
+                    updateSearchLoadMoreFooter()
                     return
                 }
 
-                val r = Runnable { triggerSearch(q) }
+                val effQ = if (direct != null || q.length >= 3) q else ""
+                val r = Runnable { triggerSearch(effQ, append = false) }
                 searchRunnable = r
                 mainHandler.postDelayed(r, 450L)
             }
         })
     }
 
-    private fun triggerSearch(query: String) {
+    private fun triggerSearch(query: String, append: Boolean = false) {
         val reqId = ++latestSearchId
-        val direct = AnimeApi.parseDirectLookup(query)
-        searchPanel.visibility = View.VISIBLE
-        searchProgress.visibility = View.VISIBLE
-        searchStatusLabel.setTextColor(Color.parseColor("#A8B4C8"))
-        searchStatusLabel.text = if (direct != null) {
-            I18n.t("Открытие тайтла по ссылке / ID...")
-        } else {
-            I18n.t("Поиск на AniLiberty и Shikimori...")
+        val direct = if (!append) AnimeApi.parseDirectLookup(query) else null
+        if (!append && direct == null && query.length >= 2) {
+            searchHistory = Storage.addSearchHistory(this, query)
+            renderSearchHistoryChips()
         }
-        searchResults.clear()
-        searchAdapter.notifyDataSetChanged()
+        val targetPage = if (append) searchPage + 1 else 1
+        val filtersSnapshot = catalogFilters.copy(query = query, page = targetPage)
+
+        searchPanel.visibility = View.VISIBLE
+        if (append) {
+            isLoadingMoreSearch = true
+            updateSearchLoadMoreFooter()
+        } else {
+            searchPage = 1
+            searchHasMore = false
+            isLoadingMoreSearch = false
+            searchProgress.visibility = View.VISIBLE
+            searchStatusLabel.setTextColor(Color.parseColor("#A8B4C8"))
+            searchStatusLabel.text = when {
+                direct != null -> I18n.t("Открытие тайтла по ссылке / ID...")
+                query.isEmpty() && filtersSnapshot.hasActiveFilters() -> I18n.tr("Поиск по каталогу...", "Browsing catalog...")
+                else -> I18n.t("Поиск на AniLiberty и Shikimori...")
+            }
+            searchResults.clear()
+            searchAdapter.notifyDataSetChanged()
+            updateSearchLoadMoreFooter()
+        }
 
         bgPool.execute {
             if (direct != null) {
@@ -3376,28 +4632,98 @@ class MainActivity : Activity() {
                         }
                     }
                 }
+            } else if (!append) {
+                var hadPartialRender = false
+                AnimeApi.searchCatalogProgressive(filtersSnapshot) { res, isFinal ->
+                    mainHandler.post {
+                        if (reqId != latestSearchId) return@post
+                        if (isFinal) {
+                            searchProgress.visibility = View.GONE
+                            isLoadingMoreSearch = false
+                        }
+                        when (res) {
+                            is ApiResult.Ok -> {
+                                searchPage = targetPage
+                                searchHasMore = res.value.hasMore
+                                val keepScroll = hadPartialRender && isFinal
+                                searchResults.clear()
+                                searchResults.addAll(res.value.items)
+                                searchAdapter.notifyDataSetChanged()
+                                if (!keepScroll) {
+                                    searchListView.setSelectionFromTop(0, 0)
+                                }
+                                if (!isFinal) {
+                                    hadPartialRender = true
+                                }
+                                updateSearchLoadMoreFooter()
+                                val warn = res.value.warning
+                                if (!isFinal) {
+                                    searchStatusLabel.setTextColor(Color.parseColor("#A8B4C8"))
+                                    searchStatusLabel.text = I18n.tr(
+                                        "Найдено: ${searchResults.size} • Дозагрузка Shikimori...",
+                                        "Found: ${searchResults.size} • Loading Shikimori..."
+                                    )
+                                } else if (warn != null) {
+                                    searchStatusLabel.setTextColor(Color.parseColor("#F06E6E"))
+                                    searchStatusLabel.text = I18n.t("Найдено: ${searchResults.size} • $warn")
+                                } else {
+                                    searchStatusLabel.setTextColor(Color.parseColor("#A8B4C8"))
+                                    searchStatusLabel.text = if (searchResults.isEmpty()) I18n.t("Ничего не найдено") else I18n.t("Найдено: ${searchResults.size}")
+                                }
+                            }
+                            is ApiResult.Err -> {
+                                if (isFinal) {
+                                    searchResults.clear()
+                                    searchHasMore = false
+                                    searchAdapter.notifyDataSetChanged()
+                                    updateSearchLoadMoreFooter()
+                                    searchStatusLabel.setTextColor(Color.parseColor("#F06E6E"))
+                                    searchStatusLabel.text = res.message
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
-                val res = AnimeApi.searchReleases(query)
+                val res = AnimeApi.searchCatalog(filtersSnapshot)
                 mainHandler.post {
                     if (reqId != latestSearchId) return@post
                     searchProgress.visibility = View.GONE
+                    isLoadingMoreSearch = false
                     when (res) {
                         is ApiResult.Ok -> {
-                            searchResults.clear()
-                            searchResults.addAll(res.value.items)
+                            searchPage = targetPage
+                            searchHasMore = res.value.hasMore
+                            val seenKeys = HashSet<String>(searchResults.map { "${it.source}:${it.id}" })
+                            val seenSh = HashSet<Long>(searchResults.mapNotNull { it.effectiveShikimoriId() })
+                            val seenTitles = HashSet<String>(
+                                searchResults.map { AnimeApi.normalizeTitleForMatch(it.displayTitle()) }.filter { it.isNotEmpty() }
+                            )
+                            for (item in res.value.items) {
+                                val k = "${item.source}:${item.id}"
+                                val sh = item.effectiveShikimoriId()
+                                val tk = AnimeApi.normalizeTitleForMatch(item.displayTitle())
+                                if (seenKeys.contains(k) || (sh != null && seenSh.contains(sh)) || (tk.isNotEmpty() && seenTitles.contains(tk))) {
+                                    continue
+                                }
+                                seenKeys.add(k)
+                                if (sh != null) seenSh.add(sh)
+                                if (tk.isNotEmpty()) seenTitles.add(tk)
+                                searchResults.add(item)
+                            }
                             searchAdapter.notifyDataSetChanged()
+                            updateSearchLoadMoreFooter()
                             val warn = res.value.warning
                             if (warn != null) {
                                 searchStatusLabel.setTextColor(Color.parseColor("#F06E6E"))
-                                searchStatusLabel.text = I18n.t("Найдено: ${res.value.items.size} • $warn")
+                                searchStatusLabel.text = I18n.t("Найдено: ${searchResults.size} • $warn")
                             } else {
                                 searchStatusLabel.setTextColor(Color.parseColor("#A8B4C8"))
-                                searchStatusLabel.text = if (res.value.items.isEmpty()) I18n.t("Ничего не найдено") else I18n.t("Найдено: ${res.value.items.size}")
+                                searchStatusLabel.text = if (searchResults.isEmpty()) I18n.t("Ничего не найдено") else I18n.t("Найдено: ${searchResults.size}")
                             }
                         }
                         is ApiResult.Err -> {
-                            searchResults.clear()
-                            searchAdapter.notifyDataSetChanged()
+                            updateSearchLoadMoreFooter()
                             searchStatusLabel.setTextColor(Color.parseColor("#F06E6E"))
                             searchStatusLabel.text = res.message
                         }
@@ -3446,6 +4772,9 @@ class MainActivity : Activity() {
             shikimoriId = sanitizedShId
         )
         currentDetail = release
+        if (::playerDownloadBtn.isInitialized) {
+            playerDownloadBtn.visibility = if (isDownloadsAllowed()) View.VISIBLE else View.GONE
+        }
         isPlayerPlaying = false
         homeView.visibility = View.GONE
         detailView.visibility = View.VISIBLE
@@ -3567,6 +4896,7 @@ class MainActivity : Activity() {
         // Reset unified player state
         kodikLoading = false
         kodikCatalog = null
+        liveKodikTranslations = emptyList()
         kodikError = null
         alEpisodesLoading = false
         alEpisodes = emptyList()
@@ -3960,6 +5290,7 @@ class MainActivity : Activity() {
         ImageLoader.invalidate(this, active.posterUrl, oldShId)
         ImageLoader.invalidate(this, active.thumbUrl, oldShId)
         kodikCatalog = null
+        liveKodikTranslations = emptyList()
         kodikError = null
         kodikLoading = true
         updatePlayerUi()
@@ -4251,6 +5582,7 @@ class MainActivity : Activity() {
         kodikLoading = true
         kodikError = null
         kodikCatalog = null
+        liveKodikTranslations = emptyList()
         updatePlayerUi()
 
         bgPool.execute {
@@ -4269,6 +5601,7 @@ class MainActivity : Activity() {
                     }
                     is ApiResult.Err -> {
                         kodikCatalog = null
+        liveKodikTranslations = emptyList()
                         kodikError = res.message
                     }
                 }
@@ -7313,6 +8646,9 @@ class MainActivity : Activity() {
     if (!e || e.data === undefined || e.data === null) return;
     if (e.data && typeof e.data === 'object' && e.data.__lainyKodikState) {
       const ks = e.data.__lainyKodikState;
+      if (Array.isArray(ks.translations) && ks.translations.length > 0) {
+        try { window.LainyPlayer?.onKodikDubs(JSON.stringify(ks.translations)); } catch (_) {}
+      }
       syncKodikTranslationSelection(ks.translationId, ks.translationTitle, ks.embedUrl || ks.baseUrl, ks.translations, { fromUserChange: !!ks.fromUserChange });
       return;
     }
@@ -8547,7 +9883,7 @@ class MainActivity : Activity() {
                 HomeTab.Planned -> st == STATUS_PLANNED
                 HomeTab.Watched -> st == STATUS_WATCHED
                 HomeTab.Dropped -> st == STATUS_DROPPED
-                HomeTab.Stats, HomeTab.Calendar -> false
+                HomeTab.Stats, HomeTab.Calendar, HomeTab.Downloads, HomeTab.DailyAnime -> false
             }
             if (!matchesStatus) return@mapIndexedNotNull null
             if (genreFilter != null && entry.genres.none { it.trim().equals(genreFilter, ignoreCase = true) }) {
@@ -8651,12 +9987,15 @@ class MainActivity : Activity() {
 
     private fun refreshWatchedUi() {
         updateContinueWatchingCard()
+        if (!isDownloadsAllowed() && activeTab == HomeTab.Downloads) {
+            activeTab = HomeTab.All
+        }
         val allCount = groupedEntriesForTab(HomeTab.All).size
         val watchingCount = groupedEntriesForTab(HomeTab.Watching).size
         val plannedCount = groupedEntriesForTab(HomeTab.Planned).size
         val watchedCount = groupedEntriesForTab(HomeTab.Watched).size
         val droppedCount = groupedEntriesForTab(HomeTab.Dropped).size
-        val isSpecialTab = activeTab == HomeTab.Stats || activeTab == HomeTab.Calendar
+        val isSpecialTab = activeTab == HomeTab.Stats || activeTab == HomeTab.Calendar || activeTab == HomeTab.Downloads || activeTab == HomeTab.DailyAnime
         val genres = allLibraryGenres()
         if (selectedGenre != null && genres.none { it.equals(selectedGenre, ignoreCase = true) }) {
             selectedGenre = null
@@ -8671,13 +10010,39 @@ class MainActivity : Activity() {
             filterBar.visibility = View.GONE
             emptyStateScroll.visibility = View.GONE
             watchedListView.visibility = View.GONE
-            if (activeTab == HomeTab.Stats) {
+            if (activeTab == HomeTab.Downloads) {
+                stopDailyCountdownTicker()
+                statsView.visibility = View.GONE
                 calendarView.visibility = View.GONE
+                dailyView.visibility = View.GONE
+                downloadsView.visibility = View.VISIBLE
+                attachHomeScrollHeaderTo(downloadsHeaderHost)
+                renderDownloadsView()
+            } else if (activeTab == HomeTab.Stats) {
+                stopDailyCountdownTicker()
+                downloadsView.visibility = View.GONE
+                calendarView.visibility = View.GONE
+                dailyView.visibility = View.GONE
                 statsView.visibility = View.VISIBLE
                 attachHomeScrollHeaderTo(statsHeaderHost)
                 renderStatsView()
-            } else {
+            } else if (activeTab == HomeTab.DailyAnime) {
+                downloadsView.visibility = View.GONE
                 statsView.visibility = View.GONE
+                calendarView.visibility = View.GONE
+                dailyView.visibility = View.VISIBLE
+                attachHomeScrollHeaderTo(dailyHeaderHost)
+                normalizeLocalDailyForToday()
+                if (session == null && dailyState.anime == null && !dailyLoading && dailyError == null) {
+                    rollDailyAnime(isReroll = false)
+                }
+                renderDailyAnimeView()
+                startDailyCountdownTicker()
+            } else {
+                stopDailyCountdownTicker()
+                downloadsView.visibility = View.GONE
+                statsView.visibility = View.GONE
+                dailyView.visibility = View.GONE
                 calendarView.visibility = View.VISIBLE
                 attachHomeScrollHeaderTo(calendarHeaderHost)
                 if (!calendarFetched && !calendarLoading) {
@@ -8688,8 +10053,11 @@ class MainActivity : Activity() {
             return
         }
 
+        stopDailyCountdownTicker()
+        downloadsView.visibility = View.GONE
         statsView.visibility = View.GONE
         calendarView.visibility = View.GONE
+        dailyView.visibility = View.GONE
         filterBar.visibility = View.VISIBLE
         sortBtn.text = I18n.t("Сорт: ${activeSort.label} ▾")
         genreBtn.text = I18n.t("Жанр: ${selectedGenre ?: "Все жанры"} ▾")
@@ -8748,15 +10116,26 @@ class MainActivity : Activity() {
         droppedCount: Int
     ) {
         tabsRow.removeAllViews()
-        val tabs = listOf(
-            HomeTab.All to I18n.tr("Все ($allCount)", "All ($allCount)"),
-            HomeTab.Watching to I18n.tr("Смотрю ($watchingCount)", "Watching ($watchingCount)"),
-            HomeTab.Planned to I18n.tr("В планах ($plannedCount)", "Plan to watch ($plannedCount)"),
-            HomeTab.Watched to I18n.tr("Просмотрено ($watchedCount)", "Completed ($watchedCount)"),
-            HomeTab.Dropped to I18n.tr("Брошено ($droppedCount)", "Dropped ($droppedCount)"),
-            HomeTab.Stats to I18n.tr("📊 Статистика", "📊 Statistics"),
-            HomeTab.Calendar to I18n.tr("📅 Календарь", "📅 Calendar")
-        )
+        val dlCount = downloadManager.animesSnapshot().size
+        val dlActive = downloadManager.activeCount()
+        val dlLabel = if (dlActive > 0) {
+            I18n.tr("📥 Загрузки ($dlCount) • $dlActive", "📥 Downloads ($dlCount) • $dlActive")
+        } else {
+            I18n.tr("📥 Загрузки ($dlCount)", "📥 Downloads ($dlCount)")
+        }
+        val tabs = ArrayList<Pair<HomeTab, String>>(9).apply {
+            add(HomeTab.All to I18n.tr("Все ($allCount)", "All ($allCount)"))
+            add(HomeTab.Watching to I18n.tr("Смотрю ($watchingCount)", "Watching ($watchingCount)"))
+            add(HomeTab.Planned to I18n.tr("В планах ($plannedCount)", "Plan to watch ($plannedCount)"))
+            add(HomeTab.Watched to I18n.tr("Просмотрено ($watchedCount)", "Completed ($watchedCount)"))
+            add(HomeTab.Dropped to I18n.tr("Брошено ($droppedCount)", "Dropped ($droppedCount)"))
+            if (isDownloadsAllowed()) {
+                add(HomeTab.Downloads to dlLabel)
+            }
+            add(HomeTab.Stats to I18n.tr("📊 Статистика", "📊 Statistics"))
+            add(HomeTab.Calendar to I18n.tr("📅 Календарь", "📅 Calendar"))
+            add(HomeTab.DailyAnime to I18n.tr("✨ Аниме дня", "✨ Daily Anime"))
+        }
         val pal = currentAccentPalette()
         for ((tab, label) in tabs) {
             val active = activeTab == tab
@@ -8781,10 +10160,19 @@ class MainActivity : Activity() {
                 setOnClickListener {
                     if (activeTab != tab) {
                         activeTab = tab
+                        if (tab == HomeTab.DailyAnime) {
+                            normalizeLocalDailyForToday()
+                            val autoRoll = dailyState.anime == null && !dailyLoading && dailyError == null
+                            if (session != null) {
+                                syncDailyAnimeFromCloudAsync(autoRollIfEmpty = autoRoll)
+                            }
+                        }
                         refreshWatchedUi()
                         val targetView = when {
+                            tab == HomeTab.Downloads -> downloadsView
                             tab == HomeTab.Stats -> statsView
                             tab == HomeTab.Calendar -> calendarView
+                            tab == HomeTab.DailyAnime -> dailyView
                             watchedListView.visibility == View.VISIBLE -> watchedListView
                             else -> emptyStateScroll
                         }
@@ -8794,6 +10182,930 @@ class MainActivity : Activity() {
             }
             tabsRow.addView(tv, marginEndParams(dp(6)))
         }
+    }
+
+    private fun loadLocalPosterInto(path: String?, target: ImageView) {
+        if (path.isNullOrBlank()) {
+            target.setImageDrawable(null)
+            return
+        }
+        synchronized(localPosterCache) {
+            if (localPosterCache.containsKey(path)) {
+                target.setImageBitmap(localPosterCache[path])
+                return
+            }
+        }
+        target.tag = path
+        bgPool.execute {
+            val bmp = try {
+                BitmapFactory.decodeFile(path)
+            } catch (_: Throwable) {
+                null
+            }
+            synchronized(localPosterCache) {
+                localPosterCache[path] = bmp
+            }
+            mainHandler.post {
+                if (target.tag == path) {
+                    target.setImageBitmap(bmp)
+                }
+            }
+        }
+    }
+
+    private fun renderDownloadsView() {
+        downloadsView.isFillViewport = true
+        (downloadsHeaderHost.parent as? ViewGroup)?.removeView(downloadsHeaderHost)
+        downloadsView.removeAllViews()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setPadding(0, 0, 0, dp(16))
+        }
+        root.addView(downloadsHeaderHost)
+
+        val cleanupRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(10))
+        }
+        val autoDelOn = Storage.loadAutoDeleteWatchedDownloads(this)
+        cleanupRow.addView(makeChipButton(
+            if (autoDelOn) I18n.tr("✓ Автоудаление", "✓ Auto-delete") else I18n.tr("Автоудаление", "Auto-delete"),
+            if (autoDelOn) "#142C3A" else "#161C2C",
+            if (autoDelOn) "#00E5FF" else "#9EB0CE"
+        ) {
+            Storage.saveAutoDeleteWatchedDownloads(this, !autoDelOn)
+            renderDownloadsView()
+        }, marginEndParams(dp(6)))
+        val (wc, wb) = collectWatchedDownloadedStats()
+        if (wc > 0) {
+            cleanupRow.addView(makeChipButton(
+                I18n.tr(
+                    "🧹 Удалить просмотренное ($wc, ${DownloadManager.formatBytes(wb)})",
+                    "🧹 Delete watched ($wc, ${DownloadManager.formatBytes(wb)})"
+                ),
+                "#30161C",
+                "#FCA5A5"
+            ) {
+                confirmCleanupWatchedDownloads()
+            })
+        }
+        root.addView(cleanupRow)
+
+        val tasks = downloadManager.tasksSnapshot()
+        if (tasks.isNotEmpty()) {
+            val qCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBg(Color.parseColor("#131A2B"), 10, Color.parseColor("#2A3B5E"))
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(12) }
+            }
+            val qHead = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            qHead.addView(TextView(this).apply {
+                text = I18n.tr("Очередь загрузок", "Download queue")
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#F0F6FF"))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            qHead.addView(makeChipButton(I18n.tr("Очистить", "Clear"), "#1C2436", "#CBD5E1") {
+                downloadManager.clearFinishedTasks()
+            })
+            qCard.addView(qHead)
+
+            for (t in tasks) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, dp(8), 0, 0)
+                }
+                val top = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val title = if (I18n.isEn() && !t.titleEn.isNullOrBlank()) t.titleEn else t.titleRu
+                val statusTxt = DownloadManager.formatTaskStatus(t)
+                val infoCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                infoCol.addView(TextView(this).apply {
+                    text = "$title • Ep ${t.episodeNumber} (${t.dubName}, ${t.resolution})"
+                    textSize = 12.5f
+                    setTextColor(Color.parseColor("#E2ECF8"))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                infoCol.addView(TextView(this).apply {
+                    text = statusTxt
+                    textSize = 11f
+                    setTextColor(
+                        when (t.status) {
+                            DownloadStatus.ERROR -> Color.parseColor("#F87171")
+                            DownloadStatus.COMPLETED -> Color.parseColor("#6EE7B7")
+                            DownloadStatus.CANCELLED -> Color.parseColor("#94A3B8")
+                            else -> Color.parseColor("#7DD3FC")
+                        }
+                    )
+                })
+                top.addView(infoCol)
+                if (t.status == DownloadStatus.QUEUED || t.status == DownloadStatus.RESOLVING ||
+                    t.status == DownloadStatus.DOWNLOADING || t.status == DownloadStatus.REMUXING ||
+                    t.status == DownloadStatus.COMPRESSING
+                ) {
+                    top.addView(makeChipButton("✕", "#2D1C24", "#F87171") {
+                        downloadManager.cancelTask(t.taskId)
+                    })
+                } else if (t.status == DownloadStatus.ERROR || t.status == DownloadStatus.CANCELLED) {
+                    top.addView(makeChipButton(I18n.tr("Повторить", "Retry"), "#1A2C3E", "#7DD3FC") {
+                        downloadManager.retryTask(t.taskId)
+                    })
+                }
+                row.addView(top)
+                if (t.status == DownloadStatus.DOWNLOADING || t.status == DownloadStatus.REMUXING ||
+                    t.status == DownloadStatus.COMPRESSING || t.status == DownloadStatus.RESOLVING
+                ) {
+                    row.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                        max = 100
+                        progress = (t.progress * 100).toInt().coerceIn(0, 100)
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4)).apply { topMargin = dp(4) }
+                    })
+                }
+                qCard.addView(row)
+            }
+            root.addView(qCard)
+        }
+
+        val animes = downloadManager.animesSnapshot()
+        if (animes.isEmpty()) {
+            val emptyCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(20), dp(42), dp(20), dp(42))
+            }
+            emptyCol.addView(TextView(this).apply {
+                text = I18n.tr("Загрузок пока нет", "No downloads yet")
+                textSize = 16.5f
+                setTextColor(Color.parseColor("#AFB6C4"))
+                gravity = Gravity.CENTER
+            })
+            emptyCol.addView(TextView(this).apply {
+                text = I18n.tr(
+                    "Откройте любой тайтл и нажмите «Скачать», чтобы смотреть серии офлайн.",
+                    "Open any anime and tap Download to watch episodes offline."
+                )
+                textSize = 13f
+                setTextColor(Color.parseColor("#78808E"))
+                gravity = Gravity.CENTER
+                setPadding(0, dp(8), 0, 0)
+            })
+            root.addView(emptyCol)
+            downloadsView.addView(root)
+            return
+        }
+
+        // Responsive poster grid: 2 columns on phone, 3-5 on tablet
+        val cols = if (isWideScreen()) gridColumnCount() else 2
+        val gap = dp(10)
+        val availW = (resources.displayMetrics.widthPixels - dp(28) - gap * (cols - 1)).coerceAtLeast(dp(120))
+        val cardW = availW / cols
+        val posterH = (cardW * 3 / 2).coerceAtLeast(dp(140))
+
+        var r = 0
+        while (r < animes.size) {
+            val gridRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = gap }
+            }
+            for (c in 0 until cols) {
+                val idx = r + c
+                if (idx < animes.size) {
+                    val anime = animes[idx]
+                    val card = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = roundedBg(Color.parseColor("#141A2B"), 10, Color.parseColor("#263252"))
+                        setPadding(dp(6), dp(6), dp(6), dp(8))
+                        setOnClickListener {
+                            pauseOnlineWebViewForOffline()
+                            if (::snowOverlayView.isInitialized) {
+                                snowOverlayView.visibility = View.GONE
+                            }
+                            homeView.visibility = View.GONE
+                            offlinePlayerController.open(anime)
+                            syncBackDispatcherState()
+                        }
+                    }
+                    val pFrame = FrameLayout(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, posterH)
+                    }
+                    val pIv = ImageView(this).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        background = roundedBg(Color.parseColor("#0B0F19"), 8)
+                        outlineProvider = ViewOutlineProvider.BACKGROUND
+                        clipToOutline = true
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                    loadLocalPosterInto(anime.posterPath, pIv)
+                    val badge = TextView(this).apply {
+                        text = "${anime.episodes.size} ${I18n.tr("эп.", "ep.")}"
+                        textSize = 10f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                        background = roundedBg(Color.parseColor("#CC0E7490"), 5)
+                        setPadding(dp(6), dp(2), dp(6), dp(2))
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            Gravity.TOP or Gravity.END
+                        ).apply { setMargins(0, dp(5), dp(5), 0) }
+                    }
+                    pFrame.addView(pIv)
+                    pFrame.addView(badge)
+                    card.addView(pFrame)
+
+                    card.addView(TextView(this).apply {
+                        text = anime.displayTitle()
+                        textSize = 12.5f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.parseColor("#F0F6FF"))
+                        maxLines = 2
+                        setLines(2)
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(dp(2), dp(6), dp(2), dp(2))
+                    })
+
+                    val dubsStr = anime.uniqueDubs().joinToString(", ") { it.second }
+                    card.addView(TextView(this).apply {
+                        text = dubsStr
+                        textSize = 10.5f
+                        setTextColor(Color.parseColor("#7DD3FC"))
+                        isSingleLine = true
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(dp(2), 0, dp(2), dp(2))
+                    })
+
+                    card.addView(TextView(this).apply {
+                        text = "${anime.watchedCount()}/${anime.episodes.size} • ${DownloadManager.formatBytes(anime.totalSizeBytes())}"
+                        textSize = 10.5f
+                        setTextColor(Color.parseColor("#93A3BF"))
+                        isSingleLine = true
+                        setPadding(dp(2), 0, dp(2), dp(4))
+                    })
+
+                    val btnRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val playBtn = TextView(this).apply {
+                        text = I18n.tr("▶ Смотреть", "▶ Watch")
+                        textSize = 11f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.parseColor("#0A121C"))
+                        background = roundedBg(Color.parseColor("#00E5FF"), 6)
+                        gravity = Gravity.CENTER
+                        setPadding(dp(6), dp(5), dp(6), dp(5))
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) }
+                        setOnClickListener {
+                            pauseOnlineWebViewForOffline()
+                            if (::snowOverlayView.isInitialized) {
+                                snowOverlayView.visibility = View.GONE
+                            }
+                            homeView.visibility = View.GONE
+                            offlinePlayerController.open(anime)
+                            syncBackDispatcherState()
+                        }
+                    }
+                    val delBtn = TextView(this).apply {
+                        text = if (dlConfirmDeleteAnimeId == anime.animeId) "✓?" else "🗑"
+                        textSize = 12f
+                        setTextColor(Color.parseColor("#F87171"))
+                        background = roundedBg(Color.parseColor("#2A1A22"), 6)
+                        setPadding(dp(8), dp(5), dp(8), dp(5))
+                        setOnClickListener {
+                            if (dlConfirmDeleteAnimeId == anime.animeId) {
+                                dlConfirmDeleteAnimeId = null
+                                downloadManager.deleteAnime(anime.animeId)
+                            } else {
+                                dlConfirmDeleteAnimeId = anime.animeId
+                                renderDownloadsView()
+                            }
+                        }
+                    }
+                    btnRow.addView(playBtn)
+                    btnRow.addView(delBtn)
+                    card.addView(btnRow)
+
+                    gridRow.addView(card, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (c < cols - 1) marginEnd = gap
+                    })
+                } else {
+                    gridRow.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f).apply {
+                        if (c < cols - 1) marginEnd = gap
+                    })
+                }
+            }
+            root.addView(gridRow)
+            r += cols
+        }
+        downloadsView.addView(root)
+    }
+
+    private fun pauseOnlineWebViewForOffline() {
+        try {
+            if (::detailWebView.isInitialized) {
+                detailWebView.evaluateJavascript(
+                    "document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();}catch(e){}});",
+                    null
+                )
+                detailWebView.onPause()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun handleOfflineProgressUpdated(
+        anime: DownloadedAnime,
+        ep: DownloadedEpisode,
+        posSec: Int,
+        durSec: Int,
+        completed: Boolean
+    ) {
+        val nowTs = System.currentTimeMillis() / 1000L
+        val shId = anime.shikimoriId?.takeIf { it > 0L }
+        val titleKey = Storage.normalizeTitleKey(anime.titleRu)
+        val idx = watched.indexOfFirst {
+            (shId != null && it.shikimoriId == shId) ||
+                (anime.animeId > 0L && it.id == anime.animeId) ||
+                Storage.normalizeTitleKey(it.title) == titleKey
+        }
+        val entry = if (idx >= 0) {
+            watched[idx]
+        } else {
+            val created = WatchedEntry(
+                id = anime.animeId,
+                source = anime.source,
+                title = anime.titleRu,
+                englishTitle = anime.titleEn,
+                posterUrl = anime.posterUrl,
+                shikimoriId = shId,
+                status = STATUS_WATCHING,
+                totalEpisodes = anime.totalEpisodes,
+                episodesTotal = anime.totalEpisodes.takeIf { it > 0 },
+                currentEpisode = ep.episodeNumber,
+                updatedAt = nowTs
+            )
+            watched.add(created)
+            created
+        }
+        val targetIdx = watched.indexOf(entry).takeIf { it >= 0 } ?: (watched.size - 1)
+        val nextWatchedEps = if (completed) {
+            (entry.watchedEpisodes + ep.episodeNumber).distinct().sorted()
+        } else {
+            entry.watchedEpisodes.filterNot { it == ep.episodeNumber }
+        }
+        watched[targetIdx] = entry.copy(
+            currentEpisode = maxOf(entry.currentEpisode, ep.episodeNumber),
+            timestampSec = posSec,
+            lastPositionSec = posSec,
+            durationSec = if (durSec > 0) durSec else entry.durationSec,
+            lastWatchedAt = nowTs,
+            updatedAt = nowTs,
+            watchedEpisodes = nextWatchedEps
+        )
+        val tcKey = Storage.playbackTimecodeKey(entry.id, entry.source, entry.shikimoriId, entry.title)
+        Storage.saveLocalPlaybackTimecode(this, tcKey, ep.episodeNumber, posSec, durSec, nowTs, allowZero = completed)
+        Storage.saveWatched(this, watched)
+        localUpdatedAt = maxOf(nowTs, localUpdatedAt + 1L)
+        isDirty = true
+        Storage.saveSyncMeta(this, localUpdatedAt, 0L)
+        if (session != null) {
+            flushCloudProgressIfDirty()
+        }
+        if (completed && Storage.loadAutoDeleteWatchedDownloads(this) && isDownloadsAllowed()) {
+            val playingCur = ::offlinePlayerController.isInitialized && offlinePlayerController.isShown
+            if (!playingCur) {
+                downloadManager.deleteEpisode(anime.animeId, ep.dubSlug, ep.episodeNumber)
+            }
+        }
+    }
+
+    private fun collectWatchedDownloadedEpisodes(): List<Triple<Long, String, Pair<Int, Long>>> {
+        val out = ArrayList<Triple<Long, String, Pair<Int, Long>>>()
+        for (anime in downloadManager.animesSnapshot()) {
+            for (ep in anime.episodes) {
+                if (ep.completed) {
+                    out.add(Triple(anime.animeId, ep.dubSlug, ep.episodeNumber to ep.fileSizeBytes))
+                }
+            }
+        }
+        return out
+    }
+
+    private fun collectWatchedDownloadedStats(): Pair<Int, Long> {
+        val list = collectWatchedDownloadedEpisodes()
+        return list.size to list.sumOf { it.third.second }
+    }
+
+    private fun confirmCleanupWatchedDownloads() {
+        val list = collectWatchedDownloadedEpisodes()
+        if (list.isEmpty()) {
+            showToast(I18n.tr("Нет просмотренных скачанных серий", "No watched downloaded episodes"))
+            return
+        }
+        val count = list.size
+        val freed = list.sumOf { it.third.second }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(I18n.tr("🧹 Удалить просмотренное", "🧹 Delete watched"))
+            .setMessage(
+                I18n.tr(
+                    "Удалить $count просмотренных серий и освободить примерно ${DownloadManager.formatBytes(freed)}?",
+                    "Remove $count watched episode file(s) and free approximately ${DownloadManager.formatBytes(freed)}?"
+                )
+            )
+            .setPositiveButton(I18n.tr("Удалить", "Delete")) { _, _ ->
+                for ((aId, slug, pair) in list) {
+                    downloadManager.deleteEpisode(aId, slug, pair.first)
+                }
+                showToast(
+                    I18n.tr(
+                        "Удалено просмотренных серий: $count (~${DownloadManager.formatBytes(freed)})",
+                        "Removed $count watched episode(s) (~${DownloadManager.formatBytes(freed)})"
+                    )
+                )
+                if (activeTab == HomeTab.Downloads) renderDownloadsView()
+            }
+            .setNegativeButton(I18n.tr("Отмена", "Cancel"), null)
+            .create()
+        styleAlertDialog(dlg)
+        dlg.show()
+    }
+
+    private fun showDownloadDialog() {
+        if (!isDownloadsAllowed()) return
+        val rel = currentDetail ?: return
+        data class DubOpt(val name: String, val isAl: Boolean, val embedUrl: String, val isMovie: Boolean, val epCount: Int)
+
+        fun collectDubOptions(): List<DubOpt> {
+            val out = ArrayList<DubOpt>()
+            if (alEpisodes.isNotEmpty()) {
+                out.add(
+                    DubOpt(
+                        name = "AniLiberty",
+                        isAl = true,
+                        embedUrl = "",
+                        isMovie = alEpisodes.size == 1 && rel.releaseType?.lowercase()?.contains("фильм") == true,
+                        epCount = alEpisodes.size
+                    )
+                )
+            }
+            val realKodik = ArrayList<DubOpt>()
+            val fallbackKodik = ArrayList<DubOpt>()
+            fun addTr(tr: KodikTranslation) {
+                if (tr.embedUrl.isBlank()) return
+                val opt = DubOpt(
+                    name = tr.title,
+                    isAl = false,
+                    embedUrl = tr.embedUrl,
+                    isMovie = tr.isMovie,
+                    epCount = maxOf(tr.episodesCount, if (tr.isMovie) 1 else 0)
+                )
+                if (tr.isFallbackFindPlayer || Storage.isGenericKodikDubLabel(tr.title)) {
+                    fallbackKodik.add(opt)
+                } else if (realKodik.none { it.name.equals(opt.name, ignoreCase = true) }) {
+                    realKodik.add(opt)
+                }
+            }
+            kodikCatalog?.translations?.forEach { addTr(it) }
+            liveKodikTranslations.forEach { addTr(it) }
+            if (realKodik.isNotEmpty()) out.addAll(realKodik) else out.addAll(fallbackKodik)
+            return out
+        }
+
+        val options = ArrayList(collectDubOptions())
+        if (options.isEmpty()) {
+            showToast(I18n.tr("Дождитесь загрузки источников плеера", "Wait for player sources to load"))
+            return
+        }
+
+        val animeId = rel.effectiveShikimoriId() ?: rel.id
+        var selectedDubIdx = if (restoredPreferredDub.isNotBlank()) {
+            options.indexOfFirst { it.name.contains(restoredPreferredDub, ignoreCase = true) }.coerceAtLeast(0)
+        } else 0
+        var selectedRes = "720p"
+        var availableRes = emptyList<String>()
+        var probing = true
+        var probeFailed = false
+        val selectedEps = HashSet<Int>()
+        val curEp = maxOf(lastPlayerEp, pendingResumeEpisode ?: 1, 1)
+        selectedEps.add(curEp)
+        var compressEnabled = false
+
+        val dlgRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#121726"))
+            setPadding(dp(16), dp(14), dp(16), dp(12))
+        }
+        val dlgTitle = TextView(this).apply {
+            text = rel.displayTitle()
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F0F6FF"))
+        }
+        dlgRoot.addView(dlgTitle)
+
+        // Dub picker chip
+        val dubBtn = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#A0F8FF"))
+            background = roundedBg(Color.parseColor("#162336"), 8, Color.parseColor("#00E5FF"))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(10)
+            }
+        }
+        dlgRoot.addView(dubBtn)
+
+        val resOuter = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(10)
+            }
+        }
+        resOuter.addView(TextView(this).apply {
+            text = "${I18n.tr("Качество:", "Quality:")} "
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#A8B4C8"))
+        })
+        val resScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val resRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        resScroll.addView(resRow)
+        resOuter.addView(resScroll)
+        dlgRoot.addView(resOuter)
+
+        val resErrorTv = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.parseColor("#FBBF24"))
+            setPadding(dp(2), dp(4), 0, 0)
+            visibility = View.GONE
+        }
+        dlgRoot.addView(resErrorTv)
+
+        val compressCb = CheckBox(this).apply {
+            text = I18n.tr("Сжимать видео (экономия места)", "Compress video (save space)")
+            setTextColor(Color.parseColor("#DCE6FA"))
+            textSize = 12.5f
+            isChecked = false
+            setOnCheckedChangeListener { _, checked -> compressEnabled = checked }
+        }
+        dlgRoot.addView(compressCb)
+        dlgRoot.addView(TextView(this).apply {
+            text = I18n.tr(
+                "По умолчанию быстрое сохранение MP4 без потерь. При включении выполняется аппаратное сжатие MediaCodec (если поддерживается устройством).",
+                "Fast lossless MP4 remux by default. Enabling attempts hardware MediaCodec compression (if supported by device)."
+            )
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(4), 0, 0, dp(8))
+        })
+
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        dlgRoot.addView(quickRow)
+
+        val epScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(210)).apply { topMargin = dp(8) }
+        }
+        val epList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        epScroll.addView(epList)
+        dlgRoot.addView(epScroll)
+
+        var dialogRef: AlertDialog? = null
+        val okBtnRef = arrayOfNulls<TextView>(1)
+        lateinit var probeResolutions: () -> Unit
+
+        fun updateOkBtn() {
+            val btn = okBtnRef[0] ?: return
+            val canStart = selectedEps.isNotEmpty() && options.isNotEmpty()
+            btn.text = "${I18n.tr("⬇ Скачать", "⬇ Download")} (${selectedEps.size})"
+            btn.alpha = if (canStart) 1f else 0.45f
+            btn.isEnabled = canStart
+        }
+
+        fun renderResRow() {
+            resRow.removeAllViews()
+            if (probing) {
+                resErrorTv.visibility = View.GONE
+                resRow.addView(ProgressBar(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(6) }
+                })
+                resRow.addView(TextView(this).apply {
+                    text = I18n.tr("Проверка...", "Checking...")
+                    textSize = 12f
+                    setTextColor(Color.parseColor("#94A3B8"))
+                })
+            } else {
+                val allOrdered = listOf("360p", "480p", "720p", "1080p")
+                val chips = if (availableRes.isNotEmpty() && !probeFailed) {
+                    allOrdered.filter { it in availableRes || it == "1080p" }
+                } else {
+                    allOrdered
+                }
+                if (selectedRes !in chips) {
+                    selectedRes = if ("720p" in chips) "720p" else chips.last()
+                }
+                for (r in chips) {
+                    val active = r == selectedRes
+                    val present = availableRes.isEmpty() || r in availableRes
+                    val chip = makeChipButton(
+                        r,
+                        if (active) "#143448" else "#1D2436",
+                        if (active) "#A0F8FF" else if (present) "#CBD5E1" else "#94A3B8"
+                    ) {
+                        selectedRes = r
+                        renderResRow()
+                    }
+                    resRow.addView(chip, marginEndParams(dp(6)))
+                }
+                if (probeFailed) {
+                    resRow.addView(makeChipButton(I18n.tr("Повторить", "Retry"), "#2D2234", "#FCD34D") {
+                        probeResolutions()
+                    })
+                    resErrorTv.setTextColor(Color.parseColor("#FBBF24"))
+                    resErrorTv.text = I18n.tr(
+                        "Не удалось получить доступные качества — будет выбрано ближайшее доступное.",
+                        "Failed to fetch available qualities — closest available quality will be used."
+                    )
+                    resErrorTv.visibility = View.VISIBLE
+                } else if (selectedRes == "1080p" && availableRes.isNotEmpty() && "1080p" !in availableRes) {
+                    val best = availableRes.last()
+                    resErrorTv.setTextColor(Color.parseColor("#7DD3FC"))
+                    resErrorTv.text = if (I18n.isEn()) {
+                        "If 1080p is unavailable for an episode, the highest available ($best) will be downloaded automatically."
+                    } else {
+                        "Если 1080p недоступно для серии, автоматически скачается максимальное доступное ($best)."
+                    }
+                    resErrorTv.visibility = View.VISIBLE
+                } else {
+                    resErrorTv.visibility = View.GONE
+                }
+            }
+            updateOkBtn()
+        }
+
+        fun renderEpCheckboxes() {
+            val opt = options[selectedDubIdx]
+            val totalEps = maxOf(opt.epCount, rel.episodesTotal ?: 0, curEp, 1)
+            val slug = DownloadManager.slugifyDub(opt.name)
+            epList.removeAllViews()
+            for (ep in 1..totalEps) {
+                val already = downloadManager.hasEpisode(animeId, slug, ep)
+                val cb = CheckBox(this).apply {
+                    text = "${I18n.tr("Серия", "Ep.")} $ep" + if (already) " ✓" else ""
+                    setTextColor(if (already) Color.parseColor("#34D399") else Color.parseColor("#E2ECF8"))
+                    textSize = 13f
+                    isChecked = ep in selectedEps
+                    setOnCheckedChangeListener { _, checked ->
+                        if (checked) selectedEps.add(ep) else selectedEps.remove(ep)
+                        updateOkBtn()
+                    }
+                }
+                epList.addView(cb)
+            }
+            updateOkBtn()
+        }
+
+        probeResolutions = {
+            val opt = options[selectedDubIdx]
+            dubBtn.text = "${I18n.tr("Озвучка:", "Dub:")} ${opt.name} ▾"
+            probing = true
+            probeFailed = false
+            availableRes = emptyList()
+            renderResRow()
+            renderEpCheckboxes()
+            val probeEp = minOf(curEp, maxOf(opt.epCount, rel.episodesTotal ?: 0, 1))
+            val spec = if (opt.isAl) {
+                val epObj = alEpisodes.firstOrNull { (it.ordinal?.toInt() ?: 0) == probeEp } ?: alEpisodes.first()
+                DownloadSourceSpec.AniLiberty(epObj)
+            } else {
+                DownloadSourceSpec.Kodik(opt.embedUrl, opt.isMovie)
+            }
+            bgPool.execute {
+                try {
+                    val found = DownloadManager.probeAvailableResolutions(spec, probeEp)
+                    mainHandler.post {
+                        probing = false
+                        probeFailed = false
+                        availableRes = found
+                        if (selectedRes != "1080p" && selectedRes !in found) {
+                            selectedRes = if ("720p" in found) "720p" else found.last()
+                        }
+                        renderResRow()
+                    }
+                } catch (_: Throwable) {
+                    mainHandler.post {
+                        probing = false
+                        probeFailed = true
+                        availableRes = emptyList()
+                        renderResRow()
+                    }
+                }
+            }
+        }
+
+        // If only fallback dub exists, refresh real Kodik translations in background
+        val shIdForRefresh = rel.effectiveShikimoriId()
+        val onlyGenericKodik = options.none { !it.isAl && !Storage.isGenericKodikDubLabel(it.name) }
+        if (shIdForRefresh != null && shIdForRefresh > 0L && onlyGenericKodik) {
+            bgPool.execute {
+                val res = AnimeApi.fetchKodikCatalogWithTitles(
+                    shIdForRefresh.toString(),
+                    rel.englishTitle,
+                    rel.mainTitle,
+                    rel.year
+                )
+                if (res is ApiResult.Ok && res.value.translations.any { !it.isFallbackFindPlayer && !Storage.isGenericKodikDubLabel(it.title) }) {
+                    mainHandler.post {
+                        kodikCatalog = res.value
+                        val prevName = options.getOrNull(selectedDubIdx)?.name.orEmpty()
+                        val updated = collectDubOptions()
+                        if (updated.isNotEmpty()) {
+                            options.clear()
+                            options.addAll(updated)
+                            selectedDubIdx = options.indexOfFirst { it.name.equals(prevName, ignoreCase = true) }.coerceAtLeast(0)
+                            if (dialogRef?.isShowing == true) {
+                                probeResolutions()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        dubBtn.setOnClickListener {
+            val names = options.map { it.name }.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle(I18n.tr("Выберите озвучку", "Select dub"))
+                .setItems(names) { _, which ->
+                    selectedDubIdx = which
+                    probeResolutions()
+                }
+                .show()
+        }
+
+        quickRow.addView(makeChipButton(I18n.tr("Текущая", "Current"), "#1B2234", "#DCE6FA") {
+            selectedEps.clear()
+            selectedEps.add(curEp)
+            renderEpCheckboxes()
+        }, marginEndParams(dp(6)))
+        quickRow.addView(makeChipButton(I18n.tr("Все", "All"), "#1B2234", "#DCE6FA") {
+            val total = maxOf(options[selectedDubIdx].epCount, rel.episodesTotal ?: 0, curEp, 1)
+            for (e in 1..total) selectedEps.add(e)
+            renderEpCheckboxes()
+        }, marginEndParams(dp(6)))
+        quickRow.addView(makeChipButton(I18n.tr("Диапазон", "Range"), "#1B2234", "#DCE6FA") {
+            val total = maxOf(options[selectedDubIdx].epCount, rel.episodesTotal ?: 0, curEp, 1)
+            val rangeBox = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), dp(12), dp(16), dp(6))
+            }
+            val fromEt = EditText(this).apply {
+                inputType = InputType.TYPE_CLASS_NUMBER
+                setText("1")
+                setTextColor(Color.WHITE)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val toEt = EditText(this).apply {
+                inputType = InputType.TYPE_CLASS_NUMBER
+                setText(total.toString())
+                setTextColor(Color.WHITE)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            rangeBox.addView(TextView(this).apply { text = I18n.tr("С ", "From "); setTextColor(Color.LTGRAY) })
+            rangeBox.addView(fromEt)
+            rangeBox.addView(TextView(this).apply { text = I18n.tr(" по ", " to "); setTextColor(Color.LTGRAY) })
+            rangeBox.addView(toEt)
+            val rd = AlertDialog.Builder(this)
+                .setTitle(I18n.tr("Выбор диапазона серий", "Select episode range"))
+                .setView(rangeBox)
+                .setPositiveButton(I18n.tr("Применить", "Apply")) { _, _ ->
+                    val a = fromEt.text.toString().toIntOrNull()?.coerceIn(1, total) ?: 1
+                    val b = toEt.text.toString().toIntOrNull()?.coerceIn(1, total) ?: total
+                    val lo = minOf(a, b)
+                    val hi = maxOf(a, b)
+                    for (e in lo..hi) selectedEps.add(e)
+                    renderEpCheckboxes()
+                }
+                .setNegativeButton(I18n.tr("Отмена", "Cancel"), null)
+                .create()
+            styleAlertDialog(rd)
+            rd.show()
+        }, marginEndParams(dp(6)))
+        quickRow.addView(makeChipButton(I18n.tr("Сброс", "Clear"), "#1B2234", "#DCE6FA") {
+            selectedEps.clear()
+            renderEpCheckboxes()
+        })
+
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(10), 0, 0)
+        }
+        val cancelBtn = makeChipButton(I18n.tr("Отмена", "Cancel"), "#1E2538", "#CBD5E1") {
+            dialogRef?.dismiss()
+        }
+        val startBtn = TextView(this).apply {
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0A121C"))
+            background = roundedBg(Color.parseColor("#00E5FF"), 7)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setOnClickListener {
+                if (selectedEps.isEmpty() || options.isEmpty()) return@setOnClickListener
+                val opt = options[selectedDubIdx]
+                val reqs = selectedEps.sorted().map { epNum ->
+                    val spec = if (opt.isAl) {
+                        val epObj = alEpisodes.firstOrNull { (it.ordinal?.toInt() ?: 0) == epNum } ?: alEpisodes.first()
+                        DownloadSourceSpec.AniLiberty(epObj)
+                    } else {
+                        DownloadSourceSpec.Kodik(opt.embedUrl, opt.isMovie)
+                    }
+                    EnqueueDownloadRequest(
+                        animeId = animeId,
+                        source = rel.source,
+                        shikimoriId = rel.effectiveShikimoriId(),
+                        titleRu = rel.mainTitle,
+                        titleEn = rel.englishTitle,
+                        posterUrl = rel.posterUrl ?: rel.thumbUrl,
+                        totalEpisodes = rel.episodesTotal ?: opt.epCount,
+                        episodeNumber = epNum,
+                        dubName = opt.name,
+                        resolution = selectedRes,
+                        compress = compressEnabled,
+                        sourceSpec = spec
+                    )
+                }
+                enqueueDownloadsWithNotifPermission(reqs)
+                dialogRef?.dismiss()
+            }
+        }
+        okBtnRef[0] = startBtn
+        footer.addView(cancelBtn, marginEndParams(dp(8)))
+        footer.addView(startBtn)
+        dlgRoot.addView(footer)
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(I18n.tr("⬇ Скачать серии", "⬇ Download episodes"))
+            .setView(dlgRoot)
+            .create()
+        onLiveKodikDubsUpdated = {
+            if (dlg.isShowing) {
+                val prevName = options.getOrNull(selectedDubIdx)?.name.orEmpty()
+                val prevUrl = options.getOrNull(selectedDubIdx)?.embedUrl.orEmpty()
+                val updated = collectDubOptions()
+                if (updated.isNotEmpty()) {
+                    options.clear()
+                    options.addAll(updated)
+                    selectedDubIdx = options.indexOfFirst { prevName.isNotEmpty() && it.name.equals(prevName, ignoreCase = true) }.coerceAtLeast(0)
+                    val cur = options[selectedDubIdx]
+                    if (cur.name != prevName || cur.embedUrl != prevUrl) {
+                        probeResolutions()
+                    }
+                }
+            }
+        }
+        dlg.setOnDismissListener {
+            onLiveKodikDubsUpdated = null
+        }
+        dialogRef = dlg
+        styleAlertDialog(dlg)
+        dlg.show()
+        probeResolutions()
     }
 
     private fun showCollectionDialog(group: WatchedGroup) {
@@ -9341,6 +11653,617 @@ class MainActivity : Activity() {
         )
     }
 
+    private fun isSubscribed(): Boolean = isUserPremium(
+        isPremium = userProfile.isPremium,
+        permanent = userProfile.permanent,
+        tier = userProfile.tier,
+        expiresAtRaw = userProfile.expiresAt
+    )
+
+    private fun stopDailyCountdownTicker() {
+        dailyCountdownRunnable?.let { mainHandler.removeCallbacks(it) }
+        dailyCountdownRunnable = null
+    }
+
+    private fun normalizeLocalDailyForToday(): Boolean {
+        val today = Storage.localDateString()
+        if (!Storage.isValidYmd(dailyState.date) || dailyState.date < today) {
+            dailyState = DailyAnimeState(date = today, anime = null, rerollsUsed = 0, updatedAt = 0L)
+            Storage.saveDailyAnimeState(this, dailyState)
+            return true
+        }
+        return false
+    }
+
+    private fun applyMergedDailyStateFromCloud(remote: DailyAnimeState?): Storage.DailyAnimeMergeResult {
+        val normalized = normalizeLocalDailyForToday()
+        val merge = Storage.mergeDailyAnimeStates(dailyState, remote)
+        if (merge.localChanged || normalized) {
+            dailyState = merge.state
+            Storage.saveDailyAnimeState(this, dailyState)
+            if (activeTab == HomeTab.DailyAnime && ::dailyView.isInitialized && dailyView.visibility == View.VISIBLE) {
+                renderDailyAnimeView()
+            }
+        }
+        return merge
+    }
+
+    private fun syncDailyAnimeFromCloudAsync(autoRollIfEmpty: Boolean) {
+        val activeSession = session ?: return
+        if (dailySyncInFlight) return
+        dailySyncInFlight = true
+        if (autoRollIfEmpty) {
+            dailyWaitingInitialSync = true
+        }
+        bgPool.execute {
+            val res = FirebaseClient.fetchCloudDailyAnime(activeSession)
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                dailySyncInFlight = false
+                dailyWaitingInitialSync = false
+                when (res) {
+                    is ApiResult.Ok -> {
+                        val (freshSess, remote) = res.value
+                        session = freshSess
+                        FirebaseClient.saveSession(this, freshSess)
+                        val dm = applyMergedDailyStateFromCloud(remote)
+                        if (dm.cloudNeedsPush || (dailyDirty && dailyState.hasData())) {
+                            dailyDirty = true
+                            Storage.saveDailyAnimeDirty(this, true)
+                            pushDailyAnimeAsync()
+                        } else if (autoRollIfEmpty && dailyState.anime == null && !dailyLoading && dailyError == null) {
+                            rollDailyAnime(isReroll = false)
+                        } else if (autoRollIfEmpty && activeTab == HomeTab.DailyAnime) {
+                            renderDailyAnimeView()
+                        }
+                    }
+                    is ApiResult.Err -> {
+                        Log.w("DailyAnime", "tab sync fetch err='${res.message}'")
+                        if (autoRollIfEmpty && dailyState.anime == null && !dailyLoading && dailyError == null) {
+                            rollDailyAnime(isReroll = false)
+                        } else if (autoRollIfEmpty && activeTab == HomeTab.DailyAnime) {
+                            renderDailyAnimeView()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun pushDailyAnimeAsync() {
+        val activeSession = session ?: return
+        val localNorm = dailyState
+        if (!localNorm.hasData() || !Storage.isValidYmd(localNorm.date)) return
+        val sentUpdatedAt = normalizeTimestampSecs(localNorm.updatedAt)
+        bgPool.execute {
+            val fetchRes = FirebaseClient.fetchCloudDailyAnime(activeSession)
+            if (fetchRes !is ApiResult.Ok) {
+                if (fetchRes is ApiResult.Err) {
+                    Log.w("DailyAnime", "push preflight fetch err='${fetchRes.message}'")
+                }
+                return@execute
+            }
+            val (s1, remote) = fetchRes.value
+            val merged = Storage.mergeDailyAnimeStates(localNorm, remote)
+            if (!merged.state.hasData()) {
+                mainHandler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    session = s1
+                    FirebaseClient.saveSession(this, s1)
+                    if (normalizeTimestampSecs(dailyState.updatedAt) <= sentUpdatedAt) {
+                        dailyDirty = false
+                        Storage.saveDailyAnimeDirty(this, false)
+                    }
+                }
+                return@execute
+            }
+            when (val pushRes = FirebaseClient.pushCloudDailyAnime(s1, merged.state)) {
+                is ApiResult.Ok -> {
+                    val freshSess = pushRes.value
+                    mainHandler.post {
+                        if (isFinishing || isDestroyed) return@post
+                        session = freshSess
+                        FirebaseClient.saveSession(this, freshSess)
+                        applyMergedDailyStateFromCloud(merged.state)
+                        if (normalizeTimestampSecs(dailyState.updatedAt) <= sentUpdatedAt) {
+                            dailyDirty = false
+                            Storage.saveDailyAnimeDirty(this, false)
+                        }
+                    }
+                }
+                is ApiResult.Err -> {
+                    // Never deduct a reroll or revert the UI on push failure; keep dirty for retry.
+                    Log.w("DailyAnime", "push err='${pushRes.message}'")
+                }
+            }
+        }
+    }
+
+    private fun startDailyCountdownTicker() {
+        stopDailyCountdownTicker()
+        val r = object : Runnable {
+            override fun run() {
+                if (isFinishing || isDestroyed || activeTab != HomeTab.DailyAnime) {
+                    dailyCountdownRunnable = null
+                    return
+                }
+                normalizeLocalDailyForToday()
+                renderDailyAnimeView()
+                mainHandler.postDelayed(this, 15_000L)
+            }
+        }
+        dailyCountdownRunnable = r
+        mainHandler.postDelayed(r, 15_000L)
+    }
+
+    private fun rollDailyAnime(isReroll: Boolean) {
+        val today = Storage.localDateString()
+        var effectiveReroll = isReroll
+        if (normalizeLocalDailyForToday()) {
+            effectiveReroll = false
+        }
+        if (dailyLoading) return
+        if (effectiveReroll && dailyState.remainingRerolls(isSubscribed()) <= 0) return
+
+        val watchedSnapshot = ArrayList(watched)
+        val currentSnapshot = if (effectiveReroll) dailyState.anime else null
+        val reqId = ++dailyReqId
+        dailyLoading = true
+        dailyError = null
+        renderDailyAnimeView()
+
+        bgPool.execute {
+            val res = AnimeApi.fetchRandomDailyAnime(watchedSnapshot, currentSnapshot)
+            mainHandler.post {
+                if (isFinishing || isDestroyed || reqId != dailyReqId) return@post
+                dailyLoading = false
+                when (res) {
+                    is ApiResult.Ok -> {
+                        val nowDate = Storage.localDateString()
+                        if (nowDate == today) {
+                            val nextUsed = if (effectiveReroll) dailyState.rerollsUsed + 1 else dailyState.rerollsUsed
+                            dailyState = DailyAnimeState(
+                                date = today,
+                                anime = res.value,
+                                rerollsUsed = nextUsed,
+                                updatedAt = nowUnix()
+                            )
+                            Storage.saveDailyAnimeState(this, dailyState)
+                            dailyDirty = true
+                            Storage.saveDailyAnimeDirty(this, true)
+                            dailyError = null
+                            if (session != null) {
+                                pushDailyAnimeAsync()
+                            }
+                        }
+                    }
+                    is ApiResult.Err -> {
+                        dailyError = res.message
+                    }
+                }
+                if (activeTab == HomeTab.DailyAnime) {
+                    renderDailyAnimeView()
+                }
+            }
+        }
+    }
+
+    private fun updateWatchedStatusQuick(release: AnimeRelease, statusKey: String) {
+        val idx = findWatchedIndex(release)
+        val nowTs = nowUnix()
+        val updatedEntry = if (idx >= 0) {
+            watched[idx].copy(status = statusKey, hasNewEpisode = false, updatedAt = nowTs).also {
+                watched[idx] = it
+            }
+        } else {
+            release.toWatchedEntry(statusKey).copy(updatedAt = nowTs).also {
+                watched.add(it)
+            }
+        }
+        persistAndSync()
+        refreshWatchedUi()
+        val shId = updatedEntry.shikimoriId ?: release.effectiveShikimoriId() ?: 0L
+        if (shId > 0L) {
+            syncShikimoriRateAsync(shId, statusKey, updatedEntry.currentEpisode, updatedEntry.rating)
+        }
+    }
+
+    private fun renderDailyAnimeView() {
+        if (!::dailyView.isInitialized) return
+        normalizeLocalDailyForToday()
+        val savedScrollY = if (dailyView.childCount > 0) dailyView.scrollY else 0
+
+        dailyView.isFillViewport = true
+        (dailyHeaderHost.parent as? ViewGroup)?.removeView(dailyHeaderHost)
+        dailyView.removeAllViews()
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setPadding(0, dp(4), 0, dp(24))
+        }
+        container.addView(
+            dailyHeaderHost,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        attachHomeScrollHeaderTo(dailyHeaderHost)
+        syncHomeSearchFocusPolicy()
+
+        val (remH, remM) = Storage.dailyCountdownHoursMinutes()
+        val sub = isSubscribed()
+        val maxRerolls = DailyAnimeState.maxRerolls(sub)
+        val remRerolls = dailyState.remainingRerolls(sub)
+        val pal = currentAccentPalette()
+
+        // Title + countdown + quota pills
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        header.addView(TextView(this).apply {
+            text = I18n.tr("✨ Аниме дня", "✨ Daily Anime")
+            textSize = 16.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F0F6FF"))
+        })
+        val pillsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        pillsRow.addView(TextView(this).apply {
+            text = I18n.tr(
+                "⏱ Обновление через $remH ч $remM мин",
+                "⏱ Resets in $remH h $remM min"
+            )
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#9BF2FF"))
+            background = roundedBg(Color.parseColor("#122230"), 999, Color.parseColor("#00B4D8"))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }, marginEndParams(dp(6)))
+        pillsRow.addView(TextView(this).apply {
+            text = if (sub) {
+                I18n.tr("Premium: 10 рероллов", "Premium: 10 rerolls")
+            } else {
+                I18n.tr("1 реролл/день", "1 reroll/day")
+            }
+            textSize = 11.5f
+            setTextColor(if (sub) Color.parseColor("#F5CDFF") else Color.parseColor("#AFBCD4"))
+            background = roundedBg(
+                Color.parseColor(if (sub) "#2A163E" else "#181E2E"),
+                999,
+                Color.parseColor(if (sub) "#D500F9" else "#384460")
+            )
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        })
+        header.addView(pillsRow)
+        container.addView(header)
+
+        val release = dailyState.anime
+        if ((dailyLoading || dailyWaitingInitialSync) && release == null) {
+            val loadingCard = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(18), dp(22), dp(18), dp(22))
+                background = roundedBg(Color.parseColor("#141926"), 12, Color.parseColor("#2A3650"))
+            }
+            loadingCard.addView(ProgressBar(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(12) }
+            })
+            loadingCard.addView(TextView(this).apply {
+                text = I18n.tr("Подбираем случайное аниме...", "Picking a random anime...")
+                textSize = 13.5f
+                setTextColor(Color.parseColor("#B9C8E0"))
+            })
+            container.addView(loadingCard)
+            dailyView.addView(container)
+            return
+        }
+
+        if (release == null) {
+            val emptyCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(18), dp(22), dp(18), dp(22))
+                background = roundedBg(Color.parseColor("#141926"), 12, Color.parseColor("#2A3650"))
+            }
+            emptyCard.addView(TextView(this).apply {
+                text = I18n.tr(
+                    "Готовы узнать, что посмотреть сегодня?",
+                    "Ready to discover today's random anime?"
+                )
+                textSize = 14.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#E8F0FF"))
+                gravity = Gravity.CENTER
+            })
+            emptyCard.addView(TextView(this).apply {
+                text = I18n.tr(
+                    "Случайный выбор без фильтров с исключением тайтлов из «Смотрю» и «Просмотрено».",
+                    "Pure random pick excluding titles already in Watching or Completed."
+                )
+                textSize = 12f
+                setTextColor(Color.parseColor("#96A5C0"))
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
+            })
+            val err = dailyError
+            if (!err.isNullOrBlank()) {
+                emptyCard.addView(TextView(this).apply {
+                    text = I18n.t(err)
+                    textSize = 12f
+                    setTextColor(Color.parseColor("#F47676"))
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(8) }
+                })
+            }
+            emptyCard.addView(TextView(this).apply {
+                text = I18n.tr("✨ Получить аниме дня", "✨ Get Daily Anime")
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(pal.textAccent)
+                background = roundedBg(Color.parseColor("#143040"), 8, pal.primary)
+                setPadding(dp(18), dp(10), dp(18), dp(10))
+                setOnClickListener { rollDailyAnime(isReroll = false) }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(12) }
+            })
+            container.addView(emptyCard)
+            dailyView.addView(container)
+            return
+        }
+
+        // Main anime card
+        val existingIdx = findWatchedIndex(release)
+        val existingStatus = if (existingIdx >= 0) normalizeStatus(watched[existingIdx].status) else null
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedBg(Color.parseColor("#141926"), 12, Color.parseColor("#00AFD2"))
+        }
+
+        val clickableContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = true
+            isFocusable = true
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = android.graphics.drawable.StateListDrawable().apply {
+                addState(
+                    intArrayOf(android.R.attr.state_pressed),
+                    roundedBg(Color.parseColor("#1A00E5FF"), 8, Color.parseColor("#4600E5FF"))
+                )
+                addState(intArrayOf(), android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            }
+            setOnClickListener { openDetail(release) }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val posterIv = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = roundedBg(Color.parseColor("#1E2638"), 8)
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(dp(106), dp(152)).apply {
+                marginEnd = dp(12)
+            }
+        }
+        ImageLoader.loadInto(
+            this,
+            release.posterUrl ?: release.thumbUrl,
+            posterIv,
+            400,
+            shikimoriId = release.effectiveShikimoriId(),
+            isThumb = false,
+            fallbackUrl = release.thumbUrl,
+            title = release.displayTitle(),
+            englishTitle = release.englishTitle,
+            year = release.year
+        )
+        topRow.addView(posterIv)
+
+        val infoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        infoCol.addView(TextView(this).apply {
+            text = release.displayTitle()
+            textSize = 16.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F4F8FF"))
+        })
+        val enTitle = release.englishTitle?.trim()
+        if (!enTitle.isNullOrEmpty() && !enTitle.equals(release.displayTitle(), ignoreCase = true)) {
+            infoCol.addView(TextView(this).apply {
+                text = enTitle
+                textSize = 12f
+                setTextColor(Color.parseColor("#94A4C0"))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(2) }
+            })
+        }
+
+        val badgesParts = ArrayList<String>()
+        release.year?.let { badgesParts.add(it.toString()) }
+        release.releaseType?.takeIf { it.isNotBlank() }?.let { badgesParts.add(it) }
+        release.episodesTotal?.takeIf { it > 0 }?.let {
+            badgesParts.add(if (I18n.isEn()) "$it ep." else "$it сер.")
+        }
+        release.score?.takeIf { it > 0f }?.let {
+            badgesParts.add(String.format(Locale.US, "★ %.1f", it))
+        }
+        if (badgesParts.isNotEmpty()) {
+            infoCol.addView(TextView(this).apply {
+                text = badgesParts.joinToString(" • ")
+                textSize = 12f
+                setTextColor(Color.parseColor("#FFD666"))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
+            })
+        }
+        if (release.genres.isNotEmpty()) {
+            infoCol.addView(TextView(this).apply {
+                text = release.genres.take(6).joinToString(" • ")
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#98C8E4"))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(5) }
+            })
+        }
+        topRow.addView(infoCol)
+        clickableContent.addView(topRow)
+
+        val cleanDesc = AnimeApi.sanitizeDescription(release.description)
+        if (!cleanDesc.isNullOrEmpty()) {
+            val shortDesc = if (cleanDesc.length > 340) cleanDesc.substring(0, 340) + "…" else cleanDesc
+            clickableContent.addView(TextView(this).apply {
+                text = shortDesc
+                textSize = 12.5f
+                setTextColor(Color.parseColor("#BAC6DC"))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10) }
+            })
+        }
+        card.addView(clickableContent)
+
+        val err = dailyError
+        if (!err.isNullOrBlank()) {
+            card.addView(TextView(this).apply {
+                text = I18n.t(err)
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#F47676"))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            })
+        }
+
+        // Actions row (scrollable horizontally so narrow screens never clip)
+        val actionsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        }
+        val actionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val canReroll = remRerolls > 0 && !dailyLoading
+        actionsRow.addView(TextView(this).apply {
+            text = when {
+                dailyLoading -> I18n.tr("🎲 Подбираем...", "🎲 Rolling...")
+                I18n.isEn() -> "🎲 Reroll ($remRerolls/$maxRerolls)"
+                else -> "🎲 Реролл ($remRerolls/$maxRerolls)"
+            }
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(if (canReroll) "#F5CDFF" else "#788296"))
+            background = roundedBg(
+                Color.parseColor("#2A163E"),
+                7,
+                Color.parseColor(if (canReroll) "#D500F9" else "#384256")
+            )
+            alpha = if (canReroll) 1f else 0.65f
+            isEnabled = canReroll
+            setPadding(dp(11), dp(7), dp(11), dp(7))
+            setOnClickListener { if (canReroll) rollDailyAnime(isReroll = true) }
+        }, marginEndParams(dp(6)))
+
+        val isWatching = existingStatus == STATUS_WATCHING
+        actionsRow.addView(TextView(this).apply {
+            text = if (isWatching) I18n.tr("✓ Смотрю", "✓ Watching") else I18n.tr("Смотрю", "Watching")
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            background = roundedBg(
+                Color.parseColor(if (isWatching) "#0E7490" else "#182030"),
+                7,
+                Color.parseColor(if (isWatching) "#00E5FF" else "#34425E")
+            )
+            setPadding(dp(11), dp(7), dp(11), dp(7))
+            setOnClickListener { updateWatchedStatusQuick(release, STATUS_WATCHING) }
+        }, marginEndParams(dp(6)))
+
+        val isPlanned = existingStatus == STATUS_PLANNED
+        actionsRow.addView(TextView(this).apply {
+            text = if (isPlanned) I18n.tr("✓ В планах", "✓ Planned") else I18n.tr("В планы", "Plan to watch")
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            background = roundedBg(
+                Color.parseColor(if (isPlanned) "#6D28D9" else "#182030"),
+                7,
+                Color.parseColor(if (isPlanned) "#C084FC" else "#34425E")
+            )
+            setPadding(dp(11), dp(7), dp(11), dp(7))
+            setOnClickListener { updateWatchedStatusQuick(release, STATUS_PLANNED) }
+        })
+
+        actionsScroll.addView(actionsRow)
+        card.addView(actionsScroll)
+
+        if (remRerolls == 0) {
+            card.addView(TextView(this).apply {
+                text = I18n.tr(
+                    "Рероллы на сегодня закончились — новый откроется через $remH ч $remM мин.",
+                    "No rerolls left today — next reroll unlocks in $remH h $remM min."
+                )
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#8E9BB4"))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(7) }
+            })
+        }
+
+        container.addView(card)
+        dailyView.addView(container)
+        if (savedScrollY > 0) {
+            dailyView.post { dailyView.scrollTo(0, savedScrollY) }
+        }
+    }
+
     private fun renderCalendarView() {
         calendarView.isFillViewport = true
         (calendarHeaderHost.parent as? ViewGroup)?.removeView(calendarHeaderHost)
@@ -9827,7 +12750,7 @@ class MainActivity : Activity() {
 
     private fun pushCloudSnapshotAsync() {
         val hasCwUpdate = pendingCurrentWatchingUpdate !is FirebaseClient.CurrentWatchingUpdate.Keep
-        if (!isDirty && !hasCwUpdate) return
+        if (!isDirty && !hasCwUpdate && !dailyDirty) return
         val activeSession = session ?: return
         val snapshot = watched.toList()
         val localTs = localUpdatedAt
@@ -9836,6 +12759,10 @@ class MainActivity : Activity() {
         val cwUpdate = pendingCurrentWatchingUpdate
         pendingCurrentWatchingUpdate = FirebaseClient.CurrentWatchingUpdate.Keep
         val pushTsFloor = maxOf(localUpdatedAt, nowUnix())
+        normalizeLocalDailyForToday()
+        val dailySnap = dailyState
+        val dailyDirtyNow = dailyDirty
+        val sentDailyTs = normalizeTimestampSecs(dailySnap.updatedAt)
         pendingCloudFlushAfterBusy = false
         cloudBusy = true
         lastCloudProgressWriteMs = System.currentTimeMillis()
@@ -9860,6 +12787,8 @@ class MainActivity : Activity() {
                     for (line in merge.logs) {
                         Log.i("LainySync", line)
                     }
+                    val dailyMerge = Storage.mergeDailyAnimeStates(dailySnap, snap.dailyAnime)
+                    val dailyNeedsPush = dailyMerge.cloudNeedsPush || (dailyDirtyNow && dailyMerge.state.hasData())
                     val pushTs = maxOf(merge.mergedUpdatedAt, pushTsFloor)
                     val finalRes = FirebaseClient.pushCloudWatchedAndStatus(
                         session = freshSess,
@@ -9867,7 +12796,8 @@ class MainActivity : Activity() {
                         entries = merge.entries,
                         updatedAt = pushTs,
                         currentWatching = cwUpdate,
-                        includeIsPremium = includeIsPrem
+                        includeIsPremium = includeIsPrem,
+                        dailyAnime = if (dailyNeedsPush) dailyMerge.state else null
                     )
                     mainHandler.post {
                         cloudBusy = false
@@ -9877,6 +12807,11 @@ class MainActivity : Activity() {
                                 session = newSess
                                 FirebaseClient.saveSession(this, newSess)
                                 lastCloudProgressWriteMs = System.currentTimeMillis()
+                                applyMergedDailyStateFromCloud(dailyMerge.state)
+                                if (dailyNeedsPush && normalizeTimestampSecs(dailyState.updatedAt) <= sentDailyTs) {
+                                    dailyDirty = false
+                                    Storage.saveDailyAnimeDirty(this, false)
+                                }
                                 if (localUpdatedAt <= localTs) {
                                     if (merge.localChanged) {
                                         watched = merge.entries
@@ -10038,6 +12973,10 @@ class MainActivity : Activity() {
         val localTs = localUpdatedAt
         val dirtyNow = isDirty
         val includeIsPrem = profileLoadedFromCloud
+        normalizeLocalDailyForToday()
+        val dailySnap = dailyState
+        val dailyDirtyNow = dailyDirty
+        val sentDailyTs = normalizeTimestampSecs(dailySnap.updatedAt)
 
         bgPool.execute {
             when (val fetchRes = FirebaseClient.fetchCloudWatched(activeSession)) {
@@ -10055,8 +12994,10 @@ class MainActivity : Activity() {
                     for (line in merge.logs) {
                         Log.i("LainySync", line)
                     }
+                    val dailyMerge = Storage.mergeDailyAnimeStates(dailySnap, snap.dailyAnime)
+                    val dailyNeedsPush = dailyMerge.cloudNeedsPush || (dailyDirtyNow && dailyMerge.state.hasData())
                     val hasCwUpdate = cwUpdate !is FirebaseClient.CurrentWatchingUpdate.Keep
-                    if (merge.cloudNeedsPush || hasCwUpdate) {
+                    if (merge.cloudNeedsPush || hasCwUpdate || dailyNeedsPush) {
                         val pushTs = maxOf(merge.mergedUpdatedAt, nowUnix())
                         val pushRes = FirebaseClient.pushCloudWatchedAndStatus(
                             session = freshSess,
@@ -10064,7 +13005,8 @@ class MainActivity : Activity() {
                             entries = merge.entries,
                             updatedAt = pushTs,
                             currentWatching = cwUpdate,
-                            includeIsPremium = includeIsPrem
+                            includeIsPremium = includeIsPrem,
+                            dailyAnime = if (dailyNeedsPush) dailyMerge.state else null
                         )
                         mainHandler.post {
                             cloudBusy = false
@@ -10074,6 +13016,11 @@ class MainActivity : Activity() {
                                     session = s2
                                     FirebaseClient.saveSession(this, s2)
                                     lastCloudProgressWriteMs = System.currentTimeMillis()
+                                    applyMergedDailyStateFromCloud(dailyMerge.state)
+                                    if (dailyNeedsPush && normalizeTimestampSecs(dailyState.updatedAt) <= sentDailyTs) {
+                                        dailyDirty = false
+                                        Storage.saveDailyAnimeDirty(this, false)
+                                    }
                                     if (localUpdatedAt <= localTs) {
                                         if (merge.localChanged) {
                                             watched = merge.entries
@@ -10135,6 +13082,12 @@ class MainActivity : Activity() {
                             cloudBusy = false
                             session = freshSess
                             FirebaseClient.saveSession(this, freshSess)
+                            val dm = applyMergedDailyStateFromCloud(snap.dailyAnime)
+                            if (dm.cloudNeedsPush || (dailyDirty && dailyState.hasData())) {
+                                dailyDirty = true
+                                Storage.saveDailyAnimeDirty(this, true)
+                                pushDailyAnimeAsync()
+                            }
                             val applied = Storage.mergeWatchedForSync(
                                 op = "auto_sync_apply",
                                 localEntries = watched,
@@ -10176,6 +13129,12 @@ class MainActivity : Activity() {
                             cloudBusy = false
                             session = freshSess
                             FirebaseClient.saveSession(this, freshSess)
+                            val dm = applyMergedDailyStateFromCloud(snap.dailyAnime)
+                            if (dm.cloudNeedsPush || (dailyDirty && dailyState.hasData())) {
+                                dailyDirty = true
+                                Storage.saveDailyAnimeDirty(this, true)
+                                pushDailyAnimeAsync()
+                            }
                             if (watched.isNotEmpty()) {
                                 Storage.syncLocalPlaybackTimecodesFromEntries(this, watched)
                                 Storage.syncLocalPlayerSourcesFromEntries(this, watched)
@@ -10249,6 +13208,9 @@ class MainActivity : Activity() {
                                         nextKnown = releasedCount
                                         nextHasNew = true
                                         changed = true
+                                        if (Storage.loadLocalNewEpisodeNotify(this)) {
+                                            postNewEpisodeNotification(w.localizedTitle(), releasedCount)
+                                        }
                                     }
                                 }
                                 if (changed) {
@@ -10276,19 +13238,113 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun checkGithubUpdates() {
+    private fun schedulePeriodicOngoingCheck() {
+        periodicOngoingRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = object : Runnable {
+            override fun run() {
+                if (!isFinishing && !isDestroyed && Storage.loadLocalNewEpisodeNotify(this@MainActivity)) {
+                    startOngoingCheck()
+                }
+                mainHandler.postDelayed(this, 3L * 3600L * 1000L)
+            }
+        }
+        periodicOngoingRunnable = r
+        mainHandler.postDelayed(r, 3L * 3600L * 1000L)
+    }
+
+    private fun postNewEpisodeNotification(title: String, episode: Int) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            val nm = getSystemService(android.content.Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager ?: return
+            val channelId = "new_episodes_channel"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = android.app.NotificationChannel(
+                    channelId,
+                    I18n.tr("Новые серии", "New episodes"),
+                    android.app.NotificationManager.IMPORTANCE_DEFAULT
+                )
+                nm.createNotificationChannel(ch)
+            }
+            val text = I18n.tr(
+                "$title — вышла серия $episode",
+                "$title — Episode $episode is out"
+            )
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                android.app.Notification.Builder(this, channelId)
+            } else {
+                @Suppress("DEPRECATION")
+                android.app.Notification.Builder(this)
+            }
+            val notif = builder
+                .setSmallIcon(R.drawable.ic_header_logo)
+                .setContentTitle(I18n.tr("Новая серия", "New episode"))
+                .setContentText(text)
+                .setAutoCancel(true)
+                .build()
+            nm.notify((title.hashCode() and 0x7FFFFFFF) + episode, notif)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun showUpdateDialog(upd: ReleaseUpdate) {
+        val scroll = ScrollView(this)
+        val bodyTv = TextView(this).apply {
+            text = upd.body.trim().ifEmpty {
+                I18n.tr("Описание изменений не указано.", "No release notes provided.")
+            }
+            textSize = 13f
+            setTextColor(Color.parseColor("#D7E2F5"))
+            setPadding(dp(18), dp(8), dp(18), dp(12))
+        }
+        scroll.addView(bodyTv)
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(
+                I18n.tr(
+                    "⬆ Доступно обновление ${upd.tagName}",
+                    "⬆ Update available ${upd.tagName}"
+                )
+            )
+            .setView(scroll)
+            .setPositiveButton(I18n.tr("⬇ Скачать", "⬇ Download")) { _, _ ->
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(upd.downloadUrl)))
+                } catch (_: Exception) {
+                    showToast("Не удалось открыть ссылку обновления")
+                }
+            }
+            .setNegativeButton(I18n.tr("Позже", "Later"), null)
+            .create()
+        styleAlertDialog(dlg)
+        dlg.show()
+    }
+
+    private fun checkGithubUpdates(manual: Boolean = false) {
         bgPool.execute {
-            val upd = AnimeApi.checkGithubUpdate(GITHUB_OWNER, GITHUB_REPO, APP_VERSION_NUM, ".apk")
-            if (upd != null) {
-                mainHandler.post {
-                    updateBtn.text = if (I18n.isEn()) "⬆ Update to ${upd.tagName}" else "⬆ Обновить до ${upd.tagName}"
-                    updateBtn.visibility = View.VISIBLE
-                    updateBtn.setOnClickListener {
-                        try {
-                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(upd.downloadUrl)))
-                        } catch (_: Exception) {
-                            showToast("Не удалось открыть ссылку обновления")
+            val res = AnimeApi.checkGithubUpdateResult(GITHUB_OWNER, GITHUB_REPO, APP_VERSION_NUM, ".apk")
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                when (res) {
+                    is ApiResult.Ok -> {
+                        val upd = res.value
+                        if (upd != null) {
+                            updateBtn.text = if (I18n.isEn()) "⬆ Update to ${upd.tagName}" else "⬆ Обновить до ${upd.tagName}"
+                            updateBtn.visibility = View.VISIBLE
+                            updateBtn.setOnClickListener { showUpdateDialog(upd) }
+                            if (manual || !updateDialogShownThisSession) {
+                                updateDialogShownThisSession = true
+                                showUpdateDialog(upd)
+                            }
+                        } else if (manual) {
+                            showToast(I18n.tr("У вас установлена последняя версия.", "You are on the latest version."))
                         }
+                    }
+                    is ApiResult.Err -> {
+                        if (manual) showToast(res.message)
                     }
                 }
             }
@@ -10317,6 +13373,19 @@ class MainActivity : Activity() {
     }
 
     private fun updateCloudHeader() {
+        val dlAllowed = isDownloadsAllowed()
+        if (::playerDownloadBtn.isInitialized) {
+            playerDownloadBtn.visibility = if (dlAllowed) View.VISIBLE else View.GONE
+        }
+        if (!dlAllowed) {
+            if (::offlinePlayerController.isInitialized && offlinePlayerController.isShown) {
+                offlinePlayerController.close()
+            }
+            if (activeTab == HomeTab.Downloads) {
+                activeTab = HomeTab.All
+                refreshWatchedUi()
+            }
+        }
         val s = session
         val pal = currentAccentPalette()
         if (s != null) {
@@ -10662,6 +13731,12 @@ class MainActivity : Activity() {
                                     updateCloudHeader()
 
                                     if (pullRes is ApiResult.Ok) {
+                                        val dm = applyMergedDailyStateFromCloud(pullRes.value.second.dailyAnime)
+                                        if (dm.cloudNeedsPush || (dailyDirty && dailyState.hasData())) {
+                                            dailyDirty = true
+                                            Storage.saveDailyAnimeDirty(this, true)
+                                            pushDailyAnimeAsync()
+                                        }
                                         val cloudItems = pullRes.value.second.entries ?: emptyList()
                                         val cloudTs = pullRes.value.second.updatedAt
                                         val merge = Storage.mergeWatchedForSync(
@@ -11196,8 +14271,34 @@ class MainActivity : Activity() {
     // --- ADAPTERS ---
 
     private inner class SearchAdapter : BaseAdapter() {
-        override fun getCount(): Int = searchResults.size
-        override fun getItem(position: Int): AnimeRelease = searchResults[position]
+        private fun filtered(): List<AnimeRelease> {
+            if (!hideCompletedInSearch) return searchResults
+            val compSh = HashSet<Long>()
+            val compIds = HashSet<Pair<AnimeSource, Long>>()
+            val compTitles = HashSet<String>()
+            for (w in watched) {
+                if (normalizeStatus(w.status) != STATUS_WATCHED) continue
+                val sh = w.shikimoriId?.takeIf { it > 0L }
+                    ?: if (w.source == AnimeSource.Shikimori && w.id > 0L) w.id else null
+                if (sh != null) compSh.add(sh)
+                if (w.id > 0L) compIds.add(w.source to w.id)
+                val tk = Storage.normalizeTitleKey(w.title)
+                if (tk.isNotEmpty()) compTitles.add(tk)
+                w.englishTitle?.let { Storage.normalizeTitleKey(it) }?.takeIf { it.isNotEmpty() }?.let { compTitles.add(it) }
+            }
+            return searchResults.filter { rel ->
+                val sh = rel.effectiveShikimoriId()
+                if (sh != null && sh in compSh) return@filter false
+                if (rel.id > 0L && (rel.source to rel.id) in compIds) return@filter false
+                val tk = Storage.normalizeTitleKey(rel.mainTitle)
+                if (tk.isNotEmpty() && tk in compTitles) return@filter false
+                val ek = rel.englishTitle?.let { Storage.normalizeTitleKey(it) }.orEmpty()
+                if (ek.isNotEmpty() && ek in compTitles) return@filter false
+                true
+            }
+        }
+        override fun getCount(): Int = filtered().size
+        override fun getItem(position: Int): AnimeRelease = filtered()[position]
         override fun getItemId(position: Int): Long = position.toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
@@ -11261,13 +14362,26 @@ class MainActivity : Activity() {
 
             val item = getItem(position)
             titleTv.text = item.displayTitle()
+            val statusLbl = item.releaseStatus?.let { st ->
+                if (st == "ongoing") I18n.tr("Онгоинг", "Ongoing") else I18n.tr("Завершён", "Released")
+            }
+            val scoreLbl = item.score?.let { "★ ${String.format("%.1f", it)}" }
             val meta = listOfNotNull(
                 item.year?.toString(),
                 item.releaseType,
-                item.episodesTotal?.let { if (I18n.isEn()) "$it ep." else "$it эп." }
+                item.episodesTotal?.let { if (I18n.isEn()) "$it ep." else "$it эп." },
+                statusLbl,
+                scoreLbl
             ).joinToString(" • ")
-            subTv.text = meta
-            subTv.visibility = if (meta.isEmpty()) View.GONE else View.VISIBLE
+            val genresPreview = item.genres.take(3).joinToString(", ") { I18n.translateGenre(it) }
+            val combined = if (genresPreview.isNotEmpty() && meta.isNotEmpty()) {
+                "$meta\n$genresPreview"
+            } else {
+                meta.ifEmpty { genresPreview }
+            }
+            subTv.maxLines = 2
+            subTv.text = combined
+            subTv.visibility = if (combined.isEmpty()) View.GONE else View.VISIBLE
 
             badgeTv.text = item.source.badge
             if (item.source == AnimeSource.AniLiberty) {

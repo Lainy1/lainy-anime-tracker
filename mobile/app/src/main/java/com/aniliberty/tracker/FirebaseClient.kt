@@ -184,7 +184,8 @@ private fun parseFirestoreBool(field: JSONObject?): Boolean {
 
 data class CloudSnapshot(
     val entries: MutableList<WatchedEntry>?,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val dailyAnime: DailyAnimeState? = null
 )
 
 data class UserProfile(
@@ -578,6 +579,198 @@ object FirebaseClient {
         return "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents/users/$userId"
     }
 
+    fun dailyAnimeToFirestoreValue(state: DailyAnimeState): JSONObject {
+        val mapFields = JSONObject().apply {
+            put("date", JSONObject().put("stringValue", state.date))
+            put("rerolls_used", JSONObject().put("integerValue", state.rerollsUsed.coerceAtLeast(0).toString()))
+            put("updated_at", JSONObject().put("integerValue", normalizeTimestampSecs(state.updatedAt).toString()))
+            val rel = state.anime
+            if (rel != null) {
+                val rf = JSONObject().apply {
+                    put("id", JSONObject().put("integerValue", rel.id.toString()))
+                    put("source", JSONObject().put("stringValue", rel.source.name))
+                    put("main_title", JSONObject().put("stringValue", rel.mainTitle))
+                    rel.englishTitle?.takeIf { it.isNotBlank() }?.let {
+                        put("english_title", JSONObject().put("stringValue", it))
+                    }
+                    rel.releaseType?.takeIf { it.isNotBlank() }?.let {
+                        put("release_type", JSONObject().put("stringValue", it))
+                    }
+                    rel.year?.let { put("year", JSONObject().put("integerValue", it.toString())) }
+                    rel.episodesTotal?.let { put("episodes_total", JSONObject().put("integerValue", it.toString())) }
+                    rel.ageRating?.takeIf { it.isNotBlank() }?.let {
+                        put("age_rating", JSONObject().put("stringValue", it))
+                    }
+                    rel.description?.takeIf { it.isNotBlank() }?.let { d ->
+                        val trimmed = if (d.length > 1200) d.substring(0, 1200) + "…" else d
+                        put("description", JSONObject().put("stringValue", trimmed))
+                    }
+                    rel.posterUrl?.takeIf { it.isNotBlank() }?.let {
+                        put("poster_url", JSONObject().put("stringValue", it))
+                    }
+                    rel.thumbUrl?.takeIf { it.isNotBlank() }?.let {
+                        put("thumb_url", JSONObject().put("stringValue", it))
+                    }
+                    rel.effectiveShikimoriId()?.let {
+                        put("shikimori_id", JSONObject().put("integerValue", it.toString()))
+                    }
+                    if (rel.genres.isNotEmpty()) {
+                        val vals = JSONArray()
+                        for (g in rel.genres) {
+                            val clean = g.trim()
+                            if (clean.isNotEmpty()) vals.put(JSONObject().put("stringValue", clean))
+                        }
+                        if (vals.length() > 0) {
+                            put("genres", JSONObject().put("arrayValue", JSONObject().put("values", vals)))
+                        }
+                    }
+                    rel.score?.takeIf { it.isFinite() }?.let {
+                        put("score", JSONObject().put("doubleValue", it.toDouble()))
+                    }
+                    rel.releaseStatus?.takeIf { it.isNotBlank() }?.let {
+                        put("release_status", JSONObject().put("stringValue", it))
+                    }
+                    rel.season?.takeIf { it.isNotBlank() }?.let {
+                        put("season", JSONObject().put("stringValue", it))
+                    }
+                    rel.trailerUrl?.takeIf { it.isNotBlank() }?.let {
+                        put("trailer_url", JSONObject().put("stringValue", it))
+                    }
+                    rel.trailerWatchUrl?.takeIf { it.isNotBlank() }?.let {
+                        put("trailer_watch_url", JSONObject().put("stringValue", it))
+                    }
+                }
+                put("release", JSONObject().put("mapValue", JSONObject().put("fields", rf)))
+            }
+        }
+        return JSONObject().put("mapValue", JSONObject().put("fields", mapFields))
+    }
+
+    fun parseFirestoreDailyAnime(field: JSONObject?): DailyAnimeState? {
+        if (field == null || field.has("nullValue")) return null
+        fun fsStr(obj: JSONObject, key: String): String? =
+            obj.optJSONObject(key)?.optStringOrNull("stringValue")?.takeIf { it.isNotBlank() }
+        fun fsLong(obj: JSONObject, key: String): Long? {
+            val v = obj.optJSONObject(key) ?: return null
+            if (v.has("integerValue")) {
+                parseNumericLongString(v.optString("integerValue", ""))?.let { return it }
+            }
+            if (v.has("doubleValue")) {
+                val d = v.optDouble("doubleValue", Double.NaN)
+                if (!d.isNaN() && !d.isInfinite() && d >= 0.0) return d.toLong()
+            }
+            return null
+        }
+        fun fsFloat(obj: JSONObject, key: String): Float? {
+            val v = obj.optJSONObject(key) ?: return null
+            if (v.has("doubleValue")) {
+                val d = v.optDouble("doubleValue", Double.NaN)
+                if (!d.isNaN() && !d.isInfinite()) return d.toFloat()
+            }
+            if (v.has("integerValue")) {
+                v.optString("integerValue", "").trim().toFloatOrNull()?.let { return it }
+            }
+            return null
+        }
+        fun fsGenres(obj: JSONObject): List<String> {
+            val arr = obj.optJSONObject("genres")?.optJSONObject("arrayValue")?.optJSONArray("values")
+                ?: return emptyList()
+            val out = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val s = arr.optJSONObject(i)?.optString("stringValue", "")?.trim().orEmpty()
+                if (s.isNotEmpty()) out.add(s)
+            }
+            return out
+        }
+
+        val mapFields = field.optJSONObject("mapValue")?.optJSONObject("fields")
+        if (mapFields != null) {
+            val date = fsStr(mapFields, "date") ?: return null
+            if (!Storage.isValidYmd(date)) return null
+            val rerollsUsed = (fsLong(mapFields, "rerolls_used") ?: 0L).toInt().coerceAtLeast(0)
+            val updatedAt = normalizeTimestampSecs(fsLong(mapFields, "updated_at") ?: 0L)
+            val rf = mapFields.optJSONObject("release")?.optJSONObject("mapValue")?.optJSONObject("fields")
+            val anime = rf?.let {
+                val id = fsLong(it, "id") ?: 0L
+                val mainTitle = fsStr(it, "main_title").orEmpty()
+                val englishTitle = fsStr(it, "english_title")
+                if (id == 0L && mainTitle.isBlank() && englishTitle == null) {
+                    null
+                } else {
+                    val src = if (fsStr(it, "source") == "Shikimori") AnimeSource.Shikimori else AnimeSource.AniLiberty
+                    AnimeRelease(
+                        id = id,
+                        source = src,
+                        mainTitle = mainTitle,
+                        englishTitle = englishTitle,
+                        releaseType = fsStr(it, "release_type"),
+                        year = fsLong(it, "year")?.toInt(),
+                        episodesTotal = fsLong(it, "episodes_total")?.toInt(),
+                        ageRating = fsStr(it, "age_rating"),
+                        description = fsStr(it, "description"),
+                        posterUrl = fsStr(it, "poster_url"),
+                        thumbUrl = fsStr(it, "thumb_url"),
+                        shikimoriId = fsLong(it, "shikimori_id")?.takeIf { n -> n > 0L },
+                        genres = fsGenres(it),
+                        score = fsFloat(it, "score"),
+                        releaseStatus = fsStr(it, "release_status"),
+                        season = fsStr(it, "season"),
+                        trailerUrl = fsStr(it, "trailer_url"),
+                        trailerWatchUrl = fsStr(it, "trailer_watch_url")
+                    )
+                }
+            }
+            return DailyAnimeState(date = date, anime = anime, rerollsUsed = rerollsUsed, updatedAt = updatedAt)
+        }
+
+        // Fallback: stringValue JSON payload.
+        val rawStr = field.optStringOrNull("stringValue") ?: return null
+        return try {
+            val obj = JSONObject(rawStr)
+            val date = obj.optString("date", "")
+            if (!Storage.isValidYmd(date)) return null
+            val rerollsUsed = obj.optInt("rerolls_used", 0).coerceAtLeast(0)
+            val updatedAt = normalizeTimestampSecs(obj.optLong("updated_at", 0L).coerceAtLeast(0L))
+            val relObj = obj.optJSONObject("release") ?: obj.optJSONObject("anime")
+            val anime = relObj?.let { AnimeRelease.fromJson(it) }
+            DailyAnimeState(date = date, anime = anime, rerollsUsed = rerollsUsed, updatedAt = updatedAt)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun fetchCloudDailyAnime(session: AuthSession): ApiResult<Pair<AuthSession, DailyAnimeState?>> {
+        val url = "${docUrlFor(session.userId)}?mask.fieldPaths=daily_anime"
+        val (s, resp) = when (val r = authed(session, url, "GET")) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        val (status, body) = resp
+        if (status == 404) return ApiResult.Ok(s to null)
+        if (status >= 400) return ApiResult.Err(translateFirebaseError(body))
+        return try {
+            val doc = JSONObject(body)
+            val daily = parseFirestoreDailyAnime(doc.optJSONObject("fields")?.optJSONObject("daily_anime"))
+            ApiResult.Ok(s to daily)
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка разбора аниме дня из облака: ${e.message}")
+        }
+    }
+
+    fun pushCloudDailyAnime(session: AuthSession, state: DailyAnimeState): ApiResult<AuthSession> {
+        val url = "${docUrlFor(session.userId)}?updateMask.fieldPaths=daily_anime"
+        val payload = JSONObject().put(
+            "fields",
+            JSONObject().put("daily_anime", dailyAnimeToFirestoreValue(state))
+        ).toString()
+        val (s, resp) = when (val r = authed(session, url, "PATCH", payload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return ApiResult.Ok(s)
+    }
+
     fun fetchCloudWatched(session: AuthSession): ApiResult<Pair<AuthSession, CloudSnapshot>> {
         var active = when (val r = ensureFreshSession(session)) {
             is ApiResult.Ok -> r.value
@@ -599,7 +792,7 @@ object FirebaseClient {
             }
         }
         val (status, body) = resp
-        if (status == 404) return ApiResult.Ok(active to CloudSnapshot(null, 0L))
+        if (status == 404) return ApiResult.Ok(active to CloudSnapshot(null, 0L, null))
         if (status >= 400) return ApiResult.Err(translateFirebaseError(body))
 
         return try {
@@ -607,12 +800,13 @@ object FirebaseClient {
             val fields = doc.optJSONObject("fields")
             val updatedAtStr = fields?.optJSONObject("updated_at")?.optString("integerValue", "0") ?: "0"
             val updatedAt = updatedAtStr.toLongOrNull() ?: 0L
+            val dailyAnime = parseFirestoreDailyAnime(fields?.optJSONObject("daily_anime"))
             val rawJson = fields
                 ?.optJSONObject("watched_json")
                 ?.optStringOrNull("stringValue")
-                ?: return ApiResult.Ok(active to CloudSnapshot(null, updatedAt))
+                ?: return ApiResult.Ok(active to CloudSnapshot(null, updatedAt, dailyAnime))
             val entries = WatchedEntry.listFromJsonString(rawJson)
-            ApiResult.Ok(active to CloudSnapshot(entries, updatedAt))
+            ApiResult.Ok(active to CloudSnapshot(entries, updatedAt, dailyAnime))
         } catch (e: Exception) {
             ApiResult.Err("Ошибка разбора облачного списка: ${e.message}")
         }
@@ -1588,7 +1782,8 @@ object FirebaseClient {
         entries: List<WatchedEntry>,
         updatedAt: Long = nowUnix(),
         currentWatching: CurrentWatchingUpdate = CurrentWatchingUpdate.Keep,
-        includeIsPremium: Boolean = true
+        includeIsPremium: Boolean = true,
+        dailyAnime: DailyAnimeState? = null
     ): ApiResult<Pair<AuthSession, Long>> {
         val now = nowUnix()
         val ts = if (updatedAt > 0L) updatedAt else now
@@ -1603,6 +1798,10 @@ object FirebaseClient {
         val fields = JSONObject().apply {
             put("watched_json", JSONObject().put("stringValue", watchedJson))
             put("updated_at", JSONObject().put("integerValue", ts.toString()))
+        }
+        if (dailyAnime != null && dailyAnime.hasData() && Storage.isValidYmd(dailyAnime.date)) {
+            mask.add("daily_anime")
+            fields.put("daily_anime", dailyAnimeToFirestoreValue(dailyAnime))
         }
         buildPublicStatusFields(
             session = session,
@@ -1755,6 +1954,120 @@ object FirebaseClient {
 
     private fun friendCodeDocUrl(code: String): String =
         "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents/friend_codes/$code"
+
+    private fun downloadsTestersDocUrl(): String =
+        "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents/config/downloads_testers"
+
+    fun fetchDownloadsTesters(session: AuthSession): ApiResult<Pair<AuthSession, DownloadsTestersConfig>> {
+        val (s, resp) = when (val r = authed(session, downloadsTestersDocUrl(), "GET")) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first == 404) return ApiResult.Ok(s to DownloadsTestersConfig())
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return try {
+            val fields = JSONObject(resp.second).optJSONObject("fields")
+            val testers = ArrayList<DownloadsTesterEntry>()
+            val tVals = fields?.optJSONObject("testers")?.optJSONObject("arrayValue")?.optJSONArray("values")
+            if (tVals != null) {
+                for (i in 0 until tVals.length()) {
+                    val tf = tVals.optJSONObject(i)?.optJSONObject("mapValue")?.optJSONObject("fields") ?: continue
+                    testers.add(
+                        DownloadsTesterEntry(
+                            uid = tf.optJSONObject("uid")?.optString("stringValue", "").orEmpty(),
+                            code = tf.optJSONObject("code")?.optString("stringValue", "").orEmpty().uppercase(),
+                            nickname = tf.optJSONObject("nickname")?.optString("stringValue", "").orEmpty()
+                        )
+                    )
+                }
+            }
+            fun strArr(key: String): List<String> {
+                val arr = fields?.optJSONObject(key)?.optJSONObject("arrayValue")?.optJSONArray("values")
+                    ?: return emptyList()
+                val out = ArrayList<String>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val v = arr.optJSONObject(i)?.optString("stringValue", "")?.trim().orEmpty()
+                    if (v.isNotEmpty()) out.add(v)
+                }
+                return out
+            }
+            val cfg = DownloadsTestersConfig(
+                testers = testers,
+                uids = strArr("uids"),
+                codes = strArr("codes"),
+                updatedAt = parseFirestoreLong(fields?.optJSONObject("updated_at"))
+            ).normalized()
+            ApiResult.Ok(s to cfg)
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка разбора списка тестеров: ${e.message}")
+        }
+    }
+
+    fun lookupTesterByFriendCode(
+        session: AuthSession,
+        rawCode: String
+    ): ApiResult<Pair<AuthSession, DownloadsTesterEntry?>> {
+        val code = normalizeFriendCode(rawCode)
+        if (!isValidFriendCode(code)) {
+            return ApiResult.Err("Код друга должен состоять из 8 цифр.")
+        }
+        val (s, resp) = when (val r = authed(session, friendCodeDocUrl(code), "GET")) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first == 404) return ApiResult.Ok(s to null)
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return try {
+            val fields = JSONObject(resp.second).optJSONObject("fields") ?: return ApiResult.Ok(s to null)
+            val uid = fields.optJSONObject("uid")?.optString("stringValue", "").orEmpty().trim()
+            if (uid.isEmpty()) return ApiResult.Ok(s to null)
+            val resolvedCode = fields.optJSONObject("friend_code")?.optString("stringValue", code)
+                .orEmpty().ifBlank { code }.uppercase()
+            val nickname = fields.optJSONObject("nickname")?.optString("stringValue", "").orEmpty().trim()
+            ApiResult.Ok(s to DownloadsTesterEntry(uid = uid, code = resolvedCode, nickname = nickname))
+        } catch (e: Exception) {
+            ApiResult.Err("Ошибка разбора кода друга: ${e.message}")
+        }
+    }
+
+    fun saveDownloadsTesters(session: AuthSession, cfg: DownloadsTestersConfig): ApiResult<AuthSession> {
+        val norm = cfg.normalized()
+        val ts = nowUnix()
+        val tVals = JSONArray()
+        for (t in norm.testers) {
+            tVals.put(
+                JSONObject().put(
+                    "mapValue",
+                    JSONObject().put(
+                        "fields",
+                        JSONObject().apply {
+                            put("uid", JSONObject().put("stringValue", t.uid))
+                            put("code", JSONObject().put("stringValue", t.code))
+                            put("nickname", JSONObject().put("stringValue", t.nickname))
+                        }
+                    )
+                )
+            )
+        }
+        val uVals = JSONArray().apply { norm.uids.forEach { put(JSONObject().put("stringValue", it)) } }
+        val cVals = JSONArray().apply { norm.codes.forEach { put(JSONObject().put("stringValue", it)) } }
+        val payload = JSONObject().put(
+            "fields",
+            JSONObject().apply {
+                put("testers", JSONObject().put("arrayValue", JSONObject().put("values", tVals)))
+                put("uids", JSONObject().put("arrayValue", JSONObject().put("values", uVals)))
+                put("codes", JSONObject().put("arrayValue", JSONObject().put("values", cVals)))
+                put("updated_at", JSONObject().put("integerValue", ts.toString()))
+            }
+        ).toString()
+        val url = "${downloadsTestersDocUrl()}?updateMask.fieldPaths=testers&updateMask.fieldPaths=uids&updateMask.fieldPaths=codes&updateMask.fieldPaths=updated_at"
+        val (s, resp) = when (val r = authed(session, url, "PATCH", payload)) {
+            is ApiResult.Ok -> r.value
+            is ApiResult.Err -> return r
+        }
+        if (resp.first >= 400) return ApiResult.Err(translateFirebaseError(resp.second))
+        return ApiResult.Ok(s)
+    }
 
     private fun firestoreCommitUrl(): String =
         "https://firestore.googleapis.com/v1/projects/${FirebaseConfig.PROJECT_ID}/databases/(default)/documents:commit"

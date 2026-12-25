@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::firebase_config::FirebaseConfig;
-use crate::models::WatchedEntry;
+use crate::models::{
+    normalize_timestamp_secs, AgeRating, AnimeName, AnimeRelease, AnimeSource, Poster,
+    ReleaseType, WatchedEntry,
+};
 use crate::storage;
 
 const USER_AGENT: &str = concat!("LainyAnimeTracker/", env!("CARGO_PKG_VERSION"));
@@ -192,6 +195,7 @@ fn translate_firebase_error(raw: &str) -> String {
     }
 }
 
+#[allow(dead_code)]
 enum TransportAttempt {
     Http(u16, String),
     RetryableNetwork(String),
@@ -434,6 +438,7 @@ fn ensure_fresh_session(
 pub struct CloudSnapshot {
     pub entries: Option<Vec<WatchedEntry>>,
     pub updated_at: u64,
+    pub daily_anime: Option<storage::DailyAnimeState>,
 }
 
 #[derive(Deserialize)]
@@ -445,6 +450,7 @@ struct FirestoreDoc {
 struct FirestoreFields {
     watched_json: Option<FirestoreStringVal>,
     updated_at: Option<FirestoreIntVal>,
+    daily_anime: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -457,6 +463,396 @@ struct FirestoreStringVal {
 #[serde(rename_all = "camelCase")]
 struct FirestoreIntVal {
     integer_value: Option<String>,
+}
+
+fn fs_str(fields: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
+    fields
+        .get(key)
+        .and_then(|v| v.get("stringValue"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn fs_u64(fields: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<u64> {
+    let val = fields.get(key)?;
+    if let Some(s) = val.get("integerValue").and_then(|v| v.as_str()) {
+        return s.trim().parse::<u64>().ok();
+    }
+    if let Some(n) = val.get("integerValue").and_then(|v| v.as_u64()) {
+        return Some(n);
+    }
+    if let Some(d) = val.get("doubleValue").and_then(|v| v.as_f64()) {
+        if d.is_finite() && d >= 0.0 {
+            return Some(d as u64);
+        }
+    }
+    None
+}
+
+fn fs_f32(fields: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<f32> {
+    let val = fields.get(key)?;
+    if let Some(d) = val.get("doubleValue").and_then(|v| v.as_f64()) {
+        if d.is_finite() {
+            return Some(d as f32);
+        }
+    }
+    if let Some(s) = val.get("integerValue").and_then(|v| v.as_str()) {
+        if let Ok(f) = s.trim().parse::<f32>() {
+            return Some(f);
+        }
+    }
+    None
+}
+
+fn fs_str_vec(fields: &serde_json::Map<String, serde_json::Value>, key: &str) -> Vec<String> {
+    fields
+        .get(key)
+        .and_then(|v| v.get("arrayValue"))
+        .and_then(|v| v.get("values"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("stringValue").and_then(|s| s.as_str()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn daily_anime_to_firestore_value(state: &storage::DailyAnimeState) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("date".into(), json!({ "stringValue": state.date }));
+    map.insert(
+        "rerolls_used".into(),
+        json!({ "integerValue": state.rerolls_used.to_string() }),
+    );
+    map.insert(
+        "updated_at".into(),
+        json!({ "integerValue": normalize_timestamp_secs(state.updated_at).to_string() }),
+    );
+
+    if let Some(rel) = &state.anime {
+        let mut rf = serde_json::Map::new();
+        rf.insert("id".into(), json!({ "integerValue": rel.id.to_string() }));
+        let src_str = match rel.source {
+            AnimeSource::AniLiberty => "AniLiberty",
+            AnimeSource::Shikimori => "Shikimori",
+        };
+        rf.insert("source".into(), json!({ "stringValue": src_str }));
+        rf.insert("main_title".into(), json!({ "stringValue": rel.name.main }));
+        if let Some(en) = rel.name.english.as_deref().filter(|s| !s.trim().is_empty()) {
+            rf.insert("english_title".into(), json!({ "stringValue": en }));
+        }
+        if let Some(rt) = rel.type_label() {
+            rf.insert("release_type".into(), json!({ "stringValue": rt }));
+        }
+        if let Some(y) = rel.year {
+            rf.insert("year".into(), json!({ "integerValue": y.to_string() }));
+        }
+        if let Some(ep) = rel.episodes_total {
+            rf.insert(
+                "episodes_total".into(),
+                json!({ "integerValue": ep.to_string() }),
+            );
+        }
+        if let Some(age) = rel
+            .age_rating
+            .as_ref()
+            .and_then(|a| a.label.as_deref())
+            .filter(|s| !s.trim().is_empty())
+        {
+            rf.insert("age_rating".into(), json!({ "stringValue": age }));
+        }
+        if let Some(desc) = rel.description.as_deref().filter(|s| !s.trim().is_empty()) {
+            let trimmed: String = if desc.chars().count() > 1200 {
+                let mut s: String = desc.chars().take(1200).collect();
+                s.push('…');
+                s
+            } else {
+                desc.to_string()
+            };
+            rf.insert("description".into(), json!({ "stringValue": trimmed }));
+        }
+        if let Some(poster) = rel.poster_full_url() {
+            rf.insert("poster_url".into(), json!({ "stringValue": poster }));
+        }
+        if let Some(thumb) = rel.poster_thumb_url() {
+            rf.insert("thumb_url".into(), json!({ "stringValue": thumb }));
+        }
+        if let Some(sh_id) = rel.effective_shikimori_id() {
+            rf.insert(
+                "shikimori_id".into(),
+                json!({ "integerValue": sh_id.to_string() }),
+            );
+        }
+        if !rel.genres.is_empty() {
+            let g_vals: Vec<serde_json::Value> = rel
+                .genres
+                .iter()
+                .filter(|g| !g.trim().is_empty())
+                .map(|g| json!({ "stringValue": g.trim() }))
+                .collect();
+            if !g_vals.is_empty() {
+                rf.insert(
+                    "genres".into(),
+                    json!({ "arrayValue": { "values": g_vals } }),
+                );
+            }
+        }
+        if let Some(sc) = rel.score.filter(|s| s.is_finite()) {
+            rf.insert("score".into(), json!({ "doubleValue": sc as f64 }));
+        }
+        if let Some(rs) = rel.release_status.as_deref().filter(|s| !s.trim().is_empty()) {
+            rf.insert("release_status".into(), json!({ "stringValue": rs }));
+        }
+        if let Some(season) = rel.season.as_deref().filter(|s| !s.trim().is_empty()) {
+            rf.insert("season".into(), json!({ "stringValue": season }));
+        }
+        if let Some(tr) = rel.trailer_url.as_deref().filter(|s| !s.trim().is_empty()) {
+            rf.insert("trailer_url".into(), json!({ "stringValue": tr }));
+        }
+        if let Some(tw) = rel
+            .trailer_watch_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            rf.insert("trailer_watch_url".into(), json!({ "stringValue": tw }));
+        }
+        map.insert("release".into(), json!({ "mapValue": { "fields": rf } }));
+    }
+
+    json!({ "mapValue": { "fields": map } })
+}
+
+fn parse_flat_release_json(obj: &serde_json::Value) -> Option<AnimeRelease> {
+    let id = obj.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let main_title = obj
+        .get("main_title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let english_title = obj
+        .get("english_title")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty());
+    if id == 0 && main_title.trim().is_empty() && english_title.is_none() {
+        return None;
+    }
+    let source = match obj.get("source").and_then(|v| v.as_str()).unwrap_or("") {
+        "Shikimori" => AnimeSource::Shikimori,
+        _ => AnimeSource::AniLiberty,
+    };
+    let release_type = obj
+        .get("release_type")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| ReleaseType {
+            value: Some(s.to_string()),
+            description: Some(s.to_string()),
+        });
+    let age_rating = obj
+        .get("age_rating")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| AgeRating {
+            label: Some(s.to_string()),
+        });
+    let poster_url = obj
+        .get("poster_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty());
+    let thumb_url = obj
+        .get("thumb_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty());
+    let poster = if poster_url.is_some() || thumb_url.is_some() {
+        Some(Poster {
+            src: poster_url.clone(),
+            preview: poster_url,
+            thumbnail: thumb_url,
+        })
+    } else {
+        None
+    };
+    let genres = obj
+        .get("genres")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| g.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(AnimeRelease {
+        id,
+        source,
+        name: AnimeName {
+            main: main_title,
+            english: english_title,
+            alternative: None,
+        },
+        release_type,
+        year: obj.get("year").and_then(|v| v.as_u64()).map(|n| n as u32),
+        episodes_total: obj
+            .get("episodes_total")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32),
+        age_rating,
+        description: obj
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty()),
+        poster,
+        shikimori_id: obj
+            .get("shikimori_id")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0),
+        genres,
+        score: obj
+            .get("score")
+            .and_then(|v| v.as_f64())
+            .filter(|f| f.is_finite())
+            .map(|f| f as f32),
+        release_status: obj
+            .get("release_status")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty()),
+        season: obj
+            .get("season")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty()),
+        trailer_url: obj
+            .get("trailer_url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty()),
+        trailer_watch_url: obj
+            .get("trailer_watch_url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty()),
+    })
+}
+
+pub fn parse_firestore_daily_anime(val: &serde_json::Value) -> Option<storage::DailyAnimeState> {
+    if val.get("nullValue").is_some() {
+        return None;
+    }
+
+    if let Some(fields) = val
+        .get("mapValue")
+        .and_then(|v| v.get("fields"))
+        .and_then(|v| v.as_object())
+    {
+        let date = fs_str(fields, "date")?;
+        if !storage::is_valid_ymd(&date) {
+            return None;
+        }
+        let rerolls_used = fs_u64(fields, "rerolls_used").unwrap_or(0) as u32;
+        let updated_at = normalize_timestamp_secs(fs_u64(fields, "updated_at").unwrap_or(0));
+        let anime = fields
+            .get("release")
+            .and_then(|v| v.get("mapValue"))
+            .and_then(|v| v.get("fields"))
+            .and_then(|v| v.as_object())
+            .and_then(|rf| {
+                let id = fs_u64(rf, "id").unwrap_or(0);
+                let main_title = fs_str(rf, "main_title").unwrap_or_default();
+                let english_title = fs_str(rf, "english_title");
+                if id == 0 && main_title.trim().is_empty() && english_title.is_none() {
+                    return None;
+                }
+                let source = match fs_str(rf, "source").as_deref() {
+                    Some("Shikimori") => AnimeSource::Shikimori,
+                    _ => AnimeSource::AniLiberty,
+                };
+                let release_type = fs_str(rf, "release_type").map(|s| ReleaseType {
+                    value: Some(s.clone()),
+                    description: Some(s),
+                });
+                let age_rating = fs_str(rf, "age_rating").map(|s| AgeRating { label: Some(s) });
+                let poster_url = fs_str(rf, "poster_url");
+                let thumb_url = fs_str(rf, "thumb_url");
+                let poster = if poster_url.is_some() || thumb_url.is_some() {
+                    Some(Poster {
+                        src: poster_url.clone(),
+                        preview: poster_url,
+                        thumbnail: thumb_url,
+                    })
+                } else {
+                    None
+                };
+                Some(AnimeRelease {
+                    id,
+                    source,
+                    name: AnimeName {
+                        main: main_title,
+                        english: english_title,
+                        alternative: None,
+                    },
+                    release_type,
+                    year: fs_u64(rf, "year").map(|n| n as u32),
+                    episodes_total: fs_u64(rf, "episodes_total").map(|n| n as u32),
+                    age_rating,
+                    description: fs_str(rf, "description"),
+                    poster,
+                    shikimori_id: fs_u64(rf, "shikimori_id").filter(|&n| n > 0),
+                    genres: fs_str_vec(rf, "genres"),
+                    score: fs_f32(rf, "score"),
+                    release_status: fs_str(rf, "release_status"),
+                    season: fs_str(rf, "season"),
+                    trailer_url: fs_str(rf, "trailer_url"),
+                    trailer_watch_url: fs_str(rf, "trailer_watch_url"),
+                })
+            });
+        return Some(storage::DailyAnimeState {
+            date,
+            anime,
+            rerolls_used,
+            updated_at,
+        });
+    }
+
+    // Fallback: stringValue JSON payload.
+    if let Some(raw) = val.get("stringValue").and_then(|v| v.as_str()) {
+        let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let date = parsed.get("date").and_then(|v| v.as_str())?.to_string();
+        if !storage::is_valid_ymd(&date) {
+            return None;
+        }
+        let rerolls_used = parsed
+            .get("rerolls_used")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let updated_at = normalize_timestamp_secs(
+            parsed
+                .get("updated_at")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+        );
+        let anime = parsed
+            .get("release")
+            .or_else(|| parsed.get("anime"))
+            .and_then(parse_flat_release_json);
+        return Some(storage::DailyAnimeState {
+            date,
+            anime,
+            rerolls_used,
+            updated_at,
+        });
+    }
+
+    None
 }
 
 fn firestore_doc_url(config: &FirebaseConfig, user_id: &str) -> String {
@@ -499,6 +895,7 @@ pub fn fetch_cloud_watched(
             CloudSnapshot {
                 entries: None,
                 updated_at: 0,
+                daily_anime: None,
             },
         ));
     }
@@ -514,6 +911,7 @@ pub fn fetch_cloud_watched(
             CloudSnapshot {
                 entries: None,
                 updated_at: 0,
+                daily_anime: None,
             },
         ));
     };
@@ -523,6 +921,7 @@ pub fn fetch_cloud_watched(
         .and_then(|v| v.integer_value)
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
+    let daily_anime = fields.daily_anime.as_ref().and_then(parse_firestore_daily_anime);
 
     let Some(raw_json) = fields.watched_json.and_then(|v| v.string_value) else {
         return Ok((
@@ -530,6 +929,7 @@ pub fn fetch_cloud_watched(
             CloudSnapshot {
                 entries: None,
                 updated_at,
+                daily_anime,
             },
         ));
     };
@@ -541,10 +941,64 @@ pub fn fetch_cloud_watched(
         CloudSnapshot {
             entries: Some(entries),
             updated_at,
+            daily_anime,
         },
     ))
 }
 
+pub fn fetch_cloud_daily_anime(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+) -> Result<(AuthSession, Option<storage::DailyAnimeState>), String> {
+    if !config.is_configured() {
+        return Err("Firebase не настроен.".to_string());
+    }
+    let url = format!(
+        "{}?mask.fieldPaths=daily_anime",
+        firestore_doc_url(config, &session.user_id)
+    );
+    let (active, status, body) = authed_call(config, session, "GET", &url, None)?;
+    if status == 404 {
+        return Ok((active, None));
+    }
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let doc: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| format!("Ошибка разбора документа Firestore: {e}"))?;
+    let daily = doc
+        .get("fields")
+        .and_then(|f| f.get("daily_anime"))
+        .and_then(parse_firestore_daily_anime);
+    Ok((active, daily))
+}
+
+pub fn push_cloud_daily_anime(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    state: &storage::DailyAnimeState,
+) -> Result<AuthSession, String> {
+    if !config.is_configured() {
+        return Err("Firebase не настроен.".to_string());
+    }
+    let url = format!(
+        "{}?updateMask.fieldPaths=daily_anime",
+        firestore_doc_url(config, &session.user_id)
+    );
+    let payload = json!({
+        "fields": {
+            "daily_anime": daily_anime_to_firestore_value(state)
+        }
+    })
+    .to_string();
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
+
+#[allow(dead_code)]
 pub fn push_cloud_watched(
     config: &FirebaseConfig,
     session: &AuthSession,
@@ -599,6 +1053,208 @@ pub fn push_cloud_watched(
 // ===================== v1.7.0: profile, subscription, admin =====================
 
 pub const ADMIN_EMAIL: &str = "aleksandrlapoha53@gmail.com";
+pub const DOWNLOADS_ALLOWED_EMAILS: &[&str] = &["aleksandrlapoha53@gmail.com"];
+
+pub fn can_access_downloads_with_testers(
+    email: Option<&str>,
+    uid: Option<&str>,
+    friend_code: Option<&str>,
+    testers: &storage::DownloadsTestersConfig,
+) -> bool {
+    if let Some(raw_email) = email {
+        let norm_email = raw_email.trim().to_lowercase();
+        if DOWNLOADS_ALLOWED_EMAILS
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&norm_email))
+        {
+            return true;
+        }
+    }
+    if let Some(raw_uid) = uid {
+        let norm_uid = raw_uid.trim();
+        if !norm_uid.is_empty()
+            && (testers.uids.iter().any(|u| u.trim() == norm_uid)
+                || testers.testers.iter().any(|t| t.uid.trim() == norm_uid))
+        {
+            return true;
+        }
+    }
+    if let Some(raw_code) = friend_code {
+        let norm_code = raw_code.trim().to_uppercase();
+        if !norm_code.is_empty()
+            && (testers
+                .codes
+                .iter()
+                .any(|c| c.trim().eq_ignore_ascii_case(&norm_code))
+                || testers
+                    .testers
+                    .iter()
+                    .any(|t| t.code.trim().eq_ignore_ascii_case(&norm_code)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(dead_code)]
+pub fn can_access_downloads(email: Option<&str>) -> bool {
+    can_access_downloads_with_testers(email, None, None, &storage::DownloadsTestersConfig::default())
+}
+
+fn firestore_downloads_testers_url(config: &FirebaseConfig) -> String {
+    format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/config/downloads_testers",
+        config.project_id
+    )
+}
+
+pub fn fetch_downloads_testers(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+) -> Result<(AuthSession, storage::DownloadsTestersConfig), String> {
+    if !config.is_configured() {
+        return Err("Firebase не настроен.".to_string());
+    }
+    let url = firestore_downloads_testers_url(config);
+    let (active, status, body) = authed_call(config, session, "GET", &url, None)?;
+    if status == 404 {
+        return Ok((active, storage::DownloadsTestersConfig::default()));
+    }
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let doc: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка разбора списка тестеров: {e}"))?;
+    let mut cfg = storage::DownloadsTestersConfig::default();
+    if let Some(fields) = doc.get("fields").and_then(|v| v.as_object()) {
+        cfg.updated_at = fs_u64(fields, "updated_at").unwrap_or(0);
+        cfg.uids = fs_str_vec(fields, "uids");
+        cfg.codes = fs_str_vec(fields, "codes");
+        if let Some(arr) = fields
+            .get("testers")
+            .and_then(|v| v.get("arrayValue"))
+            .and_then(|v| v.get("values"))
+            .and_then(|v| v.as_array())
+        {
+            for item in arr {
+                if let Some(tf) = item
+                    .get("mapValue")
+                    .and_then(|v| v.get("fields"))
+                    .and_then(|v| v.as_object())
+                {
+                    cfg.testers.push(storage::DownloadsTesterEntry {
+                        uid: fs_str(tf, "uid").unwrap_or_default(),
+                        code: fs_str(tf, "code").unwrap_or_default().to_uppercase(),
+                        nickname: fs_str(tf, "nickname").unwrap_or_default(),
+                    });
+                }
+            }
+        }
+    }
+    cfg.normalize();
+    Ok((active, cfg))
+}
+
+pub fn lookup_tester_by_friend_code(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    raw_code: &str,
+) -> Result<(AuthSession, Option<storage::DownloadsTesterEntry>), String> {
+    if !config.is_configured() {
+        return Err("Firebase не настроен.".to_string());
+    }
+    let code = normalize_friend_code(raw_code);
+    if !is_valid_friend_code(&code) {
+        return Err("Код друга должен состоять из 8 цифр.".to_string());
+    }
+    let url = firestore_friend_code_doc_url(config, &code);
+    let (active, status, body) = authed_call(config, session, "GET", &url, None)?;
+    if status == 404 {
+        return Ok((active, None));
+    }
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    let doc: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ошибка разбора кода друга: {e}"))?;
+    let Some(fields) = doc.get("fields") else {
+        return Ok((active, None));
+    };
+    let uid = fv_string(fields, "uid").unwrap_or_default();
+    if uid.trim().is_empty() {
+        return Ok((active, None));
+    }
+    let resolved_code = fv_string(fields, "friend_code")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(code)
+        .to_uppercase();
+    let nickname = fv_string(fields, "nickname").unwrap_or_default();
+    Ok((
+        active,
+        Some(storage::DownloadsTesterEntry {
+            uid: uid.trim().to_string(),
+            code: resolved_code,
+            nickname: nickname.trim().to_string(),
+        }),
+    ))
+}
+
+pub fn save_downloads_testers(
+    config: &FirebaseConfig,
+    session: &AuthSession,
+    cfg: &storage::DownloadsTestersConfig,
+) -> Result<AuthSession, String> {
+    if !config.is_configured() {
+        return Err("Firebase не настроен.".to_string());
+    }
+    let mut norm = cfg.clone();
+    norm.normalize();
+    let ts = now_unix();
+    let tester_vals: Vec<serde_json::Value> = norm
+        .testers
+        .iter()
+        .map(|t| {
+            json!({
+                "mapValue": {
+                    "fields": {
+                        "uid": { "stringValue": t.uid },
+                        "code": { "stringValue": t.code },
+                        "nickname": { "stringValue": t.nickname }
+                    }
+                }
+            })
+        })
+        .collect();
+    let uid_vals: Vec<serde_json::Value> = norm
+        .uids
+        .iter()
+        .map(|u| json!({ "stringValue": u }))
+        .collect();
+    let code_vals: Vec<serde_json::Value> = norm
+        .codes
+        .iter()
+        .map(|c| json!({ "stringValue": c }))
+        .collect();
+    let payload = json!({
+        "fields": {
+            "testers": { "arrayValue": { "values": tester_vals } },
+            "uids": { "arrayValue": { "values": uid_vals } },
+            "codes": { "arrayValue": { "values": code_vals } },
+            "updated_at": { "integerValue": ts.to_string() }
+        }
+    })
+    .to_string();
+    let url = format!(
+        "{}?updateMask.fieldPaths=testers&updateMask.fieldPaths=uids&updateMask.fieldPaths=codes&updateMask.fieldPaths=updated_at",
+        firestore_downloads_testers_url(config)
+    );
+    let (active, status, body) = authed_call(config, session, "PATCH", &url, Some(&payload))?;
+    if status >= 400 {
+        return Err(translate_firebase_error(&body));
+    }
+    Ok(active)
+}
 
 pub fn is_admin_email(email: &str) -> bool {
     email.trim().eq_ignore_ascii_case(ADMIN_EMAIL)
@@ -636,6 +1292,7 @@ fn extract_cloud_error(body: &str, status: u16) -> String {
     format!("Сервер вернул ошибку (HTTP {status})")
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum TwoFaCheckResult {
     Trusted(String),
@@ -1622,6 +2279,7 @@ pub fn delete_promo_code_via_cloud(
 }
 
 /// Admin: find a user's uid by email field (structured runQuery on `users`).
+#[allow(dead_code)]
 pub fn lookup_uid_by_email(
     config: &FirebaseConfig,
     session: &AuthSession,
@@ -1664,6 +2322,7 @@ pub fn lookup_uid_by_email(
 }
 
 /// Admin: grant ("special") or revoke ("free") subscription on another user's doc.
+#[allow(dead_code)]
 pub fn admin_set_subscription(
     config: &FirebaseConfig,
     session: &AuthSession,
@@ -1691,6 +2350,7 @@ pub fn admin_set_subscription(
 }
 
 /// POST {api}/create-payment -> (confirmation_url, payment_id)
+#[allow(dead_code)]
 pub fn create_payment(
     api_url: &str,
     session: &AuthSession,
@@ -1753,6 +2413,7 @@ pub struct FriendWatchingItem {
     pub source: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct FriendProfile {
     pub uid: String,
@@ -2294,6 +2955,7 @@ pub fn push_cloud_watched_and_status(
     updated_at: u64,
     current_watching: CurrentWatchingUpdate,
     include_is_premium: bool,
+    daily_anime: Option<&storage::DailyAnimeState>,
 ) -> Result<(AuthSession, u64), String> {
     if !config.is_configured() {
         return Err("Firebase не настроен.".to_string());
@@ -2316,6 +2978,12 @@ pub fn push_cloud_watched_and_status(
     let mut fields = serde_json::Map::new();
     fields.insert("watched_json".into(), json!({ "stringValue": watched_json }));
     fields.insert("updated_at".into(), json!({ "integerValue": ts.to_string() }));
+    if let Some(daily) = daily_anime {
+        if daily.has_data() && storage::is_valid_ymd(&daily.date) {
+            mask.push("daily_anime");
+            fields.insert("daily_anime".into(), daily_anime_to_firestore_value(daily));
+        }
+    }
 
     build_public_status_fields(
         session,
@@ -2830,6 +3498,7 @@ pub fn chat_id_for_users(uid_a: &str, uid_b: &str) -> String {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct ChatMessage {
     pub id: String,
@@ -2971,6 +3640,7 @@ pub fn release_comment_key(release: &crate::models::AnimeRelease) -> Option<Stri
     None
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct ReleaseComment {
     pub id: String,
@@ -3303,5 +3973,114 @@ mod tests {
         assert!(!is_firestore_precondition_error(403, "PERMISSION_DENIED"));
         assert!(!is_firestore_precondition_error(500, "INTERNAL"));
         assert!(!is_firestore_precondition_error(400, "INVALID_ARGUMENT"));
+    }
+
+    #[test]
+    fn daily_anime_firestore_roundtrip_and_missing_compat() {
+        let rel = AnimeRelease {
+            id: 52991,
+            source: AnimeSource::Shikimori,
+            name: AnimeName {
+                main: "Провожающая в последний путь Фрирен".to_string(),
+                english: Some("Frieren: Beyond Journey's End".to_string()),
+                alternative: None,
+            },
+            release_type: Some(ReleaseType {
+                value: Some("TV".to_string()),
+                description: Some("TV".to_string()),
+            }),
+            year: Some(2023),
+            episodes_total: Some(28),
+            age_rating: Some(AgeRating {
+                label: Some("12+".to_string()),
+            }),
+            description: Some("Описание аниме дня".to_string()),
+            poster: Some(Poster {
+                src: Some("https://shikimori.io/poster.jpg".to_string()),
+                preview: Some("https://shikimori.io/preview.jpg".to_string()),
+                thumbnail: Some("https://shikimori.io/thumb.jpg".to_string()),
+            }),
+            shikimori_id: Some(52991),
+            genres: vec!["Приключения".to_string(), "Фэнтези".to_string()],
+            score: Some(9.3),
+            release_status: Some("released".to_string()),
+            season: Some("autumn".to_string()),
+            trailer_url: None,
+            trailer_watch_url: None,
+        };
+        let state = storage::DailyAnimeState {
+            date: "2026-12-25".to_string(),
+            anime: Some(rel),
+            rerolls_used: 2,
+            updated_at: 1_766_600_555,
+        };
+        let fs_val = daily_anime_to_firestore_value(&state);
+        let parsed = parse_firestore_daily_anime(&fs_val).expect("parsed daily_anime");
+        assert_eq!(parsed.date, "2026-12-25");
+        assert_eq!(parsed.rerolls_used, 2);
+        assert_eq!(parsed.updated_at, 1_766_600_555);
+        let pr = parsed.anime.expect("parsed release");
+        assert_eq!(pr.id, 52991);
+        assert_eq!(pr.source, AnimeSource::Shikimori);
+        assert_eq!(pr.name.main, "Провожающая в последний путь Фрирен");
+        assert_eq!(pr.name.english.as_deref(), Some("Frieren: Beyond Journey's End"));
+        assert_eq!(pr.year, Some(2023));
+        assert_eq!(pr.episodes_total, Some(28));
+        assert_eq!(pr.genres, vec!["Приключения", "Фэнтези"]);
+        assert_eq!(pr.effective_shikimori_id(), Some(52991));
+
+        // Missing or null daily_anime field parses cleanly as None.
+        let doc_without_daily: FirestoreDoc = serde_json::from_str(
+            r#"{"fields":{"updated_at":{"integerValue":"123"}}}"#,
+        )
+        .unwrap();
+        assert!(doc_without_daily.fields.unwrap().daily_anime.is_none());
+        assert!(parse_firestore_daily_anime(&json!({ "nullValue": null })).is_none());
+    }
+
+    #[test]
+    fn downloads_access_owner_and_tester_allowlist() {
+        let mut cfg = storage::DownloadsTestersConfig {
+            testers: vec![storage::DownloadsTesterEntry {
+                uid: "uid-tester-1".to_string(),
+                code: "12345678".to_string(),
+                nickname: "Tester".to_string(),
+            }],
+            uids: vec![],
+            codes: vec![],
+            updated_at: 100,
+        };
+        cfg.normalize();
+
+        // Owner always allowed (case-insensitive, trimmed).
+        assert!(can_access_downloads_with_testers(
+            Some("  AleksandrLapoha53@gmail.com "),
+            Some("uid-owner"),
+            None,
+            &storage::DownloadsTestersConfig::default()
+        ));
+        // Signed-out denied.
+        assert!(!can_access_downloads_with_testers(None, None, None, &cfg));
+        // Random user denied.
+        assert!(!can_access_downloads_with_testers(
+            Some("other@example.com"),
+            Some("uid-other"),
+            Some("99999999"),
+            &cfg
+        ));
+        // Tester matched by UID.
+        assert!(can_access_downloads_with_testers(
+            Some("tester@example.com"),
+            Some("uid-tester-1"),
+            None,
+            &cfg
+        ));
+        // Tester matched by friend code.
+        assert!(can_access_downloads_with_testers(
+            Some("tester@example.com"),
+            Some("uid-unknown"),
+            Some(" 12345678 "),
+            &cfg
+        ));
     }
 }

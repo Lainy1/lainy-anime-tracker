@@ -10,6 +10,8 @@
 - `src/api.rs` — запросы метаданных, описаний и каталога из AniLiberty / Shikimori API.
 - `src/i18n.rs` — локализация ПК-клиента (RU/EN), словарь переводов и переключение языка интерфейса.
 - `src/winter.rs` — зимние эффекты ПК-клиента: интерактивная лопающаяся гирлянда и неблокирующий оверлей падающего снега.
+- `src/downloads.rs` — система офлайн-загрузок ПК: индекс `downloads.json`, резолвер потоков AniLiberty/Kodik (с автоподбором Caesar/Base64 и парсингом `m3u8`), AES-128 HLS-загрузчик, опциональное сжатие `ffmpeg` (HEVC/H.264 без даунскейла), очередь задач и HTML5 офлайн-плеер.
+- `src/ts_to_mp4.rs` — встроенный pure-Rust ремуксер MPEG-TS (H.264/AAC) в faststart MP4 без обязательного `ffmpeg`.
 
 ## Android-приложение (`mobile/`)
 - `mobile/app/build.gradle.kts` — зависимости Android-модуля, версии SDK и параметры сборки `.apk`.
@@ -27,6 +29,10 @@
 - `mobile/app/src/main/java/com/aniliberty/tracker/ImageLoader.kt` — асинхронная загрузка и кэширование постеров.
 - `mobile/app/src/main/java/com/aniliberty/tracker/I18n.kt` — локализация Android-приложения (RU/EN), хранение настроек языка и снега (`aniliberty_ui_prefs`) и обход дерева View.
 - `mobile/app/src/main/java/com/aniliberty/tracker/WinterEffectsView.kt` — зимние эффекты Android: интерактивная гирлянда `GarlandView` и неблокирующий падающий снег `SnowOverlayView`.
+- `mobile/app/src/main/java/com/aniliberty/tracker/DownloadManager.kt` — система офлайн-загрузок Android: индекс `downloads.json`, персистентная очередь `download_queue.json`, хранилище `Movies/downloads`, резолвер потоков AniLiberty/Kodik, AES-128 HLS, lossless `MediaExtractor`/`MediaMuxer` TS→MP4 ремукс и опциональное аппаратное сжатие `MediaCodec` (`Surface`).
+- `mobile/app/src/main/java/com/aniliberty/tracker/DownloadForegroundService.kt` — `ForegroundService` (`dataSync`) для фоновой загрузки серий с `WakeLock`, каналом уведомлений `downloads_channel`, живым прогрессом «Скачивание», кнопкой «Отмена» и итоговым уведомлением.
+- `mobile/app/src/main/java/com/aniliberty/tracker/DownloadBootReceiver.kt` — `BroadcastReceiver` (`BOOT_COMPLETED` / `MY_PACKAGE_REPLACED`) для автоматического возобновления или уведомления о незавершённых загрузках после перезагрузки устройства.
+- `mobile/app/src/main/java/com/aniliberty/tracker/OfflinePlayerController.kt` — нативный офлайн-плеер Android (`VideoView` + тёмный HUD, адаптивный макет для телефонов и планшетов, автопереход, автопропуск OP, точное возобновление, PiP и синхронизация прогресса).
 
 ## Веб-сайт и документация (менять только при релизе)
 - `README.md` — публичное описание проекта и ссылки на скачивание актуальных версий на GitHub.

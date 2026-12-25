@@ -13,6 +13,79 @@ const val PLAYER_VAST_TAG_URL = "https://lainy1.github.io/lainy-anime-tracker/va
 const val YANDEX_REWARDED_AD_UNIT_ID = "R-M-20655289-1"
 const val YANDEX_DEMO_AD_UNIT_ID = "demo-rewarded-yandex"
 const val ADMIN_EMAIL = "aleksandrlapoha53@gmail.com"
+val DOWNLOADS_ALLOWED_EMAILS = setOf("aleksandrlapoha53@gmail.com")
+
+data class DownloadsTesterEntry(
+    val uid: String,
+    val code: String,
+    val nickname: String = ""
+)
+
+data class DownloadsTestersConfig(
+    val testers: List<DownloadsTesterEntry> = emptyList(),
+    val uids: List<String> = emptyList(),
+    val codes: List<String> = emptyList(),
+    val updatedAt: Long = 0L
+) {
+    fun normalized(): DownloadsTestersConfig {
+        val seenUids = HashSet<String>()
+        val seenCodes = HashSet<String>()
+        val cleanTesters = ArrayList<DownloadsTesterEntry>()
+        for (t in testers) {
+            val u = t.uid.trim()
+            val c = t.code.trim().uppercase()
+            val n = t.nickname.trim()
+            if (u.isEmpty() && c.isEmpty()) continue
+            if ((u.isNotEmpty() && u in seenUids) || (c.isNotEmpty() && c in seenCodes)) continue
+            if (u.isNotEmpty()) seenUids.add(u)
+            if (c.isNotEmpty()) seenCodes.add(c)
+            cleanTesters.add(DownloadsTesterEntry(u, c, n))
+        }
+        val cleanUids = ArrayList<String>()
+        val cleanCodes = ArrayList<String>()
+        for (t in cleanTesters) {
+            if (t.uid.isNotEmpty() && t.uid !in cleanUids) cleanUids.add(t.uid)
+            if (t.code.isNotEmpty() && t.code !in cleanCodes) cleanCodes.add(t.code)
+        }
+        for (u in uids) {
+            val cu = u.trim()
+            if (cu.isNotEmpty() && cu !in cleanUids) cleanUids.add(cu)
+        }
+        for (c in codes) {
+            val cc = c.trim().uppercase()
+            if (cc.isNotEmpty() && cc !in cleanCodes) cleanCodes.add(cc)
+        }
+        return DownloadsTestersConfig(cleanTesters, cleanUids, cleanCodes, updatedAt)
+    }
+}
+
+fun canAccessDownloads(
+    email: String?,
+    uid: String? = null,
+    friendCode: String? = null,
+    testers: DownloadsTestersConfig? = null
+): Boolean {
+    val normEmail = email?.trim()?.lowercase()
+    if (!normEmail.isNullOrEmpty() && normEmail in DOWNLOADS_ALLOWED_EMAILS) {
+        return true
+    }
+    if (testers != null) {
+        val normUid = uid?.trim().orEmpty()
+        if (normUid.isNotEmpty() &&
+            (testers.uids.any { it.trim() == normUid } || testers.testers.any { it.uid.trim() == normUid })
+        ) {
+            return true
+        }
+        val normCode = friendCode?.trim()?.uppercase().orEmpty()
+        if (normCode.isNotEmpty() &&
+            (testers.codes.any { it.trim().equals(normCode, ignoreCase = true) } ||
+                testers.testers.any { it.code.trim().equals(normCode, ignoreCase = true) })
+        ) {
+            return true
+        }
+    }
+    return false
+}
 
 const val STATUS_WATCHING = "watching"
 const val STATUS_PLANNED = "planned"
@@ -50,6 +123,96 @@ enum class AnimeSource(val jsonValue: String, val badge: String) {
     }
 }
 
+enum class CatalogSeason(val aniLibertyCode: String, val shikimoriCode: String, val ru: String, val en: String) {
+    WINTER("winter", "winter", "Зима", "Winter"),
+    SPRING("spring", "spring", "Весна", "Spring"),
+    SUMMER("summer", "summer", "Лето", "Summer"),
+    AUTUMN("autumn", "fall", "Осень", "Autumn");
+
+    fun label(): String = I18n.tr(ru, en)
+}
+
+enum class CatalogKind(val aniLibertyCode: String, val shikimoriCode: String, val ru: String, val en: String) {
+    TV("TV", "tv", "TV", "TV"),
+    MOVIE("MOVIE", "movie", "Фильм", "Movie"),
+    OVA("OVA", "ova", "OVA", "OVA"),
+    ONA("ONA", "ona", "ONA", "ONA"),
+    SPECIAL("SPECIAL", "special", "Спешл", "Special");
+
+    fun label(): String = I18n.tr(ru, en)
+
+    fun matchesTypeLabel(raw: String): Boolean {
+        val low = raw.trim().lowercase()
+        if (low.isEmpty()) return false
+        return when (this) {
+            TV -> low == "tv" || low == "тв" || low.startsWith("tv ") || low.startsWith("тв")
+            MOVIE -> low.contains("movie") || low.contains("фильм") || low.contains("полнометр")
+            OVA -> low.contains("ova")
+            ONA -> low.contains("ona") || low.contains("web")
+            SPECIAL -> low.contains("special") || low.contains("спешл") || low.contains("спэшл")
+        }
+    }
+}
+
+enum class CatalogStatus(val aniLibertyCode: String, val shikimoriCode: String, val ru: String, val en: String) {
+    ONGOING("IS_ONGOING", "ongoing", "Онгоинг", "Ongoing"),
+    RELEASED("IS_NOT_ONGOING", "released", "Завершён", "Released");
+
+    fun label(): String = I18n.tr(ru, en)
+}
+
+enum class CatalogSort(val aniLibertyCode: String, val shikimoriCode: String, val ru: String, val en: String) {
+    POPULARITY("RATING_DESC", "popularity", "По популярности", "By popularity"),
+    UPDATED("FRESH_AT_DESC", "aired_on", "По новизне", "Newest"),
+    RATING("RATING_DESC", "ranked", "По рейтингу", "By rating");
+
+    fun label(): String = I18n.tr(ru, en)
+}
+
+data class CatalogFilters(
+    val query: String = "",
+    val genres: List<CatalogGenre> = emptyList(),
+    val yearFrom: Int? = null,
+    val yearTo: Int? = null,
+    val season: CatalogSeason? = null,
+    val kind: CatalogKind? = null,
+    val status: CatalogStatus? = null,
+    val sort: CatalogSort = CatalogSort.POPULARITY,
+    val page: Int = 1
+) {
+    fun activeFilterCount(): Int =
+        genres.size +
+            (if (yearFrom != null || yearTo != null) 1 else 0) +
+            (if (season != null) 1 else 0) +
+            (if (kind != null) 1 else 0) +
+            (if (status != null) 1 else 0) +
+            (if (sort != CatalogSort.POPULARITY) 1 else 0)
+
+    fun hasActiveFilters(): Boolean = activeFilterCount() > 0
+
+    fun yearLabel(): String? = when {
+        yearFrom != null && yearTo != null && yearFrom == yearTo -> "$yearFrom"
+        yearFrom != null && yearTo != null -> "$yearFrom–$yearTo"
+        yearFrom != null -> "$yearFrom+"
+        yearTo != null -> "≤ $yearTo"
+        else -> null
+    }
+
+    fun clearedFilters(): CatalogFilters = CatalogFilters(query = query)
+}
+
+data class CatalogGenre(
+    val id: Long,
+    val nameRu: String,
+    val nameEn: String
+) {
+    fun displayName(): String = if (I18n.isEn()) {
+        nameEn.ifBlank { nameRu }
+    } else {
+        nameRu.ifBlank { nameEn }
+    }
+}
+
 data class AnimeRelease(
     val id: Long,
     val source: AnimeSource = AnimeSource.AniLiberty,
@@ -64,6 +227,9 @@ data class AnimeRelease(
     val thumbUrl: String? = null,
     val shikimoriId: Long? = null,
     val genres: List<String> = emptyList(),
+    val score: Float? = null,
+    val releaseStatus: String? = null,
+    val season: String? = null,
     val trailerUrl: String? = null,
     val trailerWatchUrl: String? = null
 ) {
@@ -96,6 +262,88 @@ data class AnimeRelease(
         status = normalizeStatus(status),
         totalEpisodes = episodesTotal ?: 0
     )
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("source", source.name)
+        put("main_title", mainTitle)
+        if (!englishTitle.isNullOrBlank()) put("english_title", englishTitle)
+        if (!releaseType.isNullOrBlank()) put("release_type", releaseType)
+        if (year != null) put("year", year)
+        if (episodesTotal != null) put("episodes_total", episodesTotal)
+        if (!ageRating.isNullOrBlank()) put("age_rating", ageRating)
+        if (!description.isNullOrBlank()) put("description", description)
+        if (!posterUrl.isNullOrBlank()) put("poster_url", posterUrl)
+        if (!thumbUrl.isNullOrBlank()) put("thumb_url", thumbUrl)
+        if (shikimoriId != null) put("shikimori_id", shikimoriId)
+        if (genres.isNotEmpty()) put("genres", JSONArray(genres))
+        if (score != null && score.isFinite()) put("score", score.toDouble())
+        if (!releaseStatus.isNullOrBlank()) put("release_status", releaseStatus)
+        if (!season.isNullOrBlank()) put("season", season)
+        if (!trailerUrl.isNullOrBlank()) put("trailer_url", trailerUrl)
+        if (!trailerWatchUrl.isNullOrBlank()) put("trailer_watch_url", trailerWatchUrl)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): AnimeRelease {
+            val src = try {
+                AnimeSource.valueOf(obj.optString("source", AnimeSource.AniLiberty.name))
+            } catch (_: Throwable) {
+                AnimeSource.AniLiberty
+            }
+            val gArr = obj.optJSONArray("genres")
+            val genres = ArrayList<String>()
+            if (gArr != null) {
+                for (i in 0 until gArr.length()) {
+                    val g = gArr.optString(i, "").trim()
+                    if (g.isNotEmpty()) genres.add(g)
+                }
+            }
+            val scoreVal = if (obj.has("score") && !obj.isNull("score")) {
+                obj.optDouble("score", Double.NaN).takeIf { it.isFinite() }?.toFloat()
+            } else null
+            return AnimeRelease(
+                id = obj.optLong("id", 0L),
+                source = src,
+                mainTitle = obj.optString("main_title", ""),
+                englishTitle = obj.optString("english_title", "").takeIf { it.isNotBlank() },
+                releaseType = obj.optString("release_type", "").takeIf { it.isNotBlank() },
+                year = if (obj.has("year") && !obj.isNull("year")) obj.optInt("year") else null,
+                episodesTotal = if (obj.has("episodes_total") && !obj.isNull("episodes_total")) obj.optInt("episodes_total") else null,
+                ageRating = obj.optString("age_rating", "").takeIf { it.isNotBlank() },
+                description = obj.optString("description", "").takeIf { it.isNotBlank() },
+                posterUrl = obj.optString("poster_url", "").takeIf { it.isNotBlank() },
+                thumbUrl = obj.optString("thumb_url", "").takeIf { it.isNotBlank() },
+                shikimoriId = if (obj.has("shikimori_id") && !obj.isNull("shikimori_id")) obj.optLong("shikimori_id").takeIf { it > 0L } else null,
+                genres = genres,
+                score = scoreVal,
+                releaseStatus = obj.optString("release_status", "").takeIf { it.isNotBlank() },
+                season = obj.optString("season", "").takeIf { it.isNotBlank() },
+                trailerUrl = obj.optString("trailer_url", "").takeIf { it.isNotBlank() },
+                trailerWatchUrl = obj.optString("trailer_watch_url", "").takeIf { it.isNotBlank() }
+            )
+        }
+    }
+}
+
+data class DailyAnimeState(
+    val date: String = "",
+    val anime: AnimeRelease? = null,
+    val rerollsUsed: Int = 0,
+    val updatedAt: Long = 0L
+) {
+    fun hasData(): Boolean = anime != null || rerollsUsed > 0
+
+    fun remainingRerolls(isSubscribed: Boolean): Int =
+        (maxRerolls(isSubscribed) - rerollsUsed).coerceAtLeast(0)
+
+    companion object {
+        const val FREE_REROLLS = 1
+        const val PREMIUM_REROLLS = 10
+
+        fun maxRerolls(isSubscribed: Boolean): Int =
+            if (isSubscribed) PREMIUM_REROLLS else FREE_REROLLS
+    }
 }
 
 data class WatchedEntry(

@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    normalize_status, normalize_timestamp_secs, WatchedEntry, STATUS_DROPPED, STATUS_PLANNED,
-    STATUS_WATCHED, STATUS_WATCHING,
+    normalize_status, normalize_timestamp_secs, AnimeRelease, WatchedEntry, STATUS_DROPPED,
+    STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
 };
 
 const WATCHED_CACHE_JSON: &str = "watched_cache.json";
@@ -33,6 +33,14 @@ pub struct AppPrefs {
     pub snow_enabled: bool,
     #[serde(default = "default_lang_ru")]
     pub lang: String,
+    #[serde(default)]
+    pub auto_delete_watched_downloads: bool,
+    #[serde(default = "default_true_pref")]
+    pub notify_new_episodes_local: bool,
+    #[serde(default)]
+    pub hide_completed_in_search: bool,
+    #[serde(default)]
+    pub search_history: Vec<String>,
 }
 
 impl Default for AppPrefs {
@@ -40,7 +48,221 @@ impl Default for AppPrefs {
         Self {
             snow_enabled: true,
             lang: "ru".to_string(),
+            auto_delete_watched_downloads: false,
+            notify_new_episodes_local: true,
+            hide_completed_in_search: false,
+            search_history: Vec::new(),
         }
+    }
+}
+
+pub const SEARCH_HISTORY_MAX_ITEMS: usize = 8;
+
+pub fn push_search_history(history: &mut Vec<String>, query: &str, max_items: usize) -> bool {
+    let trimmed = query.trim();
+    if trimmed.chars().count() < 2 || max_items == 0 {
+        return false;
+    }
+    let norm = trimmed.to_lowercase();
+    if history
+        .first()
+        .is_some_and(|first| first.trim().to_lowercase() == norm)
+    {
+        return false;
+    }
+    history.retain(|item| item.trim().to_lowercase() != norm);
+    history.insert(0, trimmed.to_string());
+    if history.len() > max_items {
+        history.truncate(max_items);
+    }
+    true
+}
+
+pub fn filter_search_results_hide_completed(
+    items: Vec<AnimeRelease>,
+    watched: &[WatchedEntry],
+    hide_completed: bool,
+) -> Vec<AnimeRelease> {
+    if !hide_completed || items.is_empty() || watched.is_empty() {
+        return items;
+    }
+    let mut completed_sh_ids: HashSet<u64> = HashSet::new();
+    let mut completed_src_ids: HashSet<(crate::models::AnimeSource, u64)> = HashSet::new();
+    let mut completed_titles: HashSet<String> = HashSet::new();
+
+    for w in watched {
+        if normalize_status(&w.status) != STATUS_WATCHED {
+            continue;
+        }
+        if let Some(sh) = w.shikimori_id.filter(|&v| v > 0).or_else(|| {
+            if w.source == crate::models::AnimeSource::Shikimori && w.id > 0 {
+                Some(w.id)
+            } else {
+                None
+            }
+        }) {
+            completed_sh_ids.insert(sh);
+        }
+        if w.id > 0 {
+            completed_src_ids.insert((w.source, w.id));
+        }
+        let tk = normalize_title_key(&w.title);
+        if !tk.is_empty() {
+            completed_titles.insert(tk);
+        }
+        if let Some(eng) = w.english_title.as_deref() {
+            let ek = normalize_title_key(eng);
+            if !ek.is_empty() {
+                completed_titles.insert(ek);
+            }
+        }
+    }
+
+    items
+        .into_iter()
+        .filter(|rel| {
+            if let Some(sh) = rel.effective_shikimori_id() {
+                if completed_sh_ids.contains(&sh) {
+                    return false;
+                }
+            }
+            if rel.id > 0 && completed_src_ids.contains(&(rel.source, rel.id)) {
+                return false;
+            }
+            let tk = normalize_title_key(&rel.name.main);
+            if !tk.is_empty() && completed_titles.contains(&tk) {
+                return false;
+            }
+            if let Some(eng) = rel.name.english.as_deref() {
+                let ek = normalize_title_key(eng);
+                if !ek.is_empty() && completed_titles.contains(&ek) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+/// Returns `(next_known_released, should_set_new_badge, notify_episode_opt)`.
+/// Only emits `notify_episode_opt = Some(ep)` when `known_released > 0 && fetched_released > known_released`.
+pub fn detect_new_episode_update(
+    known_released: u32,
+    current_ep: u32,
+    fetched_released: u32,
+) -> (u32, bool, Option<u32>) {
+    if fetched_released == 0 {
+        return (known_released, false, None);
+    }
+    if known_released == 0 {
+        let badge = current_ep > 0 && fetched_released > current_ep;
+        (fetched_released, badge, None)
+    } else if fetched_released > known_released {
+        (fetched_released, true, Some(fetched_released))
+    } else {
+        (known_released, false, None)
+    }
+}
+
+const DOWNLOADS_TESTERS_CACHE_JSON: &str = "downloads_testers_cache.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DownloadsTesterEntry {
+    #[serde(default)]
+    pub uid: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub nickname: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DownloadsTestersConfig {
+    #[serde(default)]
+    pub testers: Vec<DownloadsTesterEntry>,
+    #[serde(default)]
+    pub uids: Vec<String>,
+    #[serde(default)]
+    pub codes: Vec<String>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl DownloadsTestersConfig {
+    pub fn normalize(&mut self) {
+        let mut seen_uids: HashSet<String> = HashSet::new();
+        let mut seen_codes: HashSet<String> = HashSet::new();
+        let mut clean_testers: Vec<DownloadsTesterEntry> = Vec::new();
+        for t in self.testers.drain(..) {
+            let uid = t.uid.trim().to_string();
+            let code = t.code.trim().to_uppercase();
+            let nickname = t.nickname.trim().to_string();
+            if uid.is_empty() && code.is_empty() {
+                continue;
+            }
+            if (!uid.is_empty() && seen_uids.contains(&uid))
+                || (!code.is_empty() && seen_codes.contains(&code))
+            {
+                continue;
+            }
+            if !uid.is_empty() {
+                seen_uids.insert(uid.clone());
+            }
+            if !code.is_empty() {
+                seen_codes.insert(code.clone());
+            }
+            clean_testers.push(DownloadsTesterEntry {
+                uid,
+                code,
+                nickname,
+            });
+        }
+        let mut clean_uids: Vec<String> = Vec::new();
+        let mut clean_codes: Vec<String> = Vec::new();
+        for t in &clean_testers {
+            if !t.uid.is_empty() && !clean_uids.contains(&t.uid) {
+                clean_uids.push(t.uid.clone());
+            }
+            if !t.code.is_empty() && !clean_codes.contains(&t.code) {
+                clean_codes.push(t.code.clone());
+            }
+        }
+        for u in self.uids.drain(..) {
+            let cu = u.trim().to_string();
+            if !cu.is_empty() && !clean_uids.contains(&cu) {
+                clean_uids.push(cu);
+            }
+        }
+        for c in self.codes.drain(..) {
+            let cc = c.trim().to_uppercase();
+            if !cc.is_empty() && !clean_codes.contains(&cc) {
+                clean_codes.push(cc);
+            }
+        }
+        self.testers = clean_testers;
+        self.uids = clean_uids;
+        self.codes = clean_codes;
+    }
+}
+
+fn downloads_testers_cache_path() -> PathBuf {
+    data_dir().join(DOWNLOADS_TESTERS_CACHE_JSON)
+}
+
+pub fn load_downloads_testers_cache() -> DownloadsTestersConfig {
+    let mut cfg = fs::read_to_string(downloads_testers_cache_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<DownloadsTestersConfig>(&raw).ok())
+        .unwrap_or_default();
+    cfg.normalize();
+    cfg
+}
+
+pub fn save_downloads_testers_cache(cfg: &DownloadsTestersConfig) {
+    let mut norm = cfg.clone();
+    norm.normalize();
+    if let Ok(json) = serde_json::to_string_pretty(&norm) {
+        let _ = fs::write(downloads_testers_cache_path(), json.as_bytes());
     }
 }
 
@@ -276,6 +498,8 @@ pub struct SyncMeta {
     pub local_updated_at: u64,
     #[serde(default)]
     pub last_synced_at: u64,
+    #[serde(default)]
+    pub daily_dirty: bool,
 }
 
 fn sync_meta_path() -> PathBuf {
@@ -348,6 +572,7 @@ fn load_local_playback_timecodes_map() -> HashMap<String, LocalPlaybackTimecode>
         .unwrap_or_default()
 }
 
+#[allow(dead_code)]
 pub fn save_local_playback_timecode(
     key: &str,
     episode: u32,
@@ -2103,6 +2328,7 @@ pub fn parse_watched_txt_with_status(content: &str) -> Vec<(String, String)> {
     items
 }
 
+#[allow(dead_code)]
 pub fn parse_watched_txt(content: &str) -> Vec<String> {
     parse_watched_txt_with_status(content)
         .into_iter()
@@ -2745,9 +2971,277 @@ pub fn group_watched(entries: &[WatchedEntry]) -> Vec<WatchedGroup> {
     group_watched_indexed(&indexed)
 }
 
+// ===================== v2.3.0: Daily Random Anime =====================
+
+pub const DAILY_ANIME_FREE_REROLLS: u32 = 1;
+pub const DAILY_ANIME_PREMIUM_REROLLS: u32 = 10;
+const DAILY_ANIME_FILE: &str = "daily_anime.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DailyAnimeState {
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub anime: Option<AnimeRelease>,
+    #[serde(default)]
+    pub rerolls_used: u32,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DailyAnimeMergeResult {
+    pub state: DailyAnimeState,
+    pub local_changed: bool,
+    pub cloud_needs_push: bool,
+}
+
+pub fn is_valid_ymd(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+fn daily_anime_identity(rel: Option<&AnimeRelease>) -> Option<(u64, crate::models::AnimeSource, Option<u64>, &str)> {
+    rel.map(|r| (r.id, r.source, r.effective_shikimori_id(), r.name.main.as_str()))
+}
+
+fn daily_state_sync_eq(a: &DailyAnimeState, b: &DailyAnimeState) -> bool {
+    a.date == b.date
+        && a.rerolls_used == b.rerolls_used
+        && normalize_timestamp_secs(a.updated_at) == normalize_timestamp_secs(b.updated_at)
+        && daily_anime_identity(a.anime.as_ref()) == daily_anime_identity(b.anime.as_ref())
+}
+
+pub fn merge_daily_anime_states(
+    local: &DailyAnimeState,
+    remote: Option<&DailyAnimeState>,
+) -> DailyAnimeMergeResult {
+    let mut local_norm = local.clone();
+    local_norm.updated_at = normalize_timestamp_secs(local_norm.updated_at);
+
+    let remote_valid = remote.filter(|r| is_valid_ymd(&r.date));
+    let Some(r) = remote_valid else {
+        let cloud_needs_push = local_norm.has_data() && is_valid_ymd(&local_norm.date);
+        return DailyAnimeMergeResult {
+            state: local_norm,
+            local_changed: false,
+            cloud_needs_push,
+        };
+    };
+
+    let mut remote_norm = r.clone();
+    remote_norm.updated_at = normalize_timestamp_secs(remote_norm.updated_at);
+
+    if !is_valid_ymd(&local_norm.date) || remote_norm.date > local_norm.date {
+        let local_changed = !daily_state_sync_eq(&local_norm, &remote_norm);
+        return DailyAnimeMergeResult {
+            state: remote_norm,
+            local_changed,
+            cloud_needs_push: false,
+        };
+    }
+
+    if local_norm.date > remote_norm.date {
+        let cloud_needs_push = local_norm.has_data();
+        return DailyAnimeMergeResult {
+            state: local_norm,
+            local_changed: false,
+            cloud_needs_push,
+        };
+    }
+
+    // Same date: never allow double rerolls across devices.
+    let rerolls_used = local_norm.rerolls_used.max(remote_norm.rerolls_used);
+    let local_ts = local_norm.updated_at;
+    let remote_ts = remote_norm.updated_at;
+    let (anime, updated_at) = if remote_norm.rerolls_used > local_norm.rerolls_used {
+        let a = remote_norm.anime.clone().or_else(|| local_norm.anime.clone());
+        let ts = if remote_norm.anime.is_some() || local_norm.anime.is_none() {
+            remote_ts
+        } else {
+            local_ts.max(remote_ts)
+        };
+        (a, ts)
+    } else if local_norm.rerolls_used > remote_norm.rerolls_used {
+        let a = local_norm.anime.clone().or_else(|| remote_norm.anime.clone());
+        let ts = if local_norm.anime.is_some() || remote_norm.anime.is_none() {
+            local_ts
+        } else {
+            local_ts.max(remote_ts)
+        };
+        (a, ts)
+    } else if local_norm.anime.is_none() && remote_norm.anime.is_some() {
+        (remote_norm.anime.clone(), local_ts.max(remote_ts))
+    } else if local_norm.anime.is_some() && remote_norm.anime.is_none() {
+        (local_norm.anime.clone(), local_ts.max(remote_ts))
+    } else if remote_ts > local_ts {
+        (remote_norm.anime.clone(), remote_ts)
+    } else {
+        (local_norm.anime.clone(), local_ts)
+    };
+
+    let merged = DailyAnimeState {
+        date: local_norm.date.clone(),
+        anime,
+        rerolls_used,
+        updated_at,
+    };
+    let local_changed = !daily_state_sync_eq(&local_norm, &merged);
+    let cloud_needs_push = merged.has_data() && !daily_state_sync_eq(&remote_norm, &merged);
+    DailyAnimeMergeResult {
+        state: merged,
+        local_changed,
+        cloud_needs_push,
+    }
+}
+
+impl DailyAnimeState {
+    pub fn has_data(&self) -> bool {
+        self.anime.is_some() || self.rerolls_used > 0
+    }
+
+    pub fn max_rerolls(is_subscribed: bool) -> u32 {
+        if is_subscribed {
+            DAILY_ANIME_PREMIUM_REROLLS
+        } else {
+            DAILY_ANIME_FREE_REROLLS
+        }
+    }
+
+    pub fn remaining_rerolls(&self, is_subscribed: bool) -> u32 {
+        Self::max_rerolls(is_subscribed).saturating_sub(self.rerolls_used)
+    }
+
+    pub fn normalize_for_date(&mut self, today: &str) -> bool {
+        if !is_valid_ymd(&self.date) || self.date.as_str() < today {
+            self.date = today.to_string();
+            self.anime = None;
+            self.rerolls_used = 0;
+            self.updated_at = 0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn local_date_and_hms() -> (String, u32, u32, u32) {
+    #[repr(C)]
+    struct SystemTimeWin {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+    let mut st = SystemTimeWin {
+        w_year: 0,
+        w_month: 0,
+        w_day_of_week: 0,
+        w_day: 0,
+        w_hour: 0,
+        w_minute: 0,
+        w_second: 0,
+        w_milliseconds: 0,
+    };
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    (
+        format!("{:04}-{:02}-{:02}", st.w_year, st.w_month, st.w_day),
+        st.w_hour as u32,
+        st.w_minute as u32,
+        st.w_second as u32,
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn local_date_and_hms() -> (String, u32, u32, u32) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (year, m, d, hour, minute) = civil_ymd_from_unix(secs);
+    let sec = secs.rem_euclid(60) as u32;
+    (
+        format!("{year:04}-{m:02}-{d:02}"),
+        hour as u32,
+        minute as u32,
+        sec,
+    )
+}
+
+pub fn seconds_until_local_midnight(hour: u32, minute: u32, second: u32) -> u32 {
+    let elapsed = hour.min(23) * 3600 + minute.min(59) * 60 + second.min(59);
+    86_400u32.saturating_sub(elapsed).max(1)
+}
+
+pub fn format_daily_countdown_hm(secs_until_midnight: u32) -> (u32, u32) {
+    let total_mins = secs_until_midnight.div_ceil(60).min(24 * 60);
+    (total_mins / 60, total_mins % 60)
+}
+
+pub fn daily_anime_cache_path() -> PathBuf {
+    data_dir().join(DAILY_ANIME_FILE)
+}
+
+pub fn load_daily_anime_from_path(path: &Path) -> DailyAnimeState {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<DailyAnimeState>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_daily_anime_to_path(path: &Path, state: &DailyAnimeState) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать папку данных для аниме дня: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("Ошибка сериализации аниме дня: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json)
+        .map_err(|e| format!("Ошибка записи временного файла аниме дня: {e}"))?;
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("Ошибка сохранения аниме дня: {e}"))?;
+    Ok(())
+}
+
+pub fn load_daily_anime() -> DailyAnimeState {
+    let path = daily_anime_cache_path();
+    let mut state = load_daily_anime_from_path(&path);
+    let (today, _, _, _) = local_date_and_hms();
+    if state.normalize_for_date(&today) {
+        let _ = save_daily_anime_to_path(&path, &state);
+    }
+    state
+}
+
+pub fn save_daily_anime(state: &DailyAnimeState) {
+    let path = daily_anime_cache_path();
+    if let Err(err) = save_daily_anime_to_path(&path, state) {
+        crate::debug_log(&format!("[DailyAnime] save failed: {err}"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{extract_franchise_name, group_watched, parse_numbered_line};
+    use super::{extract_franchise_name, group_watched, parse_numbered_line, sanitize_and_dedup_watched};
     use crate::models::{
         WatchedEntry, STATUS_DROPPED, STATUS_PLANNED, STATUS_WATCHED, STATUS_WATCHING,
     };
@@ -3268,5 +3762,253 @@ mod tests {
         assert_eq!(merged.entries[0].preferred_dub, "AniLibria");
         assert_eq!(merged.entries[0].translation_id, "610");
         assert_eq!(merged.entries[0].effective_position_sec(), 611);
+    }
+
+    #[test]
+    fn daily_anime_quota_reset_and_countdown() {
+        assert_eq!(super::DailyAnimeState::max_rerolls(false), 1);
+        assert_eq!(super::DailyAnimeState::max_rerolls(true), 10);
+
+        let mut st = super::DailyAnimeState {
+            date: "2026-12-25".to_string(),
+            anime: Some(crate::models::AnimeRelease {
+                id: 52991,
+                ..Default::default()
+            }),
+            rerolls_used: 1,
+            updated_at: 1_766_600_000,
+        };
+        assert_eq!(st.remaining_rerolls(false), 0);
+        assert_eq!(st.remaining_rerolls(true), 9);
+
+        assert!(!st.normalize_for_date("2026-12-25"));
+        assert_eq!(st.rerolls_used, 1);
+        assert!(st.anime.is_some());
+
+        // Newer synced date from ahead timezone is preserved.
+        assert!(!st.normalize_for_date("2026-12-24"));
+        assert_eq!(st.date, "2026-12-25");
+
+        assert!(st.normalize_for_date("2026-12-26"));
+        assert_eq!(st.date, "2026-12-26");
+        assert_eq!(st.rerolls_used, 0);
+        assert_eq!(st.updated_at, 0);
+        assert!(st.anime.is_none());
+        assert_eq!(st.remaining_rerolls(false), 1);
+        assert_eq!(st.remaining_rerolls(true), 10);
+
+        let s1 = super::seconds_until_local_midnight(9, 37, 0);
+        assert_eq!(super::format_daily_countdown_hm(s1), (14, 23));
+        let s2 = super::seconds_until_local_midnight(23, 59, 30);
+        assert_eq!(super::format_daily_countdown_hm(s2), (0, 1));
+    }
+
+    #[test]
+    fn daily_anime_storage_roundtrip() {
+        let dir = std::env::temp_dir().join("lainy_daily_anime_test");
+        let path = dir.join("daily_anime.json");
+        let mut rel = crate::models::AnimeRelease::default();
+        rel.id = 12345;
+        rel.name.main = "Тестовое аниме дня".to_string();
+        let st = super::DailyAnimeState {
+            date: "2026-12-25".to_string(),
+            anime: Some(rel),
+            rerolls_used: 1,
+            updated_at: 1_766_600_123,
+        };
+        super::save_daily_anime_to_path(&path, &st).unwrap();
+        let loaded = super::load_daily_anime_from_path(&path);
+        assert_eq!(loaded.date, "2026-12-25");
+        assert_eq!(loaded.rerolls_used, 1);
+        assert_eq!(loaded.updated_at, 1_766_600_123);
+        assert_eq!(loaded.anime.as_ref().map(|a| a.id), Some(12345));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daily_anime_sync_merge_rules() {
+        let make_rel = |id: u64, title: &str| crate::models::AnimeRelease {
+            id,
+            name: crate::models::AnimeName {
+                main: title.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. Different dates: remote newer wins.
+        let local_old = super::DailyAnimeState {
+            date: "2026-12-24".to_string(),
+            anime: Some(make_rel(1, "Old")),
+            rerolls_used: 1,
+            updated_at: 1000,
+        };
+        let remote_new = super::DailyAnimeState {
+            date: "2026-12-25".to_string(),
+            anime: Some(make_rel(2, "New")),
+            rerolls_used: 0,
+            updated_at: 2000,
+        };
+        let m1 = super::merge_daily_anime_states(&local_old, Some(&remote_new));
+        assert!(m1.local_changed);
+        assert!(!m1.cloud_needs_push);
+        assert_eq!(m1.state.date, "2026-12-25");
+        assert_eq!(m1.state.anime.as_ref().map(|a| a.id), Some(2));
+        assert_eq!(m1.state.rerolls_used, 0);
+
+        // 2. Different dates: local newer wins and needs push if it has data.
+        let m2 = super::merge_daily_anime_states(&remote_new, Some(&local_old));
+        assert!(!m2.local_changed);
+        assert!(m2.cloud_needs_push);
+        assert_eq!(m2.state.date, "2026-12-25");
+        assert_eq!(m2.state.anime.as_ref().map(|a| a.id), Some(2));
+
+        // 3. Different dates: empty unrolled local today vs remote yesterday -> no push.
+        let local_empty_today = super::DailyAnimeState {
+            date: "2026-12-25".to_string(),
+            anime: None,
+            rerolls_used: 0,
+            updated_at: 0,
+        };
+        let m3 = super::merge_daily_anime_states(&local_empty_today, Some(&local_old));
+        assert!(!m3.local_changed);
+        assert!(!m3.cloud_needs_push);
+        assert_eq!(m3.state.date, "2026-12-25");
+
+        // 4. Same date, higher remote rerolls_used -> remote rerolls and release win.
+        let local_r0 = super::DailyAnimeState {
+            date: "2026-12-25".to_string(),
+            anime: Some(make_rel(10, "LocalFirst")),
+            rerolls_used: 0,
+            updated_at: 5000,
+        };
+        let remote_r2 = super::DailyAnimeState {
+            date: "2026-12-25".to_string(),
+            anime: Some(make_rel(20, "RemoteReroll")),
+            rerolls_used: 2,
+            updated_at: 3000,
+        };
+        let m4 = super::merge_daily_anime_states(&local_r0, Some(&remote_r2));
+        assert!(m4.local_changed);
+        assert!(!m4.cloud_needs_push);
+        assert_eq!(m4.state.rerolls_used, 2);
+        assert_eq!(m4.state.anime.as_ref().map(|a| a.id), Some(20));
+        assert_eq!(m4.state.updated_at, 3000);
+
+        // 5. Same date, higher local rerolls_used -> local rerolls and release win + push.
+        let m5 = super::merge_daily_anime_states(&remote_r2, Some(&local_r0));
+        assert!(!m5.local_changed);
+        assert!(m5.cloud_needs_push);
+        assert_eq!(m5.state.rerolls_used, 2);
+        assert_eq!(m5.state.anime.as_ref().map(|a| a.id), Some(20));
+
+        // 6. Same date, equal rerolls_used, newer updated_at (including ms vs secs).
+        let local_t1 = super::DailyAnimeState {
+            date: "2026-12-25".to_string(),
+            anime: Some(make_rel(30, "Earlier")),
+            rerolls_used: 1,
+            updated_at: 1_766_600_100,
+        };
+        let remote_t2_ms = super::DailyAnimeState {
+            date: "2026-12-25".to_string(),
+            anime: Some(make_rel(40, "LaterMs")),
+            rerolls_used: 1,
+            updated_at: 1_766_600_200_000,
+        };
+        let m6 = super::merge_daily_anime_states(&local_t1, Some(&remote_t2_ms));
+        assert!(m6.local_changed);
+        assert!(!m6.cloud_needs_push);
+        assert_eq!(m6.state.anime.as_ref().map(|a| a.id), Some(40));
+        assert_eq!(m6.state.updated_at, 1_766_600_200);
+
+        let m7 = super::merge_daily_anime_states(&remote_t2_ms, Some(&local_t1));
+        assert!(!m7.local_changed);
+        assert!(m7.cloud_needs_push);
+        assert_eq!(m7.state.anime.as_ref().map(|a| a.id), Some(40));
+        assert_eq!(m7.state.updated_at, 1_766_600_200);
+
+        // 7. Missing remote daily_anime backward compatibility.
+        let m8 = super::merge_daily_anime_states(&local_t1, None);
+        assert!(!m8.local_changed);
+        assert!(m8.cloud_needs_push);
+        assert_eq!(m8.state.anime.as_ref().map(|a| a.id), Some(30));
+
+        let m9 = super::merge_daily_anime_states(&local_empty_today, None);
+        assert!(!m9.local_changed);
+        assert!(!m9.cloud_needs_push);
+
+        // Legacy daily_anime.json without updated_at deserializes cleanly.
+        let legacy: super::DailyAnimeState = serde_json::from_str(
+            r#"{"date":"2026-12-25","anime":{"id":77,"name":{"main":"Legacy"}},"rerolls_used":1}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.date, "2026-12-25");
+        assert_eq!(legacy.rerolls_used, 1);
+        assert_eq!(legacy.updated_at, 0);
+        assert_eq!(legacy.anime.as_ref().map(|a| a.id), Some(77));
+    }
+
+    #[test]
+    fn search_history_dedup_and_limit() {
+        let mut h = Vec::new();
+        assert!(!super::push_search_history(&mut h, "a", 5));
+        assert!(super::push_search_history(&mut h, "Frieren", 3));
+        assert!(super::push_search_history(&mut h, "Naruto", 3));
+        assert!(!super::push_search_history(&mut h, "naruto", 3));
+        assert!(super::push_search_history(&mut h, "Bleach", 3));
+        assert!(super::push_search_history(&mut h, "frieren", 3));
+        assert_eq!(h, vec!["frieren", "Bleach", "Naruto"]);
+        assert!(super::push_search_history(&mut h, "One Piece", 3));
+        assert_eq!(h, vec!["One Piece", "frieren", "Bleach"]);
+    }
+
+    #[test]
+    fn hide_completed_filters_watched_releases() {
+        let watched = vec![WatchedEntry {
+            id: 52991,
+            source: crate::models::AnimeSource::Shikimori,
+            title: "Фрирен".to_string(),
+            shikimori_id: Some(52991),
+            status: STATUS_WATCHED.to_string(),
+            ..Default::default()
+        }];
+        let items = vec![
+            crate::models::AnimeRelease {
+                id: 52991,
+                source: crate::models::AnimeSource::Shikimori,
+                name: crate::models::AnimeName {
+                    main: "Фрирен".to_string(),
+                    ..Default::default()
+                },
+                shikimori_id: Some(52991),
+                ..Default::default()
+            },
+            crate::models::AnimeRelease {
+                id: 1,
+                source: crate::models::AnimeSource::AniLiberty,
+                name: crate::models::AnimeName {
+                    main: "Ван Пис".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        let unfiltered = super::filter_search_results_hide_completed(items.clone(), &watched, false);
+        assert_eq!(unfiltered.len(), 2);
+        let filtered = super::filter_search_results_hide_completed(items, &watched, true);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, 1);
+    }
+
+    #[test]
+    fn new_episode_detection_only_notifies_on_increase() {
+        // First baseline discovery does not spam a notification.
+        assert_eq!(super::detect_new_episode_update(0, 5, 7), (7, true, None));
+        assert_eq!(super::detect_new_episode_update(0, 7, 7), (7, false, None));
+        // Same or lower count -> no badge, no notification.
+        assert_eq!(super::detect_new_episode_update(7, 7, 7), (7, false, None));
+        assert_eq!(super::detect_new_episode_update(7, 7, 6), (7, false, None));
+        // Strictly higher count -> badge + notify!
+        assert_eq!(super::detect_new_episode_update(7, 7, 8), (8, true, Some(8)));
     }
 }

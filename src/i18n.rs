@@ -48,6 +48,7 @@ pub fn is_en() -> bool {
     current_lang() == Lang::En
 }
 
+#[allow(dead_code)]
 pub fn lang_code() -> &'static str {
     current_lang().code()
 }
@@ -155,6 +156,26 @@ pub fn t(ru: &str) -> Cow<'_, str> {
         "🔍 Поиск" => "🔍 Search",
         "📅 Календарь" => "📅 Calendar",
         "Календарь" => "Calendar",
+        "📥 Загрузки" => "📥 Downloads",
+        "Загрузки" => "Downloads",
+        "⬇ Скачать" => "⬇ Download",
+        "Скачать" => "Download",
+        "Сжимать видео (экономия места)" => "Compress video (save space)",
+        "Автопереход" => "Auto-next",
+        "Автопропуск OP" => "Auto-skip OP",
+        "↺ Сначала" => "↺ Start over",
+        "Очередь загрузок" => "Download queue",
+        "Очистить завершённые" => "Clear finished",
+        "Загрузок пока нет" => "No downloads yet",
+        "Откройте любой тайтл и нажмите «Скачать», чтобы смотреть серии офлайн." => {
+            "Open any anime and click Download to watch episodes offline."
+        }
+        "В очереди" => "Queued",
+        "Подготовка..." => "Resolving...",
+        "Скачивание..." => "Downloading...",
+        "Сжатие..." => "Compressing...",
+        "Завершено" => "Completed",
+        "Отменено" => "Cancelled",
         "📊 Статистика" => "📊 Statistics",
         "Статистика" => "Statistics",
         "📡 Онгоинги" => "📡 Ongoings",

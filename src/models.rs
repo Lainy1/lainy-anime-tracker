@@ -76,6 +76,7 @@ pub fn is_user_premium(
 }
 
 /// Backward-compatible alias for `is_user_premium`.
+#[allow(dead_code)]
 pub fn is_subscription_premium(
     is_premium: bool,
     permanent: bool,
@@ -117,7 +118,7 @@ where
     Ok(opt.unwrap_or_default())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, Default)]
 pub enum AnimeSource {
     #[default]
     AniLiberty,
@@ -158,6 +159,77 @@ pub struct Poster {
     pub thumbnail: Option<String>,
 }
 
+fn deserialize_genres_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum GenreEntry {
+        Str(String),
+        Obj {
+            #[serde(default)]
+            russian: Option<String>,
+            #[serde(default)]
+            name: Option<String>,
+        },
+        Null,
+    }
+    match Option::<Vec<GenreEntry>>::deserialize(deserializer)? {
+        Some(entries) => Ok(entries
+            .into_iter()
+            .filter_map(|e| match e {
+                GenreEntry::Str(s) => {
+                    let t = s.trim().to_string();
+                    (!t.is_empty()).then_some(t)
+                }
+                GenreEntry::Obj { russian, name } => russian
+                    .or(name)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                GenreEntry::Null => None,
+            })
+            .collect()),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn deserialize_season_lenient<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SeasonEntry {
+        Str(String),
+        Obj {
+            #[serde(default)]
+            value: Option<String>,
+            #[serde(default)]
+            string: Option<String>,
+            #[serde(default)]
+            description: Option<String>,
+        },
+        Null,
+    }
+    let raw = match Option::<SeasonEntry>::deserialize(deserializer)? {
+        Some(SeasonEntry::Str(s)) => Some(s),
+        Some(SeasonEntry::Obj {
+            value,
+            string,
+            description,
+        }) => value.or(string).or(description),
+        Some(SeasonEntry::Null) | None => None,
+    };
+    Ok(raw.and_then(|s| match s.trim().to_lowercase().as_str() {
+        "winter" | "зима" | "1" => Some("winter".to_string()),
+        "spring" | "весна" | "2" => Some("spring".to_string()),
+        "summer" | "лето" | "3" => Some("summer".to_string()),
+        "autumn" | "fall" | "осень" | "4" => Some("autumn".to_string()),
+        _ => None,
+    }))
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct AnimeRelease {
     pub id: u64,
@@ -179,8 +251,14 @@ pub struct AnimeRelease {
     pub poster: Option<Poster>,
     #[serde(default)]
     pub shikimori_id: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_genres_list")]
     pub genres: Vec<String>,
+    #[serde(default)]
+    pub score: Option<f32>,
+    #[serde(default)]
+    pub release_status: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_season_lenient")]
+    pub season: Option<String>,
     #[serde(default)]
     pub trailer_url: Option<String>,
     #[serde(default)]
@@ -604,6 +682,9 @@ impl From<&WatchedEntry> for AnimeRelease {
                 }
             }),
             genres: w.genres.clone(),
+            score: None,
+            release_status: None,
+            season: None,
             trailer_url: None,
             trailer_watch_url: None,
         }
@@ -617,6 +698,7 @@ pub struct RelatedAnime {
     pub release: AnimeRelease,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct CalendarAnimeItem {
     pub next_episode: u32,
@@ -664,6 +746,42 @@ where
     }
 }
 
+fn deserialize_opt_f32_lenient<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumOrStr {
+        F(f32),
+        S(String),
+        Null,
+    }
+    match Option::<NumOrStr>::deserialize(deserializer)? {
+        Some(NumOrStr::F(v)) => Ok((v.is_finite() && v > 0.0).then_some(v)),
+        Some(NumOrStr::S(s)) => Ok(s
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)),
+        Some(NumOrStr::Null) | None => Ok(None),
+    }
+}
+
+pub fn season_from_aired_on(aired_on: Option<&str>) -> Option<String> {
+    let s = aired_on?.trim();
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let label = match month {
+        12 | 1 | 2 => "winter",
+        3 | 4 | 5 => "spring",
+        6 | 7 | 8 => "summer",
+        9 | 10 | 11 => "autumn",
+        _ => return None,
+    };
+    Some(label.to_string())
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ShikimoriAnime {
     pub id: u64,
@@ -677,6 +795,10 @@ pub struct ShikimoriAnime {
     pub image: Option<ShikimoriImage>,
     #[serde(default)]
     pub kind: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f32_lenient")]
+    pub score: Option<f32>,
     #[serde(default)]
     pub aired_on: Option<String>,
     #[serde(default)]
@@ -785,6 +907,12 @@ impl ShikimoriAnime {
         });
 
         let alt_english = self.english.into_iter().next();
+        let release_status = self.status.as_deref().and_then(|st| match st.trim().to_lowercase().as_str() {
+            "ongoing" => Some("ongoing".to_string()),
+            "released" => Some("released".to_string()),
+            _ => None,
+        });
+        let season = season_from_aired_on(self.aired_on.as_deref());
 
         AnimeRelease {
             id: self.id,
@@ -809,6 +937,9 @@ impl ShikimoriAnime {
             poster,
             shikimori_id: Some(self.id).filter(|&id| id > 0),
             genres: Vec::new(),
+            score: self.score,
+            release_status,
+            season,
             trailer_url: None,
             trailer_watch_url: None,
         }

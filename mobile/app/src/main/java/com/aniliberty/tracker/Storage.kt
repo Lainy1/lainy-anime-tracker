@@ -6,6 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
@@ -30,6 +31,14 @@ data class ShikimoriOAuthTokens(
 
 object Storage {
     private const val WATCHED_CACHE_FILE = "watched_cache.json"
+    private const val DAILY_ANIME_FILE = "daily_anime.json"
+    private const val DOWNLOADS_TESTERS_FILE = "downloads_testers.json"
+    private const val APP_LOCAL_PREFS = "aniliberty_local_prefs"
+    private const val KEY_AUTO_DELETE_WATCHED_DL = "auto_delete_watched_downloads"
+    private const val KEY_LOCAL_NOTIFY_NEW_EPS = "local_notify_new_episodes"
+    private const val KEY_HIDE_COMPLETED_SEARCH = "hide_completed_in_search"
+    private const val KEY_SEARCH_HISTORY = "search_history_json"
+    const val SEARCH_HISTORY_MAX_ITEMS = 8
     private const val SYNC_PREFS = "aniliberty_sync"
     private const val PLAYBACK_TIMECODE_PREFS = "aniliberty_playback_timecodes"
     private const val PLAYER_SOURCE_PREFS = "aniliberty_player_sources"
@@ -44,6 +53,7 @@ object Storage {
     private const val KEY_TRUSTED_EMAIL = "trusted_email"
     private const val KEY_LOCAL_UPDATED_AT = "local_updated_at"
     private const val KEY_LAST_SYNCED_AT = "last_synced_at"
+    private const val KEY_DAILY_ANIME_DIRTY = "daily_anime_dirty"
     const val TRUSTED_DEVICE_TTL_SECS = 30L * 86_400L
 
     fun loadShikimoriOAuth(context: Context): ShikimoriOAuthTokens {
@@ -1536,5 +1546,328 @@ object Storage {
             }
         }
         return added to updated
+    }
+
+    fun localDateString(): String {
+        val cal = Calendar.getInstance()
+        val y = cal.get(Calendar.YEAR)
+        val m = cal.get(Calendar.MONTH) + 1
+        val d = cal.get(Calendar.DAY_OF_MONTH)
+        return String.format(Locale.US, "%04d-%02d-%02d", y, m, d)
+    }
+
+    fun dailyCountdownHoursMinutes(): Pair<Int, Int> {
+        val cal = Calendar.getInstance()
+        val elapsed = cal.get(Calendar.HOUR_OF_DAY) * 3600 +
+            cal.get(Calendar.MINUTE) * 60 +
+            cal.get(Calendar.SECOND)
+        val secsLeft = (86_400 - elapsed).coerceIn(1, 86_400)
+        val totalMins = ((secsLeft + 59) / 60).coerceAtMost(24 * 60)
+        return (totalMins / 60) to (totalMins % 60)
+    }
+
+    fun loadDailyAnimeDirty(context: Context): Boolean {
+        return try {
+            context.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_DAILY_ANIME_DIRTY, false)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun saveDailyAnimeDirty(context: Context, dirty: Boolean) {
+        try {
+            context.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_DAILY_ANIME_DIRTY, dirty)
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun isValidYmd(s: String): Boolean {
+        if (s.length != 10 || s[4] != '-' || s[7] != '-') return false
+        for (i in s.indices) {
+            if (i == 4 || i == 7) continue
+            if (s[i] !in '0'..'9') return false
+        }
+        return true
+    }
+
+    data class DailyAnimeMergeResult(
+        val state: DailyAnimeState,
+        val localChanged: Boolean,
+        val cloudNeedsPush: Boolean
+    )
+
+    private fun dailyAnimeIdentity(rel: AnimeRelease?): String? =
+        rel?.let { "${it.id}|${it.source.name}|${it.effectiveShikimoriId() ?: 0L}|${it.mainTitle}" }
+
+    private fun dailyStateSyncEq(a: DailyAnimeState, b: DailyAnimeState): Boolean =
+        a.date == b.date &&
+            a.rerollsUsed == b.rerollsUsed &&
+            normalizeTimestampSecs(a.updatedAt) == normalizeTimestampSecs(b.updatedAt) &&
+            dailyAnimeIdentity(a.anime) == dailyAnimeIdentity(b.anime)
+
+    fun mergeDailyAnimeStates(
+        local: DailyAnimeState,
+        remote: DailyAnimeState?
+    ): DailyAnimeMergeResult {
+        val localNorm = local.copy(updatedAt = normalizeTimestampSecs(local.updatedAt))
+        val remoteValid = remote?.takeIf { isValidYmd(it.date) }
+        if (remoteValid == null) {
+            val cloudNeedsPush = localNorm.hasData() && isValidYmd(localNorm.date)
+            return DailyAnimeMergeResult(localNorm, localChanged = false, cloudNeedsPush = cloudNeedsPush)
+        }
+        val remoteNorm = remoteValid.copy(updatedAt = normalizeTimestampSecs(remoteValid.updatedAt))
+
+        if (!isValidYmd(localNorm.date) || remoteNorm.date > localNorm.date) {
+            val localChanged = !dailyStateSyncEq(localNorm, remoteNorm)
+            return DailyAnimeMergeResult(remoteNorm, localChanged = localChanged, cloudNeedsPush = false)
+        }
+        if (localNorm.date > remoteNorm.date) {
+            return DailyAnimeMergeResult(
+                localNorm,
+                localChanged = false,
+                cloudNeedsPush = localNorm.hasData()
+            )
+        }
+
+        // Same date: never allow double rerolls across devices.
+        val rerollsUsed = maxOf(localNorm.rerollsUsed, remoteNorm.rerollsUsed)
+        val localTs = localNorm.updatedAt
+        val remoteTs = remoteNorm.updatedAt
+        val (anime, updatedAt) = when {
+            remoteNorm.rerollsUsed > localNorm.rerollsUsed -> {
+                val a = remoteNorm.anime ?: localNorm.anime
+                val ts = if (remoteNorm.anime != null || localNorm.anime == null) remoteTs else maxOf(localTs, remoteTs)
+                a to ts
+            }
+            localNorm.rerollsUsed > remoteNorm.rerollsUsed -> {
+                val a = localNorm.anime ?: remoteNorm.anime
+                val ts = if (localNorm.anime != null || remoteNorm.anime == null) localTs else maxOf(localTs, remoteTs)
+                a to ts
+            }
+            localNorm.anime == null && remoteNorm.anime != null -> remoteNorm.anime to maxOf(localTs, remoteTs)
+            localNorm.anime != null && remoteNorm.anime == null -> localNorm.anime to maxOf(localTs, remoteTs)
+            remoteTs > localTs -> remoteNorm.anime to remoteTs
+            else -> localNorm.anime to localTs
+        }
+        val merged = DailyAnimeState(
+            date = localNorm.date,
+            anime = anime,
+            rerollsUsed = rerollsUsed,
+            updatedAt = updatedAt
+        )
+        val localChanged = !dailyStateSyncEq(localNorm, merged)
+        val cloudNeedsPush = merged.hasData() && !dailyStateSyncEq(remoteNorm, merged)
+        return DailyAnimeMergeResult(merged, localChanged = localChanged, cloudNeedsPush = cloudNeedsPush)
+    }
+
+    fun loadDailyAnimeState(context: Context): DailyAnimeState {
+        val today = localDateString()
+        val file = File(context.filesDir, DAILY_ANIME_FILE)
+        if (!file.isFile) {
+            return DailyAnimeState(date = today, anime = null, rerollsUsed = 0, updatedAt = 0L)
+        }
+        return try {
+            val obj = JSONObject(file.readText(Charsets.UTF_8))
+            val savedDate = obj.optString("date", "")
+            if (!isValidYmd(savedDate) || savedDate < today) {
+                val reset = DailyAnimeState(date = today, anime = null, rerollsUsed = 0, updatedAt = 0L)
+                saveDailyAnimeState(context, reset)
+                reset
+            } else {
+                val animeObj = obj.optJSONObject("anime")
+                DailyAnimeState(
+                    date = savedDate,
+                    anime = animeObj?.let { AnimeRelease.fromJson(it) },
+                    rerollsUsed = obj.optInt("rerolls_used", 0).coerceAtLeast(0),
+                    updatedAt = normalizeTimestampSecs(obj.optLong("updated_at", 0L).coerceAtLeast(0L))
+                )
+            }
+        } catch (_: Throwable) {
+            DailyAnimeState(date = today, anime = null, rerollsUsed = 0, updatedAt = 0L)
+        }
+    }
+
+    fun saveDailyAnimeState(context: Context, state: DailyAnimeState) {
+        try {
+            val obj = JSONObject().apply {
+                put("date", state.date)
+                put("rerolls_used", state.rerollsUsed)
+                put("updated_at", normalizeTimestampSecs(state.updatedAt))
+                if (state.anime != null) put("anime", state.anime.toJson())
+            }
+            val target = File(context.filesDir, DAILY_ANIME_FILE)
+            val tmp = File(context.filesDir, "$DAILY_ANIME_FILE.tmp")
+            tmp.writeText(obj.toString(), Charsets.UTF_8)
+            if (target.exists()) target.delete()
+            tmp.renameTo(target)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun loadAutoDeleteWatchedDownloads(context: Context): Boolean = try {
+        context.getSharedPreferences(APP_LOCAL_PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_DELETE_WATCHED_DL, false)
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun saveAutoDeleteWatchedDownloads(context: Context, enabled: Boolean) {
+        try {
+            context.getSharedPreferences(APP_LOCAL_PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_AUTO_DELETE_WATCHED_DL, enabled)
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun loadLocalNewEpisodeNotify(context: Context): Boolean = try {
+        context.getSharedPreferences(APP_LOCAL_PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_LOCAL_NOTIFY_NEW_EPS, true)
+    } catch (_: Throwable) {
+        true
+    }
+
+    fun saveLocalNewEpisodeNotify(context: Context, enabled: Boolean) {
+        try {
+            context.getSharedPreferences(APP_LOCAL_PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_LOCAL_NOTIFY_NEW_EPS, enabled)
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun loadHideCompletedInSearch(context: Context): Boolean = try {
+        context.getSharedPreferences(APP_LOCAL_PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HIDE_COMPLETED_SEARCH, false)
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun saveHideCompletedInSearch(context: Context, enabled: Boolean) {
+        try {
+            context.getSharedPreferences(APP_LOCAL_PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_HIDE_COMPLETED_SEARCH, enabled)
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun loadSearchHistory(context: Context): List<String> {
+        return try {
+            val raw = context.getSharedPreferences(APP_LOCAL_PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_SEARCH_HISTORY, null) ?: return emptyList()
+            val arr = JSONArray(raw)
+            val out = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i, "").trim()
+                if (s.length >= 2) out.add(s)
+            }
+            out.take(SEARCH_HISTORY_MAX_ITEMS)
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun addSearchHistory(context: Context, query: String): List<String> {
+        val trimmed = query.trim()
+        val cur = loadSearchHistory(context).toMutableList()
+        if (trimmed.length < 2) return cur
+        val norm = trimmed.lowercase()
+        cur.removeAll { it.trim().lowercase() == norm }
+        cur.add(0, trimmed)
+        val capped = cur.take(SEARCH_HISTORY_MAX_ITEMS)
+        try {
+            context.getSharedPreferences(APP_LOCAL_PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_SEARCH_HISTORY, JSONArray(capped).toString())
+                .apply()
+        } catch (_: Throwable) {
+        }
+        return capped
+    }
+
+    fun clearSearchHistory(context: Context) {
+        try {
+            context.getSharedPreferences(APP_LOCAL_PREFS, Context.MODE_PRIVATE).edit()
+                .remove(KEY_SEARCH_HISTORY)
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun loadDownloadsTestersCache(context: Context): DownloadsTestersConfig {
+        val file = File(context.filesDir, DOWNLOADS_TESTERS_FILE)
+        if (!file.isFile) return DownloadsTestersConfig()
+        return try {
+            val obj = JSONObject(file.readText(Charsets.UTF_8))
+            val testersArr = obj.optJSONArray("testers")
+            val testers = ArrayList<DownloadsTesterEntry>()
+            if (testersArr != null) {
+                for (i in 0 until testersArr.length()) {
+                    val item = testersArr.optJSONObject(i) ?: continue
+                    testers.add(
+                        DownloadsTesterEntry(
+                            uid = item.optString("uid", ""),
+                            code = item.optString("code", "").uppercase(),
+                            nickname = item.optString("nickname", "")
+                        )
+                    )
+                }
+            }
+            val uidsArr = obj.optJSONArray("uids")
+            val uids = ArrayList<String>()
+            if (uidsArr != null) {
+                for (i in 0 until uidsArr.length()) {
+                    val u = uidsArr.optString(i, "").trim()
+                    if (u.isNotEmpty()) uids.add(u)
+                }
+            }
+            val codesArr = obj.optJSONArray("codes")
+            val codes = ArrayList<String>()
+            if (codesArr != null) {
+                for (i in 0 until codesArr.length()) {
+                    val c = codesArr.optString(i, "").trim().uppercase()
+                    if (c.isNotEmpty()) codes.add(c)
+                }
+            }
+            DownloadsTestersConfig(
+                testers = testers,
+                uids = uids,
+                codes = codes,
+                updatedAt = obj.optLong("updated_at", 0L).coerceAtLeast(0L)
+            ).normalized()
+        } catch (_: Throwable) {
+            DownloadsTestersConfig()
+        }
+    }
+
+    fun saveDownloadsTestersCache(context: Context, cfg: DownloadsTestersConfig) {
+        try {
+            val norm = cfg.normalized()
+            val tArr = JSONArray()
+            for (t in norm.testers) {
+                tArr.put(
+                    JSONObject().apply {
+                        put("uid", t.uid)
+                        put("code", t.code)
+                        put("nickname", t.nickname)
+                    }
+                )
+            }
+            val root = JSONObject().apply {
+                put("testers", tArr)
+                put("uids", JSONArray(norm.uids))
+                put("codes", JSONArray(norm.codes))
+                put("updated_at", norm.updatedAt)
+            }
+            val target = File(context.filesDir, DOWNLOADS_TESTERS_FILE)
+            val tmp = File(context.filesDir, "$DOWNLOADS_TESTERS_FILE.tmp")
+            tmp.writeText(root.toString(), Charsets.UTF_8)
+            if (target.exists()) target.delete()
+            tmp.renameTo(target)
+        } catch (_: Throwable) {
+        }
     }
 }
